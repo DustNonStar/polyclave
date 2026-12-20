@@ -5051,3 +5051,571 @@ for line in sys.stdin:
         );
     }
 }
+
+/// Regression for Task 1 of `m02-acp-phase`: through `run_acp_bridge` and a
+/// `/bin/sh` wrapper `exec`ing a scripted offline ACP runtime, tool permission
+/// requests arriving before `session/prompt` (during `initialize`,
+/// `session/new`, `session/load`, `permissionMode`, `session/set_model`, and
+/// `reasoning_effort` setup) must never be approved even when the active role
+/// policy would ordinarily allow them and `print_updates` is enabled. `DenyAll`
+/// always cancels; other policies pick an unambiguous `reject_once` option when
+/// offered and otherwise cancel. Setup/replay refusals must not contaminate
+/// `denied_tools`, and ordinary prompt permissions and refusal must still work.
+#[cfg(unix)]
+#[test]
+fn bridge_refuses_permissions_before_active_prompt_and_continues() {
+    use polyclave_adapters::acp::{run_acp_bridge, AcpAgent, AcpBridgeOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    const MCP_URL: &str = "http://127.0.0.1:4310/mcp";
+    const TOKEN: &str = "m02-phase-synthetic-token";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+
+    let runtime = root.join("phase-acp-runtime.py");
+    std::fs::write(
+        &runtime,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+data_dir = os.environ.get("MINIMAX_DATA_DIR") or os.environ.get("GEMINI_HOME")
+with open(os.path.join(data_dir, "scenario.json")) as f:
+    scenario = json.load(f)
+log = open(os.path.join(data_dir, "log.jsonl"), "a")
+
+def record(obj):
+    log.write(json.dumps(obj) + "\n")
+    log.flush()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def read_msg():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    msg = json.loads(line)
+    record(msg)
+    return msg
+
+def emit_requests_and_wait(key):
+    reqs = scenario["setup_requests"].get(key, [])
+    for req in reqs:
+        send({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "method": "session/request_permission",
+            "params": req["params"],
+        })
+    pending = {req["id"] for req in reqs}
+    while pending:
+        msg = read_msg()
+        if msg is None:
+            sys.exit(2)
+        if msg.get("id") in pending and "result" in msg:
+            pending.remove(msg["id"])
+
+record({"argv": sys.argv[1:], "token_in_env": "POLYCLAVE_MCP_TOKEN" in os.environ})
+
+config_options = [
+    {"id": "permissionMode", "currentValue": "auto"},
+    {"id": "reasoning_effort", "category": "reasoning_effort", "currentValue": "low"},
+]
+
+while True:
+    m = read_msg()
+    if m is None:
+        break
+    method = m.get("method")
+    mid = m.get("id")
+    if method == "initialize":
+        emit_requests_and_wait("initialize")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/load":
+        if scenario.get("replay_text"):
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": scenario["session_id"],
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": scenario["replay_text"]},
+                    },
+                },
+            })
+        emit_requests_and_wait("session/load")
+        if scenario.get("resume_exists", True):
+            send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": config_options}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "unknown session"}})
+    elif method == "session/new":
+        emit_requests_and_wait("session/new")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": scenario["session_id"], "configOptions": config_options}})
+    elif method == "session/set_config_option":
+        cfg_id = m.get("params", {}).get("configId", "")
+        emit_requests_and_wait(f"session/set_config_option:{cfg_id}")
+        val = m.get("params", {}).get("value")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": [{"id": cfg_id, "currentValue": val}]}})
+    elif method == "session/set_model":
+        emit_requests_and_wait("session/set_model")
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/prompt":
+        prompt_reqs = scenario.get("prompt_requests", [])
+        for req in prompt_reqs:
+            send({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "method": "session/request_permission",
+                "params": req["params"],
+            })
+        pending = {req["id"] for req in prompt_reqs}
+        while pending:
+            msg = read_msg()
+            if msg is None:
+                sys.exit(2)
+            if msg.get("id") in pending and "result" in msg:
+                pending.remove(msg["id"])
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": scenario["session_id"],
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": scenario["reply_text"]},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let wrapper = root.join("acp-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec \"{}\"\n", runtime.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let host_tool = |options: serde_json::Value| {
+        json!({
+            "options": options,
+            "toolCall": {
+                "toolCallId": "tc-host",
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool list_branches",
+                "rawInput": {"ServerName": "host", "ToolName": "list_branches"},
+                "args": {"ServerName": "host", "ToolName": "list_branches"},
+            }
+        })
+    };
+    let read_tool = |options: serde_json::Value| {
+        json!({
+            "options": options,
+            "toolCall": {"toolCallId": "tc-read", "kind": "read", "title": "read_file"}
+        })
+    };
+    let edit_tool = |options: serde_json::Value| {
+        json!({
+            "options": options,
+            "toolCall": {"toolCallId": "tc-edit", "kind": "edit", "title": "edit_file"}
+        })
+    };
+    let standard_opts = |allow_id: &str, reject_id: &str| {
+        json!([
+            {"kind": "allow_always", "optionId": "always-allow"},
+            {"kind": "allow_once", "optionId": allow_id},
+            {"kind": "reject_always", "optionId": "always-reject"},
+            {"kind": "reject_once", "optionId": reject_id},
+        ])
+    };
+    let selected = |id: &str| json!({"outcome": {"outcome": "selected", "optionId": id}});
+    let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+
+    let run_case = |name: &str,
+                    agent: AcpAgent,
+                    policy: PermissionPolicy,
+                    resume: Option<&str>,
+                    model: &str,
+                    effort: &str,
+                    scenario: serde_json::Value,
+                    expected_replies: Vec<(u64, serde_json::Value)>,
+                    expected_denied: Option<serde_json::Value>,
+                    expected_loads: usize,
+                    expected_news: usize| {
+        let case_dir = root.join(name);
+        let data_dir = case_dir.join("data");
+        let worktree = case_dir.join("work");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(data_dir.join("auth.json"), "{}").unwrap();
+        std::fs::write(
+            data_dir.join("scenario.json"),
+            serde_json::to_string(&scenario).unwrap(),
+        )
+        .unwrap();
+
+        let opts = AcpBridgeOptions {
+            agent,
+            executable: wrapper.clone(),
+            data_dir: data_dir.clone(),
+            cwd: worktree,
+            add_dirs: vec![],
+            model: Some(model.to_owned()),
+            reasoning_effort: Some(effort.to_owned()),
+            resume: resume.map(str::to_owned),
+            mcp_url: Some(MCP_URL.to_owned()),
+            permission_policy: policy,
+            strict_resume: false,
+        };
+        let mut out = Vec::new();
+        let code = run_acp_bridge(&opts, "continue task", Some(TOKEN), &mut out);
+        let out_str = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{name}: {out_str}");
+        assert!(!out_str.contains(TOKEN), "{name}: token leaked: {out_str}");
+        if let Some(replay) = scenario["replay_text"].as_str() {
+            assert!(
+                !out_str.contains(replay),
+                "{name}: replay text leaked into output: {out_str}"
+            );
+        }
+        let reply_text = scenario["reply_text"].as_str().unwrap();
+        let events: Vec<_> = out_str.lines().filter_map(parse_agy).collect();
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::Session {
+                    id: scenario["session_id"].as_str().unwrap().to_owned()
+                },
+                AgentEvent::TextDelta {
+                    text: reply_text.to_owned()
+                },
+                AgentEvent::Finished { success: true },
+            ],
+            "{name}: unexpected events"
+        );
+        let result_line: serde_json::Value = out_str
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["event"] == "result")
+            .unwrap();
+        assert_eq!(result_line["result"]["status"], "SUCCESS", "{name}");
+
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(data_dir.join("log.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(records[0]["token_in_env"], false, "{name}: token in env");
+        let count_method = |m: &str| records.iter().filter(|r| r["method"] == m).count();
+        assert_eq!(count_method("initialize"), 1, "{name}: initialize count");
+        assert_eq!(
+            count_method("session/load"),
+            expected_loads,
+            "{name}: load count"
+        );
+        assert_eq!(
+            count_method("session/new"),
+            expected_news,
+            "{name}: new count"
+        );
+        assert_eq!(
+            count_method("session/set_model"),
+            1,
+            "{name}: set_model count"
+        );
+        assert_eq!(count_method("session/prompt"), 1, "{name}: prompt count");
+        for (req_id, expected_answer) in expected_replies {
+            let reply = records
+                .iter()
+                .find(|r| r["id"] == req_id && r.get("result").is_some())
+                .unwrap_or_else(|| panic!("{name}: missing reply for request {req_id}"));
+            assert_eq!(
+                reply["result"], expected_answer,
+                "{name}: wrong reply for request {req_id}"
+            );
+        }
+        assert_eq!(
+            result_line["result"].get("denied_tools").cloned(),
+            expected_denied,
+            "{name}: denied_tools mismatch"
+        );
+        for rec in &records {
+            if let Some(opt_id) = rec["result"]["outcome"]["optionId"].as_str() {
+                assert!(
+                    opt_id != "always-allow" && opt_id != "always-reject",
+                    "{name}: persistent option selected: {rec}"
+                );
+            }
+        }
+    };
+
+    // 1. Fresh mcode Worker session: Worker normally allows every tool call,
+    //    yet every setup phase refuses/cancels and the prompt still allows.
+    run_case(
+        "mcode-fresh-worker",
+        AcpAgent::Mcode,
+        PermissionPolicy::Worker,
+        None,
+        "MiniMax-M4",
+        "high",
+        json!({
+            "session_id": "fresh-worker-1",
+            "setup_requests": {
+                "initialize": [
+                    {"id": 201, "params": edit_tool(standard_opts("allow-init", "rej-init-201"))}
+                ],
+                "session/new": [
+                    {"id": 202, "params": edit_tool(json!([{"kind": "reject_once", "optionId": "rej-new-202"}]))}
+                ],
+                "session/set_config_option:permissionMode": [
+                    {"id": 203, "params": edit_tool(json!([
+                        {"kind": "allow_once", "optionId": "allow-mode"},
+                        {"kind": "allow_always", "optionId": "always-allow"},
+                        {"kind": "reject_always", "optionId": "always-reject"},
+                    ]))}
+                ],
+                "session/set_model": [
+                    {"id": 204, "params": edit_tool(json!([
+                        {"kind": "allow_once", "optionId": "allow-model"},
+                        {"kind": "reject_once", "optionId": "rej-a"},
+                        {"kind": "reject_once", "optionId": "rej-b"},
+                    ]))}
+                ],
+                "session/set_config_option:reasoning_effort": [
+                    {"id": 205, "params": edit_tool(json!([
+                        {"kind": "allow_once", "optionId": "shared-id"},
+                        {"kind": "reject_once", "optionId": "shared-id"},
+                    ]))}
+                ],
+            },
+            "prompt_requests": [
+                {"id": 301, "params": edit_tool(standard_opts("allow-prompt-301", "rej-prompt-301"))}
+            ],
+            "reply_text": "PROMPT_OK_FRESH_WORKER",
+        }),
+        vec![
+            (201, selected("rej-init-201")),
+            (202, selected("rej-new-202")),
+            (203, cancelled.clone()),
+            (204, cancelled.clone()),
+            (205, cancelled.clone()),
+            (301, selected("allow-prompt-301")),
+        ],
+        None,
+        0,
+        1,
+    );
+
+    // 2. Loaded mcode HostToolsOnly session: host MCP calls would ordinarily be
+    //    allowed, yet every setup/replay phase refuses/cancels without
+    //    contaminating denied_tools; replay text stays hidden; prompt continues
+    //    with ordinary refusal + allowed host tool call.
+    run_case(
+        "mcode-loaded-host-tools-only",
+        AcpAgent::Mcode,
+        PermissionPolicy::HostToolsOnly,
+        Some("loaded-host-1"),
+        "MiniMax-M4",
+        "high",
+        json!({
+            "session_id": "loaded-host-1",
+            "resume_exists": true,
+            "replay_text": "STALE_REPLAY_SHOULD_NOT_PRINT",
+            "setup_requests": {
+                "initialize": [
+                    {"id": 211, "params": host_tool(standard_opts("allow-init-host", "rej-init-211"))}
+                ],
+                "session/load": [
+                    {"id": 212, "params": host_tool(standard_opts("allow-load-host", "rej-load-212"))}
+                ],
+                "session/set_config_option:permissionMode": [
+                    {"id": 213, "params": host_tool(json!([
+                        {"kind": "reject_once", "optionId": "   "},
+                        {"kind": "reject_once", "optionId": "rej-later"},
+                    ]))}
+                ],
+                "session/set_model": [
+                    {"id": 214, "params": host_tool(json!([
+                        {"kind": "reject_once", "optionId": "dup"},
+                        {"kind": "reject_once", "optionId": "dup"},
+                    ]))}
+                ],
+                "session/set_config_option:reasoning_effort": [
+                    {"id": 215, "params": host_tool(json!([
+                        {"kind": "allow_once", "optionId": "allow-effort"},
+                        {"kind": "reject_once", "optionId": 123},
+                    ]))},
+                    {"id": 216, "params": host_tool(json!([
+                        "bad",
+                        {"kind": "reject_once", "optionId": "rej-ok"},
+                    ]))},
+                    {"id": 217, "params": {"toolCall": {"toolCallId": "tc-host", "kind": "execute", "name": "call_mcp_tool", "title": "MCP Tool list_branches", "rawInput": {"ServerName": "host", "ToolName": "list_branches"}}}},
+                ],
+            },
+            "prompt_requests": [
+                {"id": 311, "params": edit_tool(standard_opts("allow-edit-311", "rej-edit-311"))},
+                {"id": 312, "params": host_tool(standard_opts("allow-host-312", "rej-host-312"))},
+            ],
+            "reply_text": "PROMPT_OK_LOADED_HOST",
+        }),
+        vec![
+            (211, selected("rej-init-211")),
+            (212, selected("rej-load-212")),
+            (213, cancelled.clone()),
+            (214, cancelled.clone()),
+            (215, cancelled.clone()),
+            (216, cancelled.clone()),
+            (217, cancelled.clone()),
+            (311, selected("rej-edit-311")),
+            (312, selected("allow-host-312")),
+        ],
+        Some(json!(["edit_file (edit)"])),
+        1,
+        0,
+    );
+
+    // 3. Loaded agy Reviewer session: read tool calls would ordinarily be
+    //    allowed, yet setup/replay refuses/cancels (including optionId
+    //    collision with reject_always and with a missing-kind entry).
+    run_case(
+        "agy-loaded-reviewer",
+        AcpAgent::Agy,
+        PermissionPolicy::Reviewer,
+        Some("loaded-rev-1"),
+        "gemini-4-hydrogen-medium",
+        "medium",
+        json!({
+            "session_id": "loaded-rev-1",
+            "resume_exists": true,
+            "replay_text": "REV_REPLAY_HIDDEN",
+            "setup_requests": {
+                "initialize": [
+                    {"id": 221, "params": read_tool(standard_opts("allow-rev-init", "rej-rev-init"))}
+                ],
+                "session/load": [
+                    {"id": 222, "params": read_tool(standard_opts("allow-rev-load", "rej-rev-load"))}
+                ],
+                "session/set_model": [
+                    {"id": 223, "params": read_tool(json!([
+                        {"kind": "reject_once", "optionId": "rej-rev-model"},
+                        {"kind": "reject_always", "optionId": "rej-rev-model"},
+                    ]))}
+                ],
+                "session/set_config_option:reasoning_effort": [
+                    {"id": 224, "params": read_tool(json!([
+                        {"kind": "reject_once", "optionId": "rej-rev-effort"},
+                        {"optionId": "rej-rev-effort"},
+                    ]))}
+                ],
+            },
+            "prompt_requests": [
+                {"id": 321, "params": read_tool(standard_opts("allow-rev-read", "rej-rev-read"))},
+                {"id": 322, "params": edit_tool(standard_opts("allow-rev-edit", "rej-rev-edit"))},
+            ],
+            "reply_text": "PROMPT_OK_LOADED_REVIEWER",
+        }),
+        vec![
+            (221, selected("rej-rev-init")),
+            (222, selected("rej-rev-load")),
+            (223, cancelled.clone()),
+            (224, cancelled.clone()),
+            (321, selected("allow-rev-read")),
+            (322, selected("rej-rev-edit")),
+        ],
+        Some(json!(["edit_file (edit)"])),
+        1,
+        0,
+    );
+
+    // 4. Loaded mcode DenyAll session: DenyAll always cancels even when an
+    //    unambiguous reject_once option is offered, and setup requests do not
+    //    contaminate denied_tools.
+    run_case(
+        "mcode-loaded-deny-all",
+        AcpAgent::Mcode,
+        PermissionPolicy::DenyAll,
+        Some("loaded-deny-1"),
+        "MiniMax-M4",
+        "low",
+        json!({
+            "session_id": "loaded-deny-1",
+            "resume_exists": true,
+            "setup_requests": {
+                "initialize": [
+                    {"id": 231, "params": read_tool(standard_opts("allow-231", "rej-231"))}
+                ],
+                "session/load": [
+                    {"id": 232, "params": read_tool(standard_opts("allow-232", "rej-232"))}
+                ],
+                "session/set_config_option:permissionMode": [
+                    {"id": 233, "params": read_tool(standard_opts("allow-233", "rej-233"))}
+                ],
+                "session/set_model": [
+                    {"id": 234, "params": read_tool(standard_opts("allow-234", "rej-234"))}
+                ],
+                "session/set_config_option:reasoning_effort": [
+                    {"id": 235, "params": read_tool(standard_opts("allow-235", "rej-235"))}
+                ],
+            },
+            "prompt_requests": [
+                {"id": 331, "params": read_tool(standard_opts("allow-331", "rej-331"))}
+            ],
+            "reply_text": "PROMPT_OK_LOADED_DENY",
+        }),
+        vec![
+            (231, cancelled.clone()),
+            (232, cancelled.clone()),
+            (233, cancelled.clone()),
+            (234, cancelled.clone()),
+            (235, cancelled.clone()),
+            (331, cancelled.clone()),
+        ],
+        Some(json!(["read_file (read)"])),
+        1,
+        0,
+    );
+
+    // 5. Missing-session fallback on agy Worker: both the failing session/load
+    //    and the fallback session/new refuse ordinarily allowed requests, while
+    //    the active prompt still allows.
+    run_case(
+        "agy-fallback-missing-load-worker",
+        AcpAgent::Agy,
+        PermissionPolicy::Worker,
+        Some("stale-1"),
+        "gemini-4-hydrogen-medium",
+        "low",
+        json!({
+            "session_id": "fresh-fallback-1",
+            "resume_exists": false,
+            "setup_requests": {
+                "session/load": [
+                    {"id": 241, "params": edit_tool(standard_opts("allow-stale-load", "rej-stale-load"))}
+                ],
+                "session/new": [
+                    {"id": 242, "params": edit_tool(standard_opts("allow-fallback-new", "rej-fallback-new"))}
+                ],
+            },
+            "prompt_requests": [
+                {"id": 341, "params": edit_tool(standard_opts("allow-fallback-prompt", "rej-fallback-prompt"))}
+            ],
+            "reply_text": "PROMPT_OK_FALLBACK_WORKER",
+        }),
+        vec![
+            (241, selected("rej-stale-load")),
+            (242, selected("rej-fallback-new")),
+            (341, selected("allow-fallback-prompt")),
+        ],
+        None,
+        1,
+        1,
+    );
+}

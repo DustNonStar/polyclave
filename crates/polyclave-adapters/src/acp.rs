@@ -689,6 +689,61 @@ fn reject_once_or_cancel_for_host_tools_only(params: &Value) -> Value {
     }
 }
 
+/// Returns an unambiguous `reject_once` selection or cancels. Used before the
+/// active `session/prompt` so setup/replay permission requests never approve,
+/// never choose a persistent option, and cancel when options are missing,
+/// malformed, duplicated, or share an `optionId` with another option.
+fn reject_once_unambiguous_or_cancel(params: &Value) -> Value {
+    let Some(options) = params.get("options").and_then(Value::as_array) else {
+        return json!({"outcome": {"outcome": "cancelled"}});
+    };
+    let mut reject_id: Option<&str> = None;
+    for option in options {
+        let Some(obj) = option.as_object() else {
+            return json!({"outcome": {"outcome": "cancelled"}});
+        };
+        if obj.get("kind").and_then(Value::as_str) == Some("reject_once") {
+            let Some(id) = obj
+                .get("optionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            else {
+                return json!({"outcome": {"outcome": "cancelled"}});
+            };
+            if reject_id.is_some() {
+                return json!({"outcome": {"outcome": "cancelled"}});
+            }
+            reject_id = Some(id);
+        }
+    }
+    let Some(id) = reject_id else {
+        return json!({"outcome": {"outcome": "cancelled"}});
+    };
+    let matching_id_count = options
+        .iter()
+        .filter(|o| o.get("optionId").and_then(Value::as_str) == Some(id))
+        .count();
+    if matching_id_count != 1 {
+        return json!({"outcome": {"outcome": "cancelled"}});
+    }
+    json!({"outcome": {"outcome": "selected", "optionId": id}})
+}
+
+fn permission_answer_for_method(
+    method: &str,
+    params: &Value,
+    policy: PermissionPolicy,
+    worktree: Option<&Path>,
+) -> Value {
+    if method == "session/prompt" {
+        permission_answer_for_worktree(params, policy, worktree)
+    } else if policy == PermissionPolicy::DenyAll {
+        json!({"outcome": {"outcome": "cancelled"}})
+    } else {
+        reject_once_unambiguous_or_cancel(params)
+    }
+}
+
 fn is_denied_permission_answer(params: &Value, answer: &Value) -> bool {
     let outcome = &answer["outcome"];
     match outcome["outcome"].as_str() {
@@ -1856,12 +1911,14 @@ impl Session {
                 }
                 (Some(request_id), Some(request)) => {
                     let reply = if request == "session/request_permission" {
-                        let answer = permission_answer_for_worktree(
+                        let active_prompt = method == "session/prompt";
+                        let answer = permission_answer_for_method(
+                            method,
                             &message["params"],
                             self.permission_policy,
                             Some(&self.worktree),
                         );
-                        if print_updates && is_denied_permission_answer(&message["params"], &answer)
+                        if active_prompt && is_denied_permission_answer(&message["params"], &answer)
                         {
                             let label =
                                 format_denied_tool_call(&message["params"], self.token.as_deref());
