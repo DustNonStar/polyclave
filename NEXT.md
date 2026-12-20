@@ -1,10 +1,10 @@
 # Development order · 2026-12-18
 
-**Code baseline (2026-12-19):** `main` 0f2c427. A-class follow-up groups 1–5 from the [astra review](docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md) and `stall-watch` are merged. Astra is the merge reviewer and planner. The user resumed development on 2026-12-19. Current job state is in the "Current state" block of `HANDOFF.md`.
+**Code baseline (2026-12-19):** `main` ad45a49. A-class follow-up groups 1–5 from the [astra review](docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md) and `stall-watch` are merged. Astra is the merge reviewer and planner. The user resumed development on 2026-12-19. Current job state is in the "Current state" block of `HANDOFF.md`.
 
-## Active job · m02-one-shot
+## Active job · m02-host-grants
 
-[Work list](docs/superpowers/plans/2026-12-19-polyclave-v5-m02-one-shot.md). The user authorized continued work in roadmap order. One job at a time, with a 5-minute reviewer check. Loose gaps first, then M02 tool safety, M09 Manager base, M10. Escalate product decisions, unavailable models and quota limits. Never use RunPod or GitHub MCP tools in tests, probes or checks.
+[Work list](docs/superpowers/plans/2026-12-19-polyclave-v5-m02-host-grants.md). The user authorized continued work in roadmap order. One job at a time, with a 5-minute reviewer check. Loose gaps first, then M02 tool safety, M09 Manager base, M10. Escalate product decisions, unavailable models and quota limits. Never use RunPod or GitHub MCP tools in tests, probes or checks.
 
 ## Order (user, 2026-12-18)
 

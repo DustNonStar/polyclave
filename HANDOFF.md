@@ -115,7 +115,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-19)
 
-- **Active:** m02-one-shot merged, awaiting settlement. The user resumed development on 2026-12-19. Astra plans and reviews, checks every 5 minutes and proceeds one job at a time under NEXT.md. Manager acceptance and grouped receipts are design only.
+- **Active:** m02-host-grants. One-shot isolation and review cadence landed in ad45a49, t25de647b closed done (ancestor and patch equivalent). The user resumed development on 2026-12-19. Astra plans and reviews, checks every 5 minutes and proceeds one job at a time under NEXT.md. Manager acceptance and grouped receipts are design only.
 - **Next:** remaining M02 isolation and effective inventory verification, M09 Manager base and M10.
 - **Dispatch models:** AGY Helium high or verified xhigh for Workers, DeepSeek Flash max for independent review. No silent substitution.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
