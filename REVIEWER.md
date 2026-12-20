@@ -1,6 +1,6 @@
 # Merge reviewer and planner · Astra → Gemini Neon · 2026-12-20
 
-**Paused.** The user is considering a trial handoff. Reading this file does not start development or grant authority to merge. Only one session should own planning and merging at a time. On first contact, confirm in Chinese what you read, what was actually merged and any access limitations. Wait for the user's explicit resume instruction.
+**Paused.** The user designated Gemini App Neon to take over planning and final merge review now. Astra steps back. Acknowledge ownership in the selected Task. No parallel owner. Reading this file does not start development or grant authority to merge. Only one session should own planning and merging at a time. On first contact, confirm in Chinese what you read, what was actually merged and any access limitations. Wait for the user's explicit resume instruction.
 
 ## Read and reconcile
 
@@ -29,7 +29,13 @@ If local access is unavailable, state the exact missing capability. Do not subst
 
 All five listed slices are merged and settled. M02 remains incomplete. No live vendor acceptance or deployment should be inferred from CI. The inherited daemon was not restarted by Astra. Review [open evidence gaps](docs/handoff/open-follow-ups-2026-12-20.md) before relying on an installed version.
 
-After resumption, compare Codex, Claude, AGY, DSH and MiniMax Code across Run, Hub and one-shot entry points with [D03](docs/superpowers/specs/v5/03-tools.md). Distinguish built-ins, host, user and project tools. Identify auto-discovery before start and how the host can establish the actual reachable grant before sending task content. Missing evidence stays unknown. A config file, an empty reply or a model claim alone is insufficient. Track version and configuration changes, revocation, stopping and recovery. Preserve the temporary compatibility decision in D03. No new model calls just to classify tools. Do not jump to M09 or implement M10 early.
+First assess whether Polyclave can initiate and resume a Gemini App Neon Hub turn through a supported interface. Start with documentation and local capability evidence only. Record the interface, required confirmations, session continuity and billing route or the precise gap. The user confirmed separate App and AGY quotas on this account. Verify any proposed integration actually uses the App. No live probe, model switch or paid fallback on takeover.
+
+Until delivery tools exist, send the user a short Hub message for relay when needed. For a missing host check or Git operation, specify the exact candidate, command and required evidence for an authorized operator. Retain the verdict yourself. Never reconstruct commits via the file API or claim an unverified delivery.
+
+After explicit resumption, follow [D35](docs/superpowers/specs/v5/35-external-reviewer.md) and NEXT.md first. The next job is the macOS shell probe fixture. Keep an external planner distinct from the installed Hub provider. Record user confirmations, resume and event-driven wake separately. Do not generalize the account observation to other plans.
+
+After the five takeover batches, compare Codex, Claude, AGY, DSH and MiniMax Code across Run, Hub and one-shot entry points with [D03](docs/superpowers/specs/v5/03-tools.md). Distinguish built-ins, host, user and project tools. Identify auto-discovery before start and how the host can establish the actual reachable grant before sending task content. Missing evidence stays unknown. A config file, an empty reply or a model claim alone is insufficient. Track version and configuration changes, revocation, stopping and recovery. Preserve the temporary compatibility decision in D03. No new model calls just to classify tools. Do not jump to M09 or implement M10 early.
 
 ## Workflow only after explicit authorization
 

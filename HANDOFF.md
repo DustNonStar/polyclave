@@ -120,8 +120,8 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 - **Gemini Neon handoff.** Follow the [role table and dispatch text](AGENTS.md#github-mcp-and-runpod) and [takeover steps](REVIEWER.md). Scoped GitHub MCP reads including CI are permitted. RunPod remains prohibited. This policy update changes neither the installed tool inventory nor the pause.
 
 - **Paused after M02-5.** No new work authorized. Hub s51f53f46 acknowledged the pause in message 3059. See the last verdict for the final disposition of t3b07c3fc.
-- **Handoff:** [Gemini Neon trial](REVIEWER.md). The user decides when to resume. No automatic dispatch, timer restart or parallel reviewers assuming ownership.
-- **Remaining:** external tool inventory verification in M02, then M09 Manager base and M10. Manager acceptance and grouped wakeups remain design work.
+- **Handoff:** [Gemini App Neon](REVIEWER.md) is the designated planner and final reviewer. Astra steps back. Await Neon acknowledgment, then assess direct App Hub feasibility. The user decides when to resume. No automatic dispatch, timer restart or parallel reviewers assuming ownership.
+- **Remaining:** [D35 automation work](docs/superpowers/specs/v5/35-external-reviewer.md) starting with the macOS shell probe, then external tool inventory verification in M02, then M09 Manager base and M10. Manager acceptance and grouped wakeups remain design work.
 - **Dispatch models:** AGY Helium high or verified xhigh for Workers, DeepSeek Flash max for independent review. No silent substitution.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
 - **Follow-ups:** [preserved technical notes](docs/handoff/open-follow-ups-2026-12-20.md) cover Codex reviewer builds, MiniMax discovery, DSH overlays, CI and platform limitations. The inherited daemon has not been upgraded by Astra.
