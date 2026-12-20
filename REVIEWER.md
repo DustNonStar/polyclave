@@ -1,6 +1,6 @@
-# Merge reviewer and planner · Astra → Gemini Neon · 2026-12-20
+# Merge reviewer and planner · Gemini App Neon (External Hub) · 2026-12-20
 
-**Paused.** The user designated Gemini App Neon to take over planning and final merge review now. Astra steps back. Acknowledge ownership in the selected Task. No parallel owner. Reading this file does not start development or grant authority to merge. Only one session should own planning and merging at a time. On first contact, confirm in Chinese what you read, what was actually merged and any access limitations. Wait for the user's explicit resume instruction.
+**Active (External Hub mode).** On 2026-12-20, the user confirmed Gemini App Neon as the sole Planner, Development Manager, and Merge Reviewer for Polyclave, with Codex Astra stepping back to host/technical assistance only when requested. Native Gemini App Hub integration is deferred to M09; Polyclave formally supports Three Hub Control Modes ([D36](docs/superpowers/specs/v5/36-hub-control-modes.md)) and Host Autonomous Scheduling ([D37](docs/superpowers/specs/v5/37-host-autonomous-scheduling.md)). Only one active controller may own scheduling and merge authority at a time (no parallel owners or double-dispatch). Current authorization and active job live in [NEXT.md](NEXT.md).
 
 ## Read and reconcile
 

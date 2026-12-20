@@ -16,8 +16,10 @@
 
 | 工作 | 先读 | 核心约束 |
 |---|---|---|
-| 外部规划与合并审查 | [35](35-external-reviewer.md) | 先验主动接管，再独立验证外部唤醒、内置模型和额度归属 |
-| 主控等待与唤醒 | [07](07-scheduling.md)、[19](19-budget.md) | 单项即时入账，同工单并行任务收齐后统一唤醒，需要介入时提前通知 |
+| 三种主控模式与统一交接 | [36](36-hub-control-modes.md)、[35](35-external-reviewer.md) | 长期支持内部/外部/混合主控；单主控互斥；10 项结构化交接包与无历史兜底 |
+| 宿主自动调度与确定性执行 | [37](37-host-autonomous-scheduling.md)、[07](07-scheduling.md) | 主控定计划，宿主按 DAG 与状态机确定性推进，不冗余唤醒；严守审批与预算边界 |
+| 外部规划与合并审查 | [35](35-external-reviewer.md)、[36](36-hub-control-modes.md) | 外部主控直接派单，优先补齐宿主检查、CI 与受控交付；本地通知加游标增量读取 |
+| 主控等待与唤醒 | [07](07-scheduling.md)、[19](19-budget.md)、[37](37-host-autonomous-scheduling.md) | 单项即时入账，同工单并行任务收齐后统一唤醒，需要介入时提前通知 |
 | Manager 功能验收 | [34](34-manager-acceptance.md)、[33](33-native-capabilities.md) | 对照设计操作真实软件，验收时默认完全访问，结束恢复普通权限 |
 | 工作流与验收 | [32](32-task-workflows.md)、[29](29-orchestration.md) | 按类型加载必要资源，核实问题归属与真实路径，按需盲评 |
 | 原生能力与蜂群 | [33](33-native-capabilities.md)、[07](07-scheduling.md)、[19](19-budget.md) | 分入口验证，区分外层 Run、内部任务和共享额度 |
@@ -30,7 +32,9 @@
 
 ## 分篇与决定沿革
 
-2026-12-20 04:57（UTC−05:00） · [D35 外部接管与宿主交付](35-external-reviewer.md) · 05:02 修订，Neon 先接手，再核验 App 直连 Hub。五批完善自动化，项目继续暂停。
+2026-12-20 05:20（UTC−05:00） · [D36 三种主控模式与统一交接](36-hub-control-modes.md) · [D37 宿主自动调度与确定性执行引擎](37-host-autonomous-scheduling.md) · 同步修订 [D35](35-external-reviewer.md)。用户正式确认 Gemini App Neon 接管并恢复开发，确立内部/外部/混合三种长期主控模式与宿主自动调度架构，暂缓 App 原生 Hub 适配器（保留 M09），不做 Gmail 自动唤醒与单独额度实验。
+
+2026-12-20 04:57（UTC−05:00） · [D35 外部接管与宿主交付](35-external-reviewer.md) · 05:02 修订，Neon 先接手，再核验 App 直连 Hub。五批完善自动化。
 
 2026-12-19 20:05（UTC−05:00） · [D28 执行失败分析与效率对照](28-review-sampling.md) · 设计参考。补充宿主预检、证据清单、失败归因、规则评估和分组统计。M05、M19 排期不变。
 

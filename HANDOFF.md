@@ -117,14 +117,13 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-20)
 
-- **Gemini Neon handoff.** Follow the [role table and dispatch text](AGENTS.md#github-mcp-and-runpod) and [takeover steps](REVIEWER.md). Scoped GitHub MCP reads including CI are permitted. RunPod remains prohibited. This policy update changes neither the installed tool inventory nor the pause.
-
-- **Paused after M02-5.** No new work authorized. Hub s51f53f46 acknowledged the pause in message 3059. See the last verdict for the final disposition of t3b07c3fc.
-- **Handoff:** [Gemini App Neon](REVIEWER.md) is the designated planner and final reviewer. Astra steps back. Await Neon acknowledgment, then assess direct App Hub feasibility. The user decides when to resume. No automatic dispatch, timer restart or parallel reviewers assuming ownership.
-- **Remaining:** [D35 automation work](docs/superpowers/specs/v5/35-external-reviewer.md) starting with the macOS shell probe, then external tool inventory verification in M02, then M09 Manager base and M10. Manager acceptance and grouped wakeups remain design work.
-- **Dispatch models:** AGY Helium high or verified xhigh for Workers, DeepSeek Flash max for independent review. No silent substitution.
-- **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
-- **Follow-ups:** [preserved technical notes](docs/handoff/open-follow-ups-2026-12-20.md) cover Codex reviewer builds, MiniMax discovery, DSH overlays, CI and platform limitations. The inherited daemon has not been upgraded by Astra.
+- **Active under Gemini App Neon (External Hub).** Development resumed on 2026-12-20. The user confirmed Gemini App Neon as the sole Planner, Development Manager, and Merge Reviewer; Codex Astra provides host/technical assistance only when requested. Follow the [role table and dispatch text](AGENTS.md#github-mcp-and-runpod) and [takeover rules](REVIEWER.md). Scoped GitHub MCP reads including CI are permitted; RunPod remains strictly prohibited.
+- **Confirmed architecture & design archive (D36 / D37):** Native Gemini App Hub adapter is deferred to M09 (not a prerequisite). Polyclave permanently supports Three Hub Control Modes ([D36](docs/superpowers/specs/v5/36-hub-control-modes.md): Internal Hub, External Hub, Hybrid Hub) and Host Autonomous Scheduling ([D37](docs/superpowers/specs/v5/37-host-autonomous-scheduling.md)), with unified cross-controller `HandoffBundle` context handoff and independent per-entry quota accounting.
+- **Active job — D35 Batch 1:** [Fix macOS Reviewer Shell fixture](docs/superpowers/plans/2026-12-20-polyclave-v5-d35-batch1-reviewer-shell-fixture.md) (`crates/polyclave-core/tests/worker.rs`), per [NEXT.md](NEXT.md) and the 10-step priority order in [58-roadmap.md](docs/superpowers/plans/v5/58-roadmap.md).
+- **Direct MCP dispatch probe result:** Live `create_ticket` through the currently loaded local `mcp-lead` binary (12-tool legacy schema, missing `origin_message_id` and `dispatch_run.review_only`) failed with `HTTP 409: message not found in this session` against the running `polyclaved` daemon (leaving benign `source='host'` message `3060` in `s51f53f46`, no Ticket or Run created). Waiting for user/Astra to push the docs commit and either upgrade/reload `mcp-lead` to current `main` (20-tool schema) or assist with a one-time Batch 1 dispatch.
+- **Dispatch models:** AGY `gemini-helium-high` (`high`, or verified `xhigh`) for Workers; DSH `deepseek-official/deepseek-flash` (`max`, `review_only=true`) for independent review; Gemini App Neon for External Hub planning and final merge review. Internal Hub `s51f53f46` runs `deepseek-official/deepseek-flash` and is fallback/delegate-only (never double-dispatch).
+- **On hold (user):** the dsh review of the `cloud/*` branches (message 2401) waits for the user.
+- **Follow-ups:** [preserved technical notes](docs/handoff/open-follow-ups-2026-12-20.md) cover Codex reviewer builds, MiniMax discovery, DSH overlays, CI, and platform limitations. The inherited daemon has not been restarted by Neon.
 
 ## Recent jobs
 
