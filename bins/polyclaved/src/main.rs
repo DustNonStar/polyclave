@@ -157,9 +157,8 @@ async fn serve(state: PathBuf) -> io::Result<()> {
         stream.clone(),
     )
     .await?;
-    for id in store.hub_idle_sessions().map_err(io::Error::other)? {
-        hub.kick(id);
-    }
+    hub.wake_idle_sessions_on_startup()
+        .map_err(io::Error::other)?;
     let observer_hub = hub.clone();
     hub.start_notification_dispatcher().await;
     hub.start_mesh_heartbeat().await;

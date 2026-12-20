@@ -4843,6 +4843,12 @@ impl Hub {
             }
         }
     }
+    pub(crate) fn wake_idle_sessions_on_startup(&self) -> Result<(), polyclave_store::Error> {
+        for id in self.store.hub_idle_sessions()? {
+            self.kick_if_internal_control(id);
+        }
+        Ok(())
+    }
     pub fn kick(&self, session: String) {
         let mut active = self.lifecycle.sessions.lock().unwrap();
         if self.is_closed() {

@@ -397,3 +397,173 @@ async fn http_control_mode_endpoints_handle_auth_roundtrip_stale_epoch_and_valid
 
     hub.close().await;
 }
+
+async fn open_test_hub_at(state_dir: &std::path::Path, db_path: &std::path::Path) -> Hub {
+    let store = Store::open(db_path).unwrap();
+    let runs = RunManager::new(
+        store.clone(),
+        Arc::new(polyclave_core::mirror::MirrorManager::new(state_dir).unwrap()),
+    );
+    let runner = TurnRunner::new(
+        runs.clone(),
+        state_dir,
+        "fixture-host".into(),
+        polyclave_core::runner::RunnerConfig {
+            supervisor: "offline".into(),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: "offline".into(),
+            claude: "offline".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (stream, _rx) = broadcast::channel(64);
+    Hub::new(
+        store,
+        runs,
+        runner,
+        "fixture-host".into(),
+        state_dir.to_path_buf(),
+        stream,
+    )
+    .await
+    .unwrap()
+}
+
+fn queued_unclaimed_count(hub: &Hub, session: &str) -> i64 {
+    hub.store
+        .read({
+            let session = session.to_owned();
+            move |db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM messages WHERE session_id=?1 AND queued=1 AND turn_id IS NULL",
+                    [session],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn startup_wake_respects_external_hub_mode_preserves_queue_and_allows_manual_or_restored_wake(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("hub.db");
+    let repo_hub = dir.path().join("repo-hub");
+    let repo_mgr = dir.path().join("repo-mgr");
+    std::fs::create_dir_all(&repo_hub).unwrap();
+    std::fs::create_dir_all(&repo_mgr).unwrap();
+    let repo_hub_str = repo_hub.to_str().unwrap().to_owned();
+    let repo_mgr_str = repo_mgr.to_str().unwrap().to_owned();
+
+    // Seed persistent DB with a hub session, a manager session, queued events,
+    // and both projects set to external_hub before daemon restart.
+    {
+        let store = Store::open(&db_path).unwrap();
+        let hub_repo = repo_hub_str.clone();
+        let mgr_repo = repo_mgr_str.clone();
+        store
+            .write(move |db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('api','API','openai_compat','[\"m1\"]','now');",
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','Hub','hub',?1,'api','m1','now')",
+                    [&hub_repo],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('mgr','Manager','manager',?1,'api','m1','now')",
+                    [&mgr_repo],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .set_project_control_state(
+                &repo_hub_str,
+                ControlMode::ExternalHub,
+                Some(1),
+                Some("lead"),
+            )
+            .unwrap();
+        store
+            .set_project_control_state(
+                &repo_mgr_str,
+                ControlMode::ExternalHub,
+                Some(1),
+                Some("lead"),
+            )
+            .unwrap();
+        store
+            .hub_enqueue("hub", "receipt-1", "run completed while external")
+            .unwrap();
+        store
+            .hub_enqueue("mgr", "scm-event-1", "ci finished while external")
+            .unwrap();
+        let mut idle = store.hub_idle_sessions().unwrap();
+        idle.sort();
+        assert_eq!(idle, vec!["hub", "mgr"]);
+    }
+
+    // Restart #1 in persistent external_hub mode: startup wake must skip both
+    // queued internal Hub and Manager sessions without claiming turns.
+    let hub_ext = open_test_hub_at(dir.path(), &db_path).await;
+    let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *hub_ext.lifecycle.claim_fault.lock().unwrap() = Some((entered_tx, release_rx));
+
+    hub_ext.wake_idle_sessions_on_startup().unwrap();
+    assert!(hub_ext.lifecycle.sessions.lock().unwrap().is_empty());
+    assert!(entered_rx.try_recv().is_err());
+    assert_eq!(queued_unclaimed_count(&hub_ext, "hub"), 1);
+    assert_eq!(queued_unclaimed_count(&hub_ext, "mgr"), 1);
+    assert_eq!(table_count(&hub_ext, "turns"), 0);
+
+    // Explicit manual wake still works even while external_hub mode is active.
+    hub_ext.kick("hub".into());
+    tokio::time::timeout(Duration::from_secs(5), &mut entered_rx)
+        .await
+        .expect("manual kick must still wake hub in external_hub mode")
+        .unwrap();
+    let _ = release_tx.send(());
+    hub_ext.close().await;
+
+    // Claim fault returned before hub_claim, so queued messages remain intact.
+    let store_between = Store::open(&db_path).unwrap();
+    let mut idle_between = store_between.hub_idle_sessions().unwrap();
+    idle_between.sort();
+    assert_eq!(idle_between, vec!["hub", "mgr"]);
+    // Switch only repo_hub back to internal_hub; repo_mgr stays external_hub.
+    store_between
+        .set_project_control_state(&repo_hub_str, ControlMode::InternalHub, Some(2), None)
+        .unwrap();
+    drop(store_between);
+
+    // Restart #2: startup wake claims the internal_hub session while keeping
+    // the external_hub manager session suppressed and queued.
+    let hub_mixed = open_test_hub_at(dir.path(), &db_path).await;
+    let (entered_tx2, mut entered_rx2) = tokio::sync::oneshot::channel();
+    let (release_tx2, release_rx2) = tokio::sync::oneshot::channel();
+    *hub_mixed.lifecycle.claim_fault.lock().unwrap() = Some((entered_tx2, release_rx2));
+
+    hub_mixed.wake_idle_sessions_on_startup().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), &mut entered_rx2)
+        .await
+        .expect("startup wake must wake session once restored to internal_hub mode")
+        .unwrap();
+    {
+        let active = hub_mixed.lifecycle.sessions.lock().unwrap();
+        assert!(active.contains_key("hub"));
+        assert!(!active.contains_key("mgr"));
+    }
+    assert_eq!(queued_unclaimed_count(&hub_mixed, "hub"), 1);
+    assert_eq!(queued_unclaimed_count(&hub_mixed, "mgr"), 1);
+    assert_eq!(table_count(&hub_mixed, "turns"), 0);
+    let _ = release_tx2.send(());
+    hub_mixed.close().await;
+}
