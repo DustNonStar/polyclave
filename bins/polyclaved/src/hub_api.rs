@@ -5640,6 +5640,31 @@ mod stage2_host_executors_tests {
     use super::*;
     use polyclave_proto::ReviewVerdict;
 
+    #[test]
+    fn one_shot_cli_args_default_mode_for_codex_and_claude() {
+    let codex_default_strs: Vec<String> = one_shot_cli_args(Vendor::Codex, "default", None)
+        .unwrap()
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        codex_default_strs,
+        vec![
+            "exec",
+            "--json",
+            "--sandbox",
+            "read-only",
+            "--color",
+            "never",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.remote_plugin=false",
+            "-",
+        ]
+    );
+    }
+
     struct ReplySequence(std::sync::Mutex<Vec<String>>);
     impl HubModelProvider for ReplySequence {
         fn complete(
