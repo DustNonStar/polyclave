@@ -919,6 +919,10 @@ fn one_shot_cli_args_with_patch_and_profile(
                     "read-only",
                     "--color",
                     "never",
+                    "-c",
+                    "features.plugins=false",
+                    "-c",
+                    "features.remote_plugin=false",
                 ]
                 .into_iter()
                 .map(Into::into),

@@ -302,6 +302,232 @@ fn claude_wrapper(root: &FsPath, name: &str, script: &str) -> PathBuf {
     wrapper
 }
 
+fn argv_cli_wrapper(root: &FsPath, name: &str, script: &str) -> PathBuf {
+    let py = root.join(format!("{name}.py"));
+    let wrapper = root.join(name);
+    fs::write(&py, script).unwrap();
+    executable(
+        &wrapper,
+        &format!("#!/bin/sh\nexec python3 -u '{}' \"$@\"\n", py.display()),
+    );
+    wrapper
+}
+
+#[tokio::test]
+async fn codex_one_shot_disables_local_and_remote_plugins_before_stdin() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let work = root.path().join("work");
+    let hub_homes = state.join("hub-homes");
+    let home = hub_homes.join("codex");
+    for dir in [&state, &work, &hub_homes, &home] {
+        polyclave_os::create_private_dir(dir).unwrap();
+    }
+
+    let mode_file = root.path().join("mode.txt");
+    let invocations_file = root.path().join("invocations.log");
+    let reject_file = root.path().join("reject.log");
+    let stdin_read_file = root.path().join("stdin_read.log");
+
+    let cli = argv_cli_wrapper(
+        root.path(),
+        "fake-codex-plugins",
+        &format!(
+            r#"
+import json, os, sys
+from pathlib import Path
+
+mode_path = Path({mode_file:?})
+invocations = Path({invocations_file:?})
+reject = Path({reject_file:?})
+stdin_read = Path({stdin_read_file:?})
+expected_home = {expected_home:?}
+
+with invocations.open("a") as f:
+    f.write("call\n")
+
+def fail(msg):
+    reject.write_text(msg)
+    sys.stderr.write(msg + "\n")
+    sys.exit(2)
+
+mode = mode_path.read_text().strip()
+argv = sys.argv[1:]
+
+if "POLYCLAVE_MCP_TOKEN" in os.environ:
+    fail("unexpected POLYCLAVE_MCP_TOKEN in env")
+actual_home = os.environ.get("CODEX_HOME")
+if not actual_home or not os.path.samefile(actual_home, expected_home):
+    fail(f"unexpected CODEX_HOME: {{actual_home!r}}")
+if any("mcp_servers" in a or "POLYCLAVE_MCP_TOKEN" in a for a in argv):
+    fail(f"unexpected host MCP arg in {{argv!r}}")
+if not argv or argv[-1] != "-":
+    fail(f"missing trailing stdin marker '-': {{argv!r}}")
+
+before = argv[:-1]
+plugin_mentions = [
+    a for a in argv if "features.plugins" in a or "features.remote_plugin" in a
+]
+pairs = []
+i = 0
+while i < len(before):
+    if before[i] == "-c" and i + 1 < len(before):
+        if before[i + 1] in ("features.plugins=false", "features.remote_plugin=false"):
+            pairs.append(before[i + 1])
+            i += 2
+            continue
+    i += 1
+
+if pairs != ["features.plugins=false", "features.remote_plugin=false"] or plugin_mentions != pairs:
+    fail(f"bad plugin controls before '-': pairs={{pairs!r}} mentions={{plugin_mentions!r}} argv={{argv!r}}")
+
+expected = {{
+    "default": [
+        "exec", "--json", "--sandbox", "read-only", "--color", "never",
+        "-c", "features.plugins=false", "-c", "features.remote_plugin=false", "-",
+    ],
+    "explicit": [
+        "exec", "--json", "--sandbox", "read-only", "--color", "never",
+        "-c", "features.plugins=false", "-c", "features.remote_plugin=false",
+        "-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="xhigh"', "-",
+    ],
+}}[mode]
+if argv != expected:
+    fail(f"argv mismatch for {{mode}}: got={{argv!r}} expected={{expected!r}}")
+
+stdin_read.write_text("read\n")
+data = sys.stdin.read()
+expected_prompt = f"USER:\nreview-{{mode}}\n\n"
+if data != expected_prompt:
+    fail(f"stdin mismatch: {{data!r}}")
+
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": f"codex-ok-{{mode}}"}}}}))
+"#,
+            mode_file = mode_file.to_str().unwrap(),
+            invocations_file = invocations_file.to_str().unwrap(),
+            reject_file = reject_file.to_str().unwrap(),
+            stdin_read_file = stdin_read_file.to_str().unwrap(),
+            expected_home = home.to_str().unwrap(),
+        ),
+    );
+
+    // Confirm the fake executable rejects absent and contradictory flags before reading stdin.
+    for (case, bad_args) in [
+        (
+            "missing",
+            vec![
+                "exec",
+                "--json",
+                "--sandbox",
+                "read-only",
+                "--color",
+                "never",
+                "-",
+            ],
+        ),
+        (
+            "contradictory",
+            vec![
+                "exec",
+                "--json",
+                "--sandbox",
+                "read-only",
+                "--color",
+                "never",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "features.plugins=true",
+                "-c",
+                "features.remote_plugin=false",
+                "-",
+            ],
+        ),
+    ] {
+        fs::write(&mode_file, "default").unwrap();
+        let _ = fs::remove_file(&reject_file);
+        let _ = fs::remove_file(&stdin_read_file);
+        let output = Command::new(&cli)
+            .args(&bad_args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CODEX_HOME", &home)
+            .stdin(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{case} case should be rejected");
+        assert!(
+            reject_file.exists(),
+            "{case} case should record rejection reason"
+        );
+        assert!(
+            !stdin_read_file.exists(),
+            "{case} case must reject before reading stdin"
+        );
+    }
+
+    let provider = OneShotCliModelProvider {
+        vendor: Vendor::Codex,
+        executable: cli,
+        state,
+        isolated_home: home.clone(),
+        workdir: work,
+        seat_repo: None,
+        store: None,
+        repo_cwd: None,
+        dsh_user_patch_override: None,
+    };
+
+    for (mode, model, effort) in [
+        ("default", "default", None),
+        (
+            "explicit",
+            "gpt-6.2-sol",
+            Some(polyclave_proto::ReasoningEffort::Max),
+        ),
+    ] {
+        fs::write(&mode_file, mode).unwrap();
+        let _ = fs::remove_file(&invocations_file);
+        let _ = fs::remove_file(&reject_file);
+        let _ = fs::remove_file(&stdin_read_file);
+
+        let reply = provider
+            .complete(
+                HubRequest {
+                    model: model.into(),
+                    reasoning_effort: effort,
+                    messages: vec![ChatMessage::text(Role::User, format!("review-{mode}"))],
+                    tools: Vec::new(),
+                },
+                broadcast::channel(8).0,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                let reason = fs::read_to_string(&reject_file).unwrap_or_default();
+                let read = stdin_read_file.exists();
+                panic!("mode={mode} failed: {e:?}; reject={reason:?}; stdin_read={read}");
+            });
+
+        assert_eq!(reply.text, format!("codex-ok-{mode}"));
+        assert_eq!(
+            fs::read_to_string(&invocations_file).unwrap(),
+            "call\n",
+            "mode={mode} must invoke CLI exactly once"
+        );
+        assert!(stdin_read_file.exists());
+        assert!(
+            !reject_file.exists(),
+            "unexpected rejection: {:?}",
+            fs::read_to_string(&reject_file)
+        );
+        assert_eq!(
+            fs::read_dir(&home).unwrap().count(),
+            0,
+            "mode={mode} must clean up per-invocation scratch dir"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_shot_redacts_launch_secrets_across_pr_gate_council_and_cancel() {
     const SYNTHETIC_TOKEN: &str = "syn-r31-oneshot-marker-987654";

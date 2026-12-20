@@ -9593,10 +9593,36 @@ fn one_shot_cli_args_passes_reasoning_effort_for_codex_and_claude() {
             "read-only",
             "--color",
             "never",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.remote_plugin=false",
             "-m",
             "gpt-6.2-sol",
             "-c",
             "model_reasoning_effort=\"xhigh\"",
+            "-",
+        ]
+    );
+
+    let codex_default_strs: Vec<String> = one_shot_cli_args(Vendor::Codex, "default", None)
+        .unwrap()
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        codex_default_strs,
+        vec![
+            "exec",
+            "--json",
+            "--sandbox",
+            "read-only",
+            "--color",
+            "never",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.remote_plugin=false",
             "-",
         ]
     );
