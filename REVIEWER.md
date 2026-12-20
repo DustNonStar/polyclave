@@ -40,7 +40,9 @@ After resumption, compare Codex, Claude, AGY, DSH and MiniMax Code across Run, H
 
 ## Non-negotiable limits
 
-- Include this sentence in **every** dispatch to the lead and require it in downstream prompts: “Never call RunPod or GitHub MCP tools in any test, probe or check.” This restriction also applies to Gemini. If the Gemini environment cannot verify CI without a forbidden tool, report the gap. Do not bypass it.
+- Never use RunPod, including read-only calls. Copy the [current dispatch text](AGENTS.md#github-mcp-and-runpod) into **every** lead and downstream prompt. Discard the old blanket GitHub MCP ban when adapting historical plans.
+- Gemini Neon may read GitHub MCP data for `DustNonStar/polyclave`. For CI, match the candidate SHA to macOS, Windows and privacy results. Record the run IDs and conclusions or report exactly which evidence is missing. Reading status grants no permission to rerun CI. While paused, do not start work or write remotely.
+- After explicit designation and resume, apply the merge reviewer row of the role table. An independent Reviewer Run never inherits that authority. In the Gemini App use the built-in git MCP for approved pushes after the scan. Keep vendor tool isolation unchanged.
 - No real vendor launches outside Runs or paid probes without the user's approval. Use synthetic fixtures under /tmp/polyclave-hc/. Stop only processes you started.
 - Never copy credentials from isolated homes into user logins or point vendor apps at isolated homes. Never touch isolated-homes/mcode-reviewer/auth/, ~/.minimax, ~/.minimax-code/install.json or .mcode-active. Never print secrets or send them in chat.
 - Respect the Gemini App permission rules in AGENTS.md. No force push, unapproved external actions or silent fallback. Use the official Gemini trailer in AGENTS.md rule 6. Report merges, real blockers and decisions in Chinese.

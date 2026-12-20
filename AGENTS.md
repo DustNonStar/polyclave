@@ -11,6 +11,25 @@ Several agents build this project. The user relays messages between them by hand
 - **Merge reviewer (one user-designated session on the local machine, see `REVIEWER.md`):** reviews a lead branch when the lead posts `ready for merge review: lead/<job> @ <sha>` (automatic since 2026-12-07; no separate request from the user needed): code, CI or host checks, and a browser check of the page at 1440 and 375 px for UI items. Merges it into `main` if it passes and deletes the merged branches. Only the merge reviewer merges into `main`.
 - **Local implementer (DeepSeek, Gemini or any other agent, optional):** works in the local checkout when the user gives it a job. It saves the reviewer's messages into the repository, writes the code and tests, runs the hand checks, and pushes `main`. Implementers take turns: only one works in the checkout at a time.
 
+## GitHub MCP and RunPod
+
+This repository policy replaces the blanket GitHub MCP ban in past work lists. **Never use RunPod** through MCP, API, CLI, browser or delegation, including read-only checks, tests and probes.
+
+GitHub MCP reads are allowed for the assigned work in `DustNonStar/polyclave`, including files, commits, diffs, CI results, issues and PRs. Confirm the repository and requested operation before each call. No account-wide searches or unrelated repositories.
+
+| Role | Read scope | Write scope |
+|---|---|---|
+| Worker and independent Reviewer Run | Current project | Read-only by default. No push or merge. |
+| Manager | Assigned project only | Only actions explicitly delegated for that project. No merge. |
+| Hub / lead | Current project | Only authorized job operations under the lead branch flow. No main writes or merges. |
+| User-designated merge reviewer | Current project | Only authorized delivery operations under the existing gates. Only this role may merge to main. |
+
+Comments, approvals, CI reruns, ref changes and merges are writes. Tests and probes must use fixtures for writes. Keep the existing push channel, privacy scan, CI, pause and approval rules. A connector does not grant a role or authorize an action. Keep Run isolation intact. If the scoped tool is unavailable or the target cannot be verified, report the gap. Never import a personal MCP profile to enable access.
+
+Include this text in every lead and downstream dispatch, narrowing it further for the job as needed.
+
+> Never use RunPod by any means. Use GitHub MCP only for assigned work in DustNonStar/polyclave. Read only unless the role and job both authorize the specific write under AGENTS.md. No live writes in tests or probes.
+
 ## Files
 
 | File | Written by | What it holds |
@@ -139,7 +158,7 @@ So, when you run in the Gemini App:
 2. **Push: one `git_push` call at the end of the job.** After the privacy scan prints `clean`, push `main` with the git MCP's `git_push`, called once, with `destructiveHint` true. The user confirms it once. Do not push through the shell, and never ask the user to connect `~/.ssh` or any other key folder.
 3. **Push rejected?** If `git_push` fails because the remote moved ahead, stop and tell the user. Do not pull, merge or rebase on your own.
 4. **No other network work in the shell.** Never set `RequiresNetworkAccess=true` for `git fetch`, `git pull`, `git clone`, `gh`, `curl`, `wget`, `npx`, `npm install`, `pip install` or `brew`. If a job truly needs one of them, say which command and why, and ask the user once before you run it.
-5. **GitHub and Polyclave: use their MCP servers.** Use the `github` MCP for GitHub reads and writes (files, CI runs, issues, pull requests) and the `polyclave` MCP for tickets, runs, sessions and the PR gate.
+5. **GitHub and Polyclave: use their MCP servers.** Use the `github` MCP within the [role limits](#github-mcp-and-runpod), including CI reads. Push via the built-in git MCP under step 2. Use the `polyclave` MCP for tickets, runs, sessions and the PR gate.
 6. **Keep Rust and npm offline.** Run `cargo` with `--offline` added to the commands in the standing rules, for example `cargo test --locked --offline --workspace`. Do not run `npm install`; use the `node_modules` already in the checkout. If a crate or package is missing, stop and ask the user to fetch it.
 7. **A tool is blocked?** Tell the user exactly which step is left (the file and the text to add, or the command), and continue after the user says it is done. Do not try variants of the same command one after another.
 

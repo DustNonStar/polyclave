@@ -4,7 +4,7 @@
 
 Check NEXT.md first. A pause overrides all dispatch examples below.
 
-Apply the Review cadence in AGENTS.md. Workers run relevant checks per Task. Send a final-code signal with SHA immediately so the merge reviewer can start the host suite during independent review. Include in review prompts: read the whole diff, run bounded targeted checks only, no workspace suite, report sandbox gaps. Send a concise verdict and fenced report. Route mechanical findings to the merge reviewer for verification before spending another Run. Never call RunPod or GitHub MCP tools in any test, probe or check. Repeat this in every dispatch.
+Apply the Review cadence in AGENTS.md. Workers run relevant checks per Task. Send a final-code signal with SHA immediately so the merge reviewer can start the host suite during independent review. Include in review prompts: read the whole diff, run bounded targeted checks only, no workspace suite, report sandbox gaps. Send a concise verdict and fenced report. Route mechanical findings to the merge reviewer for verification before spending another Run. Never use RunPod. Copy the [GitHub MCP and RunPod dispatch text](../../AGENTS.md#github-mcp-and-runpod) into every Worker and Reviewer prompt. Allow assigned repository reads only for these Runs. Keep stricter offline task limits.
 
 ## Planning after the audit
 

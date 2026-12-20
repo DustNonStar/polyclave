@@ -117,6 +117,8 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-20)
 
+- **Gemini Neon handoff.** Follow the [role table and dispatch text](AGENTS.md#github-mcp-and-runpod) and [takeover steps](REVIEWER.md). Scoped GitHub MCP reads including CI are permitted. RunPod remains prohibited. This policy update changes neither the installed tool inventory nor the pause.
+
 - **Paused after M02-5.** No new work authorized. Hub s51f53f46 acknowledged the pause in message 3059. See the last verdict for the final disposition of t3b07c3fc.
 - **Handoff:** [Gemini Neon trial](REVIEWER.md). The user decides when to resume. No automatic dispatch, timer restart or parallel reviewers assuming ownership.
 - **Remaining:** external tool inventory verification in M02, then M09 Manager base and M10. Manager acceptance and grouped wakeups remain design work.
