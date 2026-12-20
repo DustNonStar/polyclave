@@ -914,6 +914,413 @@ sys.exit(3)
         .unwrap();
 }
 
+#[cfg(unix)]
+#[derive(Default)]
+struct TurnDeltaLog {
+    current: Vec<String>,
+    turns: Vec<(bool, Vec<String>)>,
+}
+
+#[cfg(unix)]
+impl TurnDeltaLog {
+    fn record(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::TextDelta { text } => self.current.push(text),
+            AgentEvent::Finished { success } => {
+                let deltas = std::mem::take(&mut self.current);
+                self.turns.push((success, deltas));
+            }
+            AgentEvent::Session { .. } | AgentEvent::ReasoningDelta { .. } => {}
+        }
+    }
+
+    fn all_text(&self) -> String {
+        self.turns
+            .iter()
+            .flat_map(|(_, deltas)| deltas.iter())
+            .chain(self.current.iter())
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+fn write_redactor_tail_wrapper(
+    path: &std::path::Path,
+    marker: &str,
+    prefix_len: usize,
+    emit_success: bool,
+    exit_code: i32,
+    barrier: Option<std::net::SocketAddr>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let barrier_py = match barrier {
+        Some(addr) => format!(
+            r#"import socket
+sock = socket.create_connection(({host:?}, {port}), timeout=10)
+sock.sendall(b"ready\n")
+sock.settimeout(None)
+sock.recv(1)"#,
+            host = addr.ip().to_string(),
+            port = addr.port(),
+        ),
+        None => String::new(),
+    };
+    let success_py = if emit_success {
+        r#"print(json.dumps({"type":"turn.completed"}), flush=True)"#
+    } else {
+        ""
+    };
+    let script = format!(
+        r#"#!/bin/sh
+exec python3 -c '
+import json, os, sys
+sys.stdin.read()
+token = os.environ["POLYCLAVE_MCP_TOKEN"]
+print(json.dumps({{"type":"item.completed","item":{{"type":"agent_message","text":{marker:?} + token[:{prefix_len}]}}}}), flush=True)
+{success_py}
+{barrier_py}
+sys.exit({exit_code})
+'
+"#
+    );
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+fn turn_tokens(manager: &RunManager, run_id: &str) -> Vec<String> {
+    manager
+        .store
+        .read(|db| {
+            let mut stmt =
+                db.prepare("SELECT mcp_token FROM turns WHERE run_id = ?1 ORDER BY id")?;
+            let rows = stmt
+                .query_map([run_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn assert_no_token_leaks(manager: &RunManager, run_id: &str, text: &str, detail: Option<&str>) {
+    let detail = detail.unwrap_or("");
+    manager
+        .store
+        .read(|db| {
+            let prefix_leaks: i64 = db.query_row(
+                "SELECT count(*) FROM turns t
+                 LEFT JOIN change_log c
+                   ON instr(c.payload_json, substr(t.mcp_token, 1, 12)) > 0
+                 WHERE t.run_id = ?1
+                   AND (c.seq IS NOT NULL
+                        OR instr(?2, substr(t.mcp_token, 1, 12)) > 0
+                        OR instr(?3, substr(t.mcp_token, 1, 12)) > 0)",
+                [run_id, text, detail],
+                |r| r.get(0),
+            )?;
+            assert_eq!(prefix_leaks, 0, "turn token prefix leaked for run {run_id}");
+            let full_leaks: i64 = db.query_row(
+                "SELECT count(*) FROM turns t
+                 LEFT JOIN change_log c
+                   ON instr(c.payload_json, t.mcp_token) > 0
+                 WHERE t.run_id = ?1
+                   AND (c.seq IS NOT NULL
+                        OR instr(?2, t.mcp_token) > 0
+                        OR instr(?3, t.mcp_token) > 0)",
+                [run_id, text, detail],
+                |r| r.get(0),
+            )?;
+            assert_eq!(full_leaks, 0, "full turn token leaked for run {run_id}");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(unix)]
+fn redactor_tail_runner(
+    manager: &RunManager,
+    state: &std::path::Path,
+    codex_home: &std::path::Path,
+    codex: std::path::PathBuf,
+    on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
+) -> TurnRunner {
+    std::fs::create_dir_all(codex_home).unwrap();
+    std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
+    TurnRunner::new(
+        manager.clone(),
+        state,
+        "worker-suite".into(),
+        RunnerConfig {
+            supervisor: env!("CARGO_BIN_EXE_polyclave-fake-agent").into(),
+            codex,
+            claude: "unavailable".into(),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            worker_isolation: None,
+        },
+        move |_, ev| on_event(ev),
+    )
+    .unwrap()
+    .with_codex_user_home(codex_home.to_path_buf())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redactor_tail_releases_token_prefixes_on_clean_completion() {
+    let marker = "tail-probe:";
+    for prefix_len in [1usize, 3usize] {
+        let (tmp, manager, request) = repository();
+        let state = tmp.path().join("state");
+        let codex_home = tmp.path().join("codex-home");
+        let fake = tmp.path().join(format!("tail-release-{prefix_len}"));
+        write_redactor_tail_wrapper(&fake, marker, prefix_len, true, 0, None);
+        let log = Arc::new(Mutex::new(TurnDeltaLog::default()));
+        let log_sink = log.clone();
+        let runner = redactor_tail_runner(&manager, &state, &codex_home, fake, move |ev| {
+            log_sink.lock().unwrap().record(ev);
+        });
+        let (admitted, _) = manager.accept(request).unwrap();
+        let settled = finished(
+            runner
+                .schedule(&admitted.id, TurnMode::Start, "fixture".into())
+                .unwrap(),
+        )
+        .await;
+        let tokens = turn_tokens(&manager, &admitted.id);
+        assert!(!tokens.is_empty(), "expected at least one turn");
+        let (all_text, unfinished, turns) = {
+            let log = log.lock().unwrap();
+            (log.all_text(), log.current.clone(), log.turns.clone())
+        };
+        assert!(
+            unfinished.is_empty(),
+            "leftover unfinished deltas for prefix_len={prefix_len}: {unfinished:?}"
+        );
+        assert_eq!(
+            turns.len(),
+            tokens.len(),
+            "expected one Finished event per turn for prefix_len={prefix_len} (status={:?}, detail={:?})",
+            settled.status,
+            settled.detail
+        );
+        for (idx, token) in tokens.iter().enumerate() {
+            let expected_tail = &token[..prefix_len];
+            let expected = format!("{marker}{expected_tail}");
+            let (success, deltas) = &turns[idx];
+            assert!(
+                *success,
+                "turn {idx} (prefix_len={prefix_len}) should finish cleanly"
+            );
+            assert_eq!(
+                deltas.len(),
+                2,
+                "turn {idx} (prefix_len={prefix_len}) should emit safe prefix then EOF-flushed tail: {deltas:?}"
+            );
+            assert_eq!(
+                deltas[0], marker,
+                "turn {idx} (prefix_len={prefix_len}) first delta must exclude buffered prefix"
+            );
+            assert_eq!(
+                deltas[1], expected_tail,
+                "turn {idx} (prefix_len={prefix_len}) flushed tail must match token prefix"
+            );
+            assert_eq!(deltas.concat(), expected);
+        }
+        assert_no_token_leaks(&manager, &admitted.id, &all_text, settled.detail.as_deref());
+        assert!(state.join("tmp").read_dir().unwrap().next().is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redactor_tail_stays_suppressed_without_native_success_frame() {
+    let marker = "tail-probe:";
+    for prefix_len in [1usize, 3usize] {
+        let (tmp, manager, request) = repository();
+        let state = tmp.path().join("state");
+        let codex_home = tmp.path().join("codex-home");
+        let fake = tmp
+            .path()
+            .join(format!("tail-missing-success-{prefix_len}"));
+        write_redactor_tail_wrapper(&fake, marker, prefix_len, false, 0, None);
+        let log = Arc::new(Mutex::new(TurnDeltaLog::default()));
+        let log_sink = log.clone();
+        let runner = redactor_tail_runner(&manager, &state, &codex_home, fake, move |ev| {
+            log_sink.lock().unwrap().record(ev);
+        });
+        let (admitted, _) = manager.accept(request).unwrap();
+        let settled = finished(
+            runner
+                .schedule(&admitted.id, TurnMode::Start, "fixture".into())
+                .unwrap(),
+        )
+        .await;
+        let tokens = turn_tokens(&manager, &admitted.id);
+        assert!(!tokens.is_empty(), "expected at least one turn");
+        let (all_text, deltas, turns) = {
+            let log = log.lock().unwrap();
+            (log.all_text(), log.current.clone(), log.turns.clone())
+        };
+        assert!(
+            turns.is_empty(),
+            "missing success frame must not emit Finished for prefix_len={prefix_len}: {turns:?}"
+        );
+        assert_eq!(
+            deltas.len(),
+            tokens.len(),
+            "expected only safe prefix delta per turn for prefix_len={prefix_len}: {deltas:?} (status={:?}, detail={:?})",
+            settled.status,
+            settled.detail
+        );
+        assert!(
+            deltas.iter().all(|d| d == marker),
+            "undecided tail leaked without native success frame for prefix_len={prefix_len}: {deltas:?}"
+        );
+        assert_no_token_leaks(&manager, &admitted.id, &all_text, settled.detail.as_deref());
+        assert!(state.join("tmp").read_dir().unwrap().next().is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redactor_tail_stays_suppressed_on_nonzero_exit() {
+    let marker = "tail-probe:";
+    let (tmp, manager, request) = repository();
+    let state = tmp.path().join("state");
+    let codex_home = tmp.path().join("codex-home");
+    let fake = tmp.path().join("tail-nonzero-exit");
+    write_redactor_tail_wrapper(&fake, marker, 3, true, 3, None);
+    let log = Arc::new(Mutex::new(TurnDeltaLog::default()));
+    let log_sink = log.clone();
+    let runner = redactor_tail_runner(&manager, &state, &codex_home, fake, move |ev| {
+        log_sink.lock().unwrap().record(ev);
+    });
+    let (admitted, _) = manager.accept(request).unwrap();
+    let settled = finished(
+        runner
+            .schedule(&admitted.id, TurnMode::Start, "fixture".into())
+            .unwrap(),
+    )
+    .await;
+    let tokens = turn_tokens(&manager, &admitted.id);
+    assert!(!tokens.is_empty(), "expected at least one turn");
+    let (all_text, unfinished, turns) = {
+        let log = log.lock().unwrap();
+        (log.all_text(), log.current.clone(), log.turns.clone())
+    };
+    assert!(
+        unfinished.is_empty(),
+        "leftover unfinished deltas on non-zero exit: {unfinished:?}"
+    );
+    assert_eq!(
+        turns.len(),
+        tokens.len(),
+        "expected one Finished event per turn (status={:?}, detail={:?})",
+        settled.status,
+        settled.detail
+    );
+    for (idx, (success, deltas)) in turns.iter().enumerate() {
+        assert!(
+            !*success,
+            "non-zero exit turn {idx} must emit Finished {{ success: false }}"
+        );
+        assert_eq!(
+            deltas,
+            &[marker.to_owned()],
+            "non-zero exit turn {idx} must not release buffered tail: {deltas:?}"
+        );
+    }
+    assert_no_token_leaks(&manager, &admitted.id, &all_text, settled.detail.as_deref());
+    assert!(state.join("tmp").read_dir().unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redactor_tail_stays_suppressed_on_cancelled_turn() {
+    let marker = "cancel-probe:";
+    let (tmp, manager, request) = repository();
+    let state = tmp.path().join("state");
+    let codex_home = tmp.path().join("codex-home");
+    let barrier = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = barrier.local_addr().unwrap();
+    let fake = tmp.path().join("tail-cancelled");
+    write_redactor_tail_wrapper(&fake, marker, 3, true, 0, Some(address));
+    let log = Arc::new(Mutex::new(TurnDeltaLog::default()));
+    let log_sink = log.clone();
+    let (saw_prefix_tx, saw_prefix_rx) = tokio::sync::oneshot::channel::<()>();
+    let saw_prefix_tx = Arc::new(Mutex::new(Some(saw_prefix_tx)));
+    let runner = redactor_tail_runner(&manager, &state, &codex_home, fake, move |ev| {
+        if matches!(&ev, AgentEvent::TextDelta { text } if text == marker) {
+            if let Some(tx) = saw_prefix_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+        log_sink.lock().unwrap().record(ev);
+    });
+    let (admitted, _) = manager.accept(request).unwrap();
+    let job = runner
+        .schedule(&admitted.id, TurnMode::Start, "fixture".into())
+        .unwrap();
+    let (pending, _) = tokio::time::timeout(Duration::from_secs(10), barrier.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut signal = [0; 6];
+    let mut filled = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while filled < signal.len() {
+            pending.readable().await.unwrap();
+            match pending.try_read(&mut signal[filled..]) {
+                Ok(0) => panic!("barrier closed before ready signal"),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("barrier read error: {e}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(&signal, b"ready\n");
+    tokio::time::timeout(Duration::from_secs(10), saw_prefix_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    runner.cancel(&admitted.id).unwrap();
+    let settled = finished(job).await;
+    drop(pending);
+    let expected = if polyclave_os::hard_stop_excludes_writers() {
+        RunStatus::Interrupted
+    } else {
+        RunStatus::NeedsReview
+    };
+    assert_eq!(settled.status, expected);
+    let tokens = turn_tokens(&manager, &admitted.id);
+    assert_eq!(tokens.len(), 1, "cancelled turn must not retry");
+    let (all_text, unfinished, turns) = {
+        let log = log.lock().unwrap();
+        (log.all_text(), log.current.clone(), log.turns.clone())
+    };
+    assert!(
+        turns.iter().all(|(success, _)| !*success),
+        "cancelled turn must not emit Finished {{ success: true }}: {turns:?}"
+    );
+    let emitted_deltas: Vec<String> = turns
+        .into_iter()
+        .flat_map(|(_, deltas)| deltas)
+        .chain(unfinished)
+        .collect();
+    assert_eq!(
+        emitted_deltas,
+        vec![marker.to_owned()],
+        "cancelled turn must not release buffered tail: {emitted_deltas:?}"
+    );
+    assert_no_token_leaks(&manager, &admitted.id, &all_text, settled.detail.as_deref());
+    assert!(state.join("tmp").read_dir().unwrap().next().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn burst_at_worker_exit_drains_stdout_and_releases_turn() {
     let (tmp, manager, request) = repository();
