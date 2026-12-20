@@ -66,6 +66,15 @@ Several agents build this project. The user relays messages between them by hand
 2. **Acceptance through the real path.** Every work list names at least one test that exercises the production path end to end, not only the inner function. For process work that means through `spawn_supervised`, with a CLI launched the way real vendors launch: a `/bin/sh` wrapper that `exec`s a differently named binary, with long-lived helper children. For UI it means a browser test of the real interaction. The review Run must check that this test exists and would fail without the fix.
 3. **Early check, without blocking.** When the first working slice is on the branch — usually after the first one or two Tasks — send `early check ready: <branch> @ <sha>, what to try` with the steps that exercise it, **and keep going with the next Task in the same plan**; do not wait for an answer. The merge reviewer checks in parallel. If they find a problem, fix it on the same branch as part of the current or next Task (no rebase, no force-push). Stop and wait only when the reply says `stop`, or when the problem changes the design of the Tasks still to come.
 
+## Review cadence · 2026-12-19
+
+This replaces earlier per-Task full workspace instructions for this repository. It changes no product permissions, budget defaults or protected gates.
+
+- **Worker per Task.** Run formatting, relevant locked package checks and targeted regressions including the real entry path. Record red/green evidence, exact commands, passed and blocked tests, and scan the cumulative range from the job base before handoff. A filtered run matching zero tests proves nothing. Flag oversize files early. Never weaken existing tests.
+- **Lead at final code SHA.** Send the base, candidate SHA and Run IDs immediately. Dispatch one independent review of the full job diff, including callers and test changes. The Reviewer runs only relevant bounded checks. Use a 120 s limit per optional probe where supported. If reliable cancellation is unavailable, leave hang-prone checks to the host. Report the gap and continue static review. Never repeat the full workspace suite inside a review sandbox.
+- **Astra in parallel.** Start one isolated host gate on that candidate while review runs. Record SHA, log, exit and totals. Run `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace --no-fail-fast`. Reuse a passing result only for the same code with verified report-only differences. Retest changed code or tests. Keep required UI, generated protocol, privacy and exact-head native CI gates. Do not merge while required evidence is missing.
+- **Rework.** Astra may verify a purely mechanical correction after independent review without a second model when the sole finding concerns packaging, documentation, formatting or verbatim test relocation. Compare before/after, platform guards, discovery, assertions and production diff. Record proof and original verdict. Never convert REQUEST CHANGES to a model approval. If behavior, test meaning, permissions, coverage or a mandatory gate is affected or uncertain, obtain independent re-review of the affected task and interactions. Broaden for cross-task changes.
+
 ## Standing rules for implementers
 
 1. **Before you start, read:**
@@ -78,7 +87,7 @@ Several agents build this project. The user relays messages between them by hand
    - Work on the branch `NEXT.md` names.
    - Make one commit per item, with the message the work list gives.
    - Stage explicit paths with `git add <paths>`. Never use `git commit -a` or `git add -A`.
-3. **For v5, run `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace` after each task.** When protocol types or UI files change, also check `git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts` and run `tsc --noEmit`, `npm run build`, and `npm run test:browser` under `apps/polyclave-app/ui`.
+3. **For v5, follow the Review cadence above.** When protocol types or UI files change, also check `git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts` and run `tsc --noEmit`, `npm run build`, and `npm run test:browser` under `apps/polyclave-app/ui`.
 4. **Tests are the contract** (loosened by the user, 2026-12-08).
    - Never delete or skip a test, and never loosen an assertion so that the code passes.
    - A test written in the same job (not yet in `main`) may change freely.
@@ -110,7 +119,7 @@ Several agents build this project. The user relays messages between them by hand
    - Mark it `detail` or `direction`.
    - Commit it, push (or leave on branch per `NEXT.md`), and stop. Do not work around it.
 8. **Unfinished work.** Finished work that you cannot commit to `main` yet goes on a local branch `wip/<item>`. Commit it there and never push it. Say in `PLAN-ISSUES.md` that it exists.
-9. **Progress lines.** After each commit, append one progress line to `HANDOFF.md` under the job's heading: `- <sha> <message> — workspace tests: N passed`. If you run out of quota, the next agent continues from that line.
+9. **Progress lines.** After each commit, append one progress line to `HANDOFF.md` under the job's heading: `- <sha> <message> — targeted tests: N passed, blocked checks listed separately`. If you run out of quota, the next agent continues from that line.
 10. **"Complete" means** (user, 2026-12-08) the code is committed and every check that can run in the sandbox has passed. List the tests that only the host can run (loopback, nested `sandbox-exec`, `test_hub`, boot identity, CI). They do not make a Run incomplete.
 11. **Self-review & honest verification.** Run a self-review pass on your diff before handing back, and explicitly separate in `HANDOFF.md` what was verified only with offline fakes/mocks from what remains unverified in real environments.
 12. **Cleanup.** Stop every host, fake codex and browser you start, and say so in the report.

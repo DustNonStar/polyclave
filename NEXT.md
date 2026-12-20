@@ -4,7 +4,7 @@
 
 ## Active job · m02-one-shot
 
-[Work list](docs/superpowers/plans/2026-12-19-polyclave-v5-m02-one-shot.md). The user authorized continued work in roadmap order. One job at a time, with a 20-minute reviewer check. Loose gaps first, then M02 tool safety, M09 Manager base, M10. Escalate product decisions, unavailable models and quota limits. Never use RunPod or GitHub MCP tools in tests, probes or checks.
+[Work list](docs/superpowers/plans/2026-12-19-polyclave-v5-m02-one-shot.md). The user authorized continued work in roadmap order. One job at a time, with a 5-minute reviewer check. Loose gaps first, then M02 tool safety, M09 Manager base, M10. Escalate product decisions, unavailable models and quota limits. Never use RunPod or GitHub MCP tools in tests, probes or checks.
 
 ## Order (user, 2026-12-18)
 
@@ -84,5 +84,7 @@ Branch `lead/m00-docs` from the latest `main`. Two Tasks, one Worker Run each, o
 - **Done.** Append the report to `HANDOFF.md` on the branch and post `ready for merge review: lead/m00-docs @ <sha>`. The merge reviewer checks each change against the real help output and the README table, then merges.
 
 ## Models
+
+Apply [review cadence](AGENTS.md#review-cadence--2026-12-19) to all new jobs. Full host validation runs in parallel with the independent review.
 
 Lead: Hub session `s51f53f46` on DeepSeek Flash. Workers use agy Helium high or xhigh (use high for settle-squashed, verify support before selecting xhigh). Independent review uses dsh / deepseek-official/deepseek-flash / max, review_only. No silent fallback.
