@@ -947,6 +947,7 @@ fn one_shot_cli_args_with_patch_and_profile(
                     "",
                     "--setting-sources",
                     "",
+                    "--strict-mcp-config",
                 ]
                 .into_iter()
                 .map(Into::into),

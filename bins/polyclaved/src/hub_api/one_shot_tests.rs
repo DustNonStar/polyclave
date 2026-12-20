@@ -528,6 +528,240 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
     }
 }
 
+#[tokio::test]
+async fn claude_one_shot_restricts_to_empty_strict_mcp_config_before_input() {
+    // Isolate synthetic credentials and poison MCP env vars in a child copy of
+    // this test so we never mutate process env or touch personal config/logins.
+    if std::env::var_os("M02_CLAUDE_MCP_FIXTURE") != std::env::var_os("HOME")
+        || std::env::var_os("M02_CLAUDE_MCP_FIXTURE").is_none()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hub_api::one_shot_tests::claude_one_shot_restricts_to_empty_strict_mcp_config_before_input",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("POLYCLAVE_NO_KEYCHAIN", "1")
+            .env("M02_CLAUDE_MCP_FIXTURE", dir.path())
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-login")
+            .env("POLYCLAVE_MCP_TOKEN", "unrelated-token")
+            .env("POLYCLAVE_MCP_URL", "http://127.0.0.1:1/mcp")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(dir.path().join("verified").is_file());
+        return;
+    }
+
+    let root = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let state = root.join("state");
+    let work = root.join("work");
+    let hub_homes = state.join("hub-homes");
+    let home = hub_homes.join("claude");
+    for dir in [&state, &work, &hub_homes, &home] {
+        polyclave_os::create_private_dir(dir).unwrap();
+    }
+    // Inert user MCP config marker in synthetic HOME; must never be referenced.
+    polyclave_os::write_private_file(&root.join(".mcp.json"), b"{\"mcpServers\":{}}").unwrap();
+
+    let mode_file = root.join("mode.txt");
+    let invocations_file = root.join("invocations.log");
+    let reject_file = root.join("reject.log");
+    let stdin_read_file = root.join("stdin_read.log");
+
+    let cli = argv_cli_wrapper(
+        &root,
+        "fake-claude-strict-mcp",
+        &format!(
+            r#"
+import json, os, sys
+from pathlib import Path
+
+mode_path = Path({mode_file:?})
+invocations = Path({invocations_file:?})
+reject = Path({reject_file:?})
+stdin_read = Path({stdin_read_file:?})
+expected_home = {expected_home:?}
+
+with invocations.open("a") as f:
+    f.write("call\n")
+
+def fail(msg):
+    reject.write_text(msg)
+    sys.stderr.write(msg + "\n")
+    sys.exit(2)
+
+mode = mode_path.read_text().strip()
+argv = sys.argv[1:]
+
+for forbidden in ("POLYCLAVE_MCP_TOKEN", "POLYCLAVE_MCP_URL"):
+    if forbidden in os.environ:
+        fail(f"unexpected {{forbidden}} in env")
+actual_home = os.environ.get("CLAUDE_CONFIG_DIR")
+if not actual_home or not os.path.samefile(actual_home, expected_home):
+    fail(f"unexpected CLAUDE_CONFIG_DIR: {{actual_home!r}}")
+if any(
+    bad in a
+    for a in argv
+    for bad in ("--mcp-config", "mcp_servers", "POLYCLAVE_MCP_TOKEN", "127.0.0.1", "mcp.json")
+):
+    fail(f"unexpected MCP config/host arg in {{argv!r}}")
+if argv.count("--strict-mcp-config") != 1:
+    fail(f"expected single --strict-mcp-config in {{argv!r}}")
+
+expected = {{
+    "default": [
+        "-p", "--verbose", "--output-format", "stream-json",
+        "--tools", "", "--setting-sources", "", "--strict-mcp-config",
+    ],
+    "explicit": [
+        "-p", "--verbose", "--output-format", "stream-json",
+        "--tools", "", "--setting-sources", "", "--strict-mcp-config",
+        "--model", "opus", "--effort", "medium",
+    ],
+}}[mode]
+if argv != expected:
+    fail(f"argv mismatch for {{mode}}: got={{argv!r}} expected={{expected!r}}")
+
+stdin_read.write_text("read\n")
+data = sys.stdin.read()
+expected_prompt = f"USER:\nreview-{{mode}}\n\n"
+if data != expected_prompt:
+    fail(f"stdin mismatch: {{data!r}}")
+
+print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": f"claude-ok-{{mode}}"}}]}}}}))
+print(json.dumps({{"type": "result", "is_error": False, "subtype": "success"}}))
+"#,
+            mode_file = mode_file.to_str().unwrap(),
+            invocations_file = invocations_file.to_str().unwrap(),
+            reject_file = reject_file.to_str().unwrap(),
+            stdin_read_file = stdin_read_file.to_str().unwrap(),
+            expected_home = home.to_str().unwrap(),
+        ),
+    );
+
+    // Confirm the fake executable rejects missing or supplied MCP config before reading stdin.
+    for (case, bad_args) in [
+        (
+            "missing",
+            vec![
+                "-p",
+                "--verbose",
+                "--output-format",
+                "stream-json",
+                "--tools",
+                "",
+                "--setting-sources",
+                "",
+            ],
+        ),
+        (
+            "supplied-server",
+            vec![
+                "-p",
+                "--verbose",
+                "--output-format",
+                "stream-json",
+                "--tools",
+                "",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--mcp-config",
+                "/tmp/forbidden.json",
+            ],
+        ),
+    ] {
+        fs::write(&mode_file, "default").unwrap();
+        let _ = fs::remove_file(&reject_file);
+        let _ = fs::remove_file(&stdin_read_file);
+        let output = Command::new(&cli)
+            .args(&bad_args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDE_CONFIG_DIR", &home)
+            .stdin(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{case} case should be rejected");
+        assert!(
+            reject_file.exists(),
+            "{case} case should record rejection reason"
+        );
+        assert!(
+            !stdin_read_file.exists(),
+            "{case} case must reject before reading stdin"
+        );
+    }
+
+    let provider = OneShotCliModelProvider {
+        vendor: Vendor::Claude,
+        executable: cli,
+        state,
+        isolated_home: home.clone(),
+        workdir: work,
+        seat_repo: None,
+        store: None,
+        repo_cwd: None,
+        dsh_user_patch_override: None,
+    };
+
+    for (mode, model, effort) in [
+        ("default", "default", None),
+        (
+            "explicit",
+            "opus",
+            Some(polyclave_proto::ReasoningEffort::Medium),
+        ),
+    ] {
+        fs::write(&mode_file, mode).unwrap();
+        let _ = fs::remove_file(&invocations_file);
+        let _ = fs::remove_file(&reject_file);
+        let _ = fs::remove_file(&stdin_read_file);
+
+        let reply = provider
+            .complete(
+                HubRequest {
+                    model: model.into(),
+                    reasoning_effort: effort,
+                    messages: vec![ChatMessage::text(Role::User, format!("review-{mode}"))],
+                    tools: Vec::new(),
+                },
+                broadcast::channel(8).0,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                let reason = fs::read_to_string(&reject_file).unwrap_or_default();
+                let read = stdin_read_file.exists();
+                panic!("mode={mode} failed: {e:?}; reject={reason:?}; stdin_read={read}");
+            });
+
+        assert_eq!(reply.text, format!("claude-ok-{mode}"));
+        assert_eq!(
+            fs::read_to_string(&invocations_file).unwrap(),
+            "call\n",
+            "mode={mode} must invoke CLI exactly once"
+        );
+        assert!(stdin_read_file.exists());
+        assert!(
+            !reject_file.exists(),
+            "unexpected rejection: {:?}",
+            fs::read_to_string(&reject_file)
+        );
+        assert_eq!(
+            fs::read_dir(&home).unwrap().count(),
+            0,
+            "mode={mode} must clean up per-invocation scratch dir"
+        );
+    }
+
+    fs::write(root.join("verified"), "ok").unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_shot_redacts_launch_secrets_across_pr_gate_council_and_cancel() {
     const SYNTHETIC_TOKEN: &str = "syn-r31-oneshot-marker-987654";

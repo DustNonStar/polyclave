@@ -9626,10 +9626,31 @@ fn one_shot_cli_args_passes_reasoning_effort_for_codex_and_claude() {
             "",
             "--setting-sources",
             "",
+            "--strict-mcp-config",
             "--model",
             "opus",
             "--effort",
             "medium",
+        ]
+    );
+
+    let claude_default_strs: Vec<String> = one_shot_cli_args(Vendor::Claude, "default", None)
+        .unwrap()
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        claude_default_strs,
+        vec![
+            "-p",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "--tools",
+            "",
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
         ]
     );
 }
