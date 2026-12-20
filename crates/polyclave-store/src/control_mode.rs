@@ -44,6 +44,16 @@ pub struct ProjectControlState {
     pub updated_at: String,
 }
 
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = path.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
 fn repo_cwd_variants(repo_cwd: &str) -> Result<[String; 3]> {
     let trimmed = repo_cwd.trim();
     if trimmed.is_empty() {
@@ -54,10 +64,7 @@ fn repo_cwd_variants(repo_cwd: &str) -> Result<[String; 3]> {
         .ok()
         .and_then(|p| p.to_str().map(str::to_owned))
         .unwrap_or_else(|| raw.clone());
-    let canonical_clean = canonical_raw
-        .strip_prefix(r"\\?\")
-        .map(str::to_owned)
-        .unwrap_or_else(|| canonical_raw.clone());
+    let canonical_clean = strip_windows_verbatim_prefix(&canonical_raw);
     Ok([canonical_clean, canonical_raw, raw])
 }
 
@@ -203,9 +210,10 @@ mod tests {
             .to_str()
             .unwrap()
             .to_owned();
+        let expected_repo_cwd = strip_windows_verbatim_prefix(&canonical);
 
         let initial = store.get_project_control_state(repo_str).unwrap();
-        assert_eq!(initial.repo_cwd, canonical);
+        assert_eq!(initial.repo_cwd, expected_repo_cwd);
         assert_eq!(initial.control_mode, ControlMode::InternalHub);
         assert_eq!(initial.control_epoch, 1);
         assert_eq!(initial.primary_controller_kind, "internal_hub");
