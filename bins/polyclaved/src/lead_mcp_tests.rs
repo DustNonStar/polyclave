@@ -1254,7 +1254,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
 fn lead_tool_list_sets_mcp_annotations() {
     let tools = crate::lead_mcp_tools::lead_tool_list();
     let arr = tools.as_array().expect("lead_tool_list must return array");
-    assert_eq!(arr.len(), 20);
+    assert_eq!(arr.len(), 23);
     for name in [
         "register_project",
         "list_projects",
@@ -1263,6 +1263,9 @@ fn lead_tool_list_sets_mcp_annotations() {
         "set_review_policy",
         "get_repo_scm",
         "set_repo_scm",
+        "cancel_run",
+        "get_control_mode",
+        "set_control_mode",
     ] {
         assert_eq!(
             arr.iter().filter(|tool| tool["name"] == name).count(),
@@ -1278,6 +1281,7 @@ fn lead_tool_list_sets_mcp_annotations() {
         "get_run",
         "wait_runs",
         "get_pr_gate",
+        "get_control_mode",
     ];
     let orchestration = [
         "create_ticket",
@@ -1369,6 +1373,48 @@ fn lead_tool_list_sets_mcp_annotations() {
             assert_eq!(
                 ann.get("destructiveHint").and_then(Value::as_bool),
                 Some(true),
+                "{name}"
+            );
+        } else if name == "cancel_run" {
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(true),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("idempotentHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("openWorldHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+        } else if name == "set_control_mode" {
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("idempotentHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("openWorldHint").and_then(Value::as_bool),
+                Some(false),
                 "{name}"
             );
         } else {
@@ -2082,4 +2128,558 @@ fn open_pr_gate_forwards_job_branch_fields_and_rejects_invalid_types() {
         None,
     );
     handle.join().unwrap();
+}
+
+#[test]
+fn cancel_run_and_control_mode_schemas_are_strict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = LeadMcpConfig {
+        port: 4310,
+        state_dir: tmp.path().to_path_buf(),
+    };
+    let replies = run_rpc(
+        &cfg,
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})],
+    );
+    let arr = replies[0]["result"]["tools"].as_array().unwrap();
+    let find = |name: &str| arr.iter().find(|t| t["name"] == name).unwrap();
+
+    // Existing tools remain exposed.
+    for existing in [
+        "list_sessions",
+        "list_tickets",
+        "create_ticket",
+        "extend_ticket",
+        "close_ticket",
+        "dispatch_run",
+        "get_run",
+        "wait_runs",
+        "resolve_run",
+        "open_pr_gate",
+        "get_pr_gate",
+        "approve_pr_gate",
+    ] {
+        assert_eq!(arr.iter().filter(|t| t["name"] == existing).count(), 1);
+    }
+
+    let cancel = find("cancel_run");
+    assert_eq!(
+        cancel["annotations"],
+        json!({
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(cancel["inputSchema"]["additionalProperties"], false);
+    assert_eq!(cancel["inputSchema"]["required"], json!(["run_id"]));
+    assert_eq!(
+        cancel["inputSchema"]["properties"],
+        json!({ "run_id": { "type": "string" } })
+    );
+
+    let get_mode = find("get_control_mode");
+    assert_eq!(
+        get_mode["annotations"],
+        json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(get_mode["inputSchema"]["additionalProperties"], false);
+    assert_eq!(get_mode["inputSchema"]["required"], json!(["repo_cwd"]));
+    assert_eq!(
+        get_mode["inputSchema"]["properties"],
+        json!({ "repo_cwd": { "type": "string" } })
+    );
+
+    let set_mode = find("set_control_mode");
+    assert_eq!(
+        set_mode["annotations"],
+        json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(set_mode["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        set_mode["inputSchema"]["required"],
+        json!(["repo_cwd", "control_mode"])
+    );
+    assert_eq!(
+        set_mode["inputSchema"]["properties"]["control_mode"],
+        json!({
+            "type": "string",
+            "enum": ["internal_hub", "external_hub"]
+        })
+    );
+    assert_eq!(
+        set_mode["inputSchema"]["properties"]["expected_epoch"],
+        json!({
+            "type": "integer",
+            "minimum": 1
+        })
+    );
+    assert_eq!(
+        set_mode["inputSchema"]["properties"]["controller_label"],
+        json!({ "type": "string" })
+    );
+}
+
+#[test]
+fn cancel_run_and_control_mode_reject_invalid_args_before_http() {
+    let cfg = LeadMcpConfig {
+        port: 1,
+        state_dir: PathBuf::new(),
+    };
+
+    let cases: Vec<(&str, Value)> = vec![
+        ("cancel_run", json!({})),
+        ("cancel_run", json!({"run_id": ""})),
+        ("cancel_run", json!({"run_id": "   "})),
+        ("cancel_run", json!({"run_id": "../bad"})),
+        ("cancel_run", json!({"run_id": "a/b"})),
+        ("cancel_run", json!({"run_id": 123})),
+        ("cancel_run", json!({"run_id": null})),
+        ("cancel_run", json!({"run_id": "r1", "extra": true})),
+        ("get_control_mode", json!({})),
+        ("get_control_mode", json!({"repo_cwd": ""})),
+        ("get_control_mode", json!({"repo_cwd": "   "})),
+        ("get_control_mode", json!({"repo_cwd": 42})),
+        ("get_control_mode", json!({"repo_cwd": null})),
+        ("get_control_mode", json!({"repo_cwd": "/repo", "extra": 1})),
+        ("set_control_mode", json!({})),
+        ("set_control_mode", json!({"repo_cwd": "/repo"})),
+        ("set_control_mode", json!({"control_mode": "external_hub"})),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "  ", "control_mode": "external_hub"}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "hybrid_hub"}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "bogus"}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": ""}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": 99}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "expected_epoch": 0}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "expected_epoch": -2}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "expected_epoch": 1.5}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "expected_epoch": "1"}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "expected_epoch": null}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "controller_label": ""}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "controller_label": "   "}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "controller_label": 7}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "controller_label": null}),
+        ),
+        (
+            "set_control_mode",
+            json!({"repo_cwd": "/repo", "control_mode": "external_hub", "extra": "nope"}),
+        ),
+    ];
+
+    let reqs: Vec<Value> = cases
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, args))| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            })
+        })
+        .collect();
+    let replies = run_rpc(&cfg, &reqs);
+    assert_eq!(replies.len(), cases.len());
+    for (reply, (name, args)) in replies.iter().zip(cases.iter()) {
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "{name}({args}) should fail validation: {reply}"
+        );
+        let msg = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            !msg.contains("daemon auth file"),
+            "{name}({args}) reached auth/HTTP path: {msg}"
+        );
+        assert!(
+            !msg.contains("connect"),
+            "{name}({args}) reached HTTP connect: {msg}"
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("unknown tool"),
+            "{name}({args}) hit unknown tool: {msg}"
+        );
+    }
+}
+
+#[test]
+fn cancel_run_and_control_mode_dispatch_encode_and_propagate_errors() {
+    let cred = "fixture-control-secret-999";
+    let recorded: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec = recorded.clone();
+    let (port, handle) = spawn_mock_daemon(
+        Arc::new((Mutex::new(false), Condvar::new())),
+        move |method, path, _auth, body| {
+            rec.lock()
+                .unwrap()
+                .push((method.to_owned(), path.to_owned(), body.to_owned()));
+            match (method, path) {
+                ("POST", "/api/runs/r_live/cancel") => (
+                    200,
+                    json!({"accepted": true, "broker_stopped": true}).to_string(),
+                ),
+                ("POST", "/api/runs/r_done/cancel") => (
+                    409,
+                    json!({"error": "conflict", "message": format!("already stopped {cred}")})
+                        .to_string(),
+                ),
+                ("GET", p) if p.starts_with("/api/projects/control-mode?repo_cwd=") => (
+                    200,
+                    json!({
+                        "repo_cwd": "/tmp/my repo+1&a=b?c#d%e/é",
+                        "control_mode": "internal_hub",
+                        "control_epoch": 1,
+                        "primary_controller_kind": "internal_hub",
+                        "primary_controller_label": "",
+                        "updated_at": ""
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/projects/control-mode") => {
+                    let parsed: Value = serde_json::from_str(body).unwrap();
+                    if parsed.get("expected_epoch") == Some(&json!(1)) {
+                        (
+                            409,
+                            json!({
+                                "error": "conflict",
+                                "message": format!("stale epoch {cred}")
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "repo_cwd": parsed["repo_cwd"],
+                                "control_mode": parsed["control_mode"],
+                                "control_epoch": 3,
+                                "primary_controller_kind": parsed["control_mode"],
+                                "primary_controller_label": parsed.get("controller_label").cloned().unwrap_or(json!("")),
+                                "updated_at": "2026-12-20T00:00:00Z"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                _ => (404, "not found".to_owned()),
+            }
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(crate::local_auth_path(tmp.path()), format!("{cred}\n")).unwrap();
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: tmp.path().to_path_buf(),
+    };
+
+    let special_repo = "/tmp/my repo+1&a=b?c#d%e/é";
+    let replies = run_rpc(
+        &cfg,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cancel_run","arguments":{"run_id":"r_live"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cancel_run","arguments":{"run_id":"r_done"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_control_mode","arguments":{"repo_cwd": format!("  {special_repo}  ")}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_control_mode","arguments":{"repo_cwd": special_repo, "control_mode": "external_hub", "expected_epoch": 2, "controller_label": "  lead-a  "}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"set_control_mode","arguments":{"repo_cwd": special_repo, "control_mode": "internal_hub"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"set_control_mode","arguments":{"repo_cwd": special_repo, "control_mode": "external_hub", "expected_epoch": 1}}}),
+        ],
+    );
+    assert_eq!(replies.len(), 6);
+
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    let cancel_ok: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cancel_ok, json!({"accepted": true, "broker_stopped": true}));
+
+    assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
+    let cancel_err = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(cancel_err.contains("HTTP 409"), "got {cancel_err}");
+    assert!(!cancel_err.contains(cred), "leaked secret: {cancel_err}");
+    assert!(cancel_err.contains("[REDACTED]"));
+
+    assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
+    let get_state: Value =
+        serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(get_state["control_mode"], "internal_hub");
+    assert_eq!(get_state["control_epoch"], 1);
+
+    assert_eq!(replies[3]["result"]["isError"], false, "{}", replies[3]);
+    let set_state: Value =
+        serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(set_state["control_mode"], "external_hub");
+    assert_eq!(set_state["control_epoch"], 3);
+    assert_eq!(set_state["primary_controller_label"], "lead-a");
+
+    assert_eq!(replies[4]["result"]["isError"], false, "{}", replies[4]);
+
+    assert_eq!(replies[5]["result"]["isError"], true, "{}", replies[5]);
+    let conflict_err = replies[5]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(conflict_err.contains("HTTP 409"), "got {conflict_err}");
+    assert!(
+        !conflict_err.contains(cred),
+        "leaked secret: {conflict_err}"
+    );
+    assert!(conflict_err.contains("[REDACTED]"));
+
+    let calls = recorded.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[0].0, "POST");
+    assert_eq!(calls[0].1, "/api/runs/r_live/cancel");
+    assert!(calls[0].2.is_empty());
+    assert_eq!(calls[1].0, "POST");
+    assert_eq!(calls[1].1, "/api/runs/r_done/cancel");
+    assert_eq!(
+        calls[2].1,
+        "/api/projects/control-mode?repo_cwd=%2Ftmp%2Fmy%20repo%2B1%26a%3Db%3Fc%23d%25e%2F%C3%A9"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[3].2).unwrap(),
+        json!({
+            "repo_cwd": special_repo,
+            "control_mode": "external_hub",
+            "expected_epoch": 2,
+            "controller_label": "lead-a"
+        })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[4].2).unwrap(),
+        json!({
+            "repo_cwd": special_repo,
+            "control_mode": "internal_hub"
+        })
+    );
+    drop(calls);
+
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        cred,
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lead_mcp_control_mode_roundtrip_and_cancel_against_real_router() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("my repo+project");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let repo = repo_dir.to_str().unwrap().to_owned();
+    let canonical_repo = std::fs::canonicalize(&repo_dir)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let store = Store::open(dir.path().join("hub.db")).unwrap();
+    let runs = RunManager::new(
+        store.clone(),
+        Arc::new(MirrorManager::new(dir.path()).unwrap()),
+    );
+    let runner = TurnRunner::new(
+        runs.clone(),
+        dir.path(),
+        "lead-control-mode-host".into(),
+        RunnerConfig {
+            supervisor: "offline".into(),
+            mcp_url: format!("http://{}:1/mcp", Ipv4Addr::LOCALHOST),
+            codex: "offline".into(),
+            claude: "offline".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (stream, _rx) = tokio::sync::broadcast::channel(16);
+    let hub = Hub::new(
+        store.clone(),
+        runs.clone(),
+        runner.clone(),
+        "lead-control-mode-host".into(),
+        dir.path().to_path_buf(),
+        stream.clone(),
+    )
+    .await
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cred = "control-mode-fixture-token";
+    std::fs::write(crate::local_auth_path(dir.path()), format!("{cred}\n")).unwrap();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: store.clone(),
+            runs,
+            runner,
+            stream,
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store(cred.to_owned(), port, Some(store)),
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<Value>();
+    let srv_stdio = tokio::task::spawn_blocking(move || {
+        let reader = ChannelBufReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = ChannelLineWriter {
+            tx: out_tx,
+            pending: Vec::new(),
+        };
+        serve_stdio(&cfg, reader, &mut writer).unwrap();
+    });
+
+    let call = |id: u64, name: &str, arguments: Value| -> Value {
+        in_tx
+            .send(format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+            ))
+            .unwrap();
+        let reply = out_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reply["id"], id);
+        reply
+    };
+
+    // Default state is internal_hub at epoch 1 (query encoding handles space and '+').
+    let r1 = call(1, "get_control_mode", json!({"repo_cwd": repo}));
+    assert_eq!(r1["result"]["isError"], false, "{r1}");
+    let s1: Value =
+        serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(s1["repo_cwd"], canonical_repo);
+    assert_eq!(s1["control_mode"], "internal_hub");
+    assert_eq!(s1["control_epoch"], 1);
+
+    // Switch to external_hub with matching expected_epoch=1.
+    let r2 = call(
+        2,
+        "set_control_mode",
+        json!({
+            "repo_cwd": repo,
+            "control_mode": "external_hub",
+            "expected_epoch": 1,
+            "controller_label": "ext-lead"
+        }),
+    );
+    assert_eq!(r2["result"]["isError"], false, "{r2}");
+    let s2: Value =
+        serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(s2["control_mode"], "external_hub");
+    assert_eq!(s2["control_epoch"], 2);
+    assert_eq!(s2["primary_controller_kind"], "external_hub");
+    assert_eq!(s2["primary_controller_label"], "ext-lead");
+
+    // Stale expected_epoch=1 returns HTTP 409 and does not mutate state.
+    let r3 = call(
+        3,
+        "set_control_mode",
+        json!({
+            "repo_cwd": repo,
+            "control_mode": "internal_hub",
+            "expected_epoch": 1
+        }),
+    );
+    assert_eq!(r3["result"]["isError"], true, "{r3}");
+    let stale_err = r3["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(stale_err.contains("HTTP 409"), "got {stale_err}");
+
+    let r4 = call(4, "get_control_mode", json!({"repo_cwd": repo}));
+    assert_eq!(r4["result"]["isError"], false, "{r4}");
+    let s4: Value =
+        serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(s4, s2);
+
+    // Reversible switch back to internal_hub with expected_epoch=2.
+    let r5 = call(
+        5,
+        "set_control_mode",
+        json!({
+            "repo_cwd": repo,
+            "control_mode": "internal_hub",
+            "expected_epoch": 2
+        }),
+    );
+    assert_eq!(r5["result"]["isError"], false, "{r5}");
+    let s5: Value =
+        serde_json::from_str(r5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(s5["control_mode"], "internal_hub");
+    assert_eq!(s5["control_epoch"], 3);
+    assert_eq!(s5["primary_controller_label"], "");
+
+    // cancel_run hits the real POST /api/runs/{id}/cancel route and propagates HTTP 409 for an inactive run.
+    let r6 = call(6, "cancel_run", json!({"run_id": "r_inactive"}));
+    assert_eq!(r6["result"]["isError"], true, "{r6}");
+    let cancel_err = r6["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(cancel_err.contains("HTTP 409"), "got {cancel_err}");
+
+    drop(in_tx);
+    srv_stdio.await.unwrap();
+    hub.close().await;
+    srv.abort();
 }

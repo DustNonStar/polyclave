@@ -25,6 +25,7 @@ const ALLOWED_REVIEW_MODES: &[&str] = &[
     "token_saver_blind",
     "milestone_cross_review",
 ];
+const ALLOWED_CONTROL_MODES: &[&str] = &["internal_hub", "external_hub"];
 
 pub(crate) fn lead_tool_list() -> Value {
     let mut tools = json!([
@@ -327,10 +328,80 @@ pub(crate) fn lead_tool_list() -> Value {
             }
         }
     ]);
-    tools
-        .as_array_mut()
-        .expect("tool array")
-        .extend(existing.as_array().expect("tool array").iter().cloned());
+    let control_tools = json!([
+        {
+            "name": "cancel_run",
+            "description": "Cancel a running or pending Run via the local Polyclave daemon.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "run_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "get_control_mode",
+            "description": "Get the project control mode (internal_hub or external_hub) and control epoch for a repository.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["repo_cwd"],
+                "additionalProperties": false,
+                "properties": {
+                    "repo_cwd": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "set_control_mode",
+            "description": "Set the project control mode (internal_hub or external_hub) with optional expected_epoch fencing.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["repo_cwd", "control_mode"],
+                "additionalProperties": false,
+                "properties": {
+                    "repo_cwd": { "type": "string" },
+                    "control_mode": {
+                        "type": "string",
+                        "enum": ["internal_hub", "external_hub"]
+                    },
+                    "expected_epoch": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
+                    "controller_label": { "type": "string" }
+                }
+            }
+        }
+    ]);
+    let arr = tools.as_array_mut().expect("tool array");
+    arr.extend(existing.as_array().expect("tool array").iter().cloned());
+    arr.extend(
+        control_tools
+            .as_array()
+            .expect("tool array")
+            .iter()
+            .cloned(),
+    );
     tools
 }
 
@@ -486,8 +557,117 @@ pub(crate) fn dispatch_tool_with_cancel(
                 Some(cancel),
             )
         }
+        "cancel_run" => tool_cancel_run(config, args, cancel),
+        "get_control_mode" => tool_get_control_mode(config, args, cancel),
+        "set_control_mode" => tool_set_control_mode(config, args, cancel),
         _ => Err(format!("Unknown tool: {name}")),
     }
+}
+
+fn tool_cancel_run(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    require_allowed_args(args, "cancel_run", &["run_id"])?;
+    let id = required_id(args, "run_id")?;
+    daemon_request_with_cancel(
+        config.port,
+        &config.state_dir,
+        "POST",
+        &format!("/api/runs/{id}/cancel"),
+        None,
+        Some(cancel),
+    )
+}
+
+fn tool_get_control_mode(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    require_allowed_args(args, "get_control_mode", &["repo_cwd"])?;
+    let repo_cwd = required_str(args, "repo_cwd")?.trim();
+    let encoded = percent_encode_query_component(repo_cwd);
+    daemon_request_with_cancel(
+        config.port,
+        &config.state_dir,
+        "GET",
+        &format!("/api/projects/control-mode?repo_cwd={encoded}"),
+        None,
+        Some(cancel),
+    )
+}
+
+fn tool_set_control_mode(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    require_allowed_args(
+        args,
+        "set_control_mode",
+        &[
+            "repo_cwd",
+            "control_mode",
+            "expected_epoch",
+            "controller_label",
+        ],
+    )?;
+    let repo_cwd = required_str(args, "repo_cwd")?.trim();
+    let control_mode = required_enum(args, "control_mode", ALLOWED_CONTROL_MODES)?;
+    let expected_epoch = match args.get("expected_epoch") {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| "expected_epoch must be a positive integer".to_owned())?,
+        ),
+    };
+    let controller_label = optional_non_empty_str(args, "controller_label")?.map(str::trim);
+    let mut body = json!({
+        "repo_cwd": repo_cwd,
+        "control_mode": control_mode,
+    });
+    if let Some(epoch) = expected_epoch {
+        body["expected_epoch"] = json!(epoch);
+    }
+    if let Some(label) = controller_label {
+        body["controller_label"] = json!(label);
+    }
+    daemon_request_with_cancel(
+        config.port,
+        &config.state_dir,
+        "POST",
+        "/api/projects/control-mode",
+        Some(&body),
+        Some(cancel),
+    )
+}
+
+fn require_allowed_args(args: &Value, tool: &str, allowed: &[&str]) -> Result<(), String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| format!("{tool} arguments must be an object"))?;
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unknown argument for {tool}: {key}"));
+        }
+    }
+    Ok(())
+}
+
+fn percent_encode_query_component(input: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 fn tool_open_pr_gate(
