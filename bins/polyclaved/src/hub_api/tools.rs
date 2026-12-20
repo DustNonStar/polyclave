@@ -1,3 +1,4 @@
+use super::host_grants::{checked_host_grant, checked_tool_list, HostRole};
 use super::*;
 use polyclave_hub::{
     council::{start_council as run_start_council, CouncilOptions},
@@ -53,10 +54,8 @@ impl Hub {
         mut args: Value,
     ) -> HubResult<Value> {
         self.lifecycle.shutdown.check()?;
-        if !tool_list(caller.role == "hub")
-            .iter()
-            .any(|t| t["name"] == name)
-        {
+        let grant = checked_host_grant(&caller.role)?;
+        if !grant.allows_tool(name) {
             return Err(Error::Policy);
         }
         match name {
@@ -488,10 +487,8 @@ impl Hub {
     pub(super) fn tool(&self, caller: &ToolScope, name: &str, mut args: Value) -> HubResult<Value> {
         let session = caller.session.as_str();
         let repo = caller.repo.as_str();
-        if !tool_list(caller.role == "hub")
-            .iter()
-            .any(|t| t["name"] == name)
-        {
+        let grant = checked_host_grant(&caller.role)?;
+        if !grant.allows_tool(name) {
             return Err(Error::Policy);
         }
         let scope = validate_caller_repo_scope(repo, &mut args)?;
@@ -539,7 +536,7 @@ impl Hub {
                 Ok(json!(scope.get_run(
                     &self.runs,
                     session,
-                    &caller.role,
+                    grant.role().as_str(),
                     run_id
                 )?))
             }
@@ -872,6 +869,11 @@ fn propose_memory(store: &Store, caller: &ToolScope, proposal: Proposal) -> HubR
 }
 
 pub(super) fn tool_list(hub: bool) -> Vec<Value> {
+    checked_tool_list(hub)
+}
+
+pub(super) fn raw_tool_declarations(role: HostRole) -> Vec<Value> {
+    let hub = matches!(role, HostRole::Hub);
     let string = json!({"type":"string"});
     let strings = json!({"type":"array","items":string});
     let line = json!({"type":"integer","minimum":1});

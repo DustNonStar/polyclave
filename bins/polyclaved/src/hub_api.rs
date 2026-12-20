@@ -61,6 +61,7 @@ use tokio::{
 
 const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 
+mod host_grants;
 mod http;
 mod one_shot;
 #[cfg(all(test, unix))]
