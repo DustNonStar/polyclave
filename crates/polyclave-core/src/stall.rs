@@ -111,6 +111,35 @@ pub struct StallAction {
     pub ended: bool,
 }
 
+/// Per-candidate network safety classification for Condition 4.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NetworkState {
+    /// Confirmed no active or listening IPv4/IPv6 socket (or platform without
+    /// socket inspection, preserving existing behavior).
+    #[default]
+    Clear,
+    /// Holds a listening IPv4/IPv6 TCP socket (e.g. an idle dev server).
+    /// Excluded from stop targets along with its post-baseline ancestors,
+    /// without exempting unrelated stuck siblings.
+    Listening,
+    /// Holds active IPv4/IPv6 network traffic (blocks stall action across the turn).
+    Active,
+    /// Socket inspection failed, timed out, was denied, truncated, or exceeded
+    /// bounds. Must never justify signalling a target.
+    Unknown,
+}
+
+/// Outcome of inspecting Condition 4 (Polyclave lock and candidate network state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkInspection {
+    /// A Polyclave reference lock is held or at least one candidate has active
+    /// IPv4/IPv6 network traffic; the whole turn is considered waiting.
+    Blocked,
+    /// No lock or active network traffic was observed; entries correspond 1:1
+    /// with the candidates slice passed to [`StallProbe::inspect_network_or_lock`].
+    Checked(Vec<NetworkState>),
+}
+
 /// Sampling and stop interface for [`StallWatcher`], abstracting OS calls for tests.
 pub trait StallProbe {
     fn capture_baseline(&self);
@@ -118,6 +147,17 @@ pub trait StallProbe {
     fn sample_post_baseline(&self) -> Vec<CandidateProcess>;
     fn worktree_fingerprint(&self) -> u64;
     fn is_waiting_on_network_or_lock(&self, candidates: &[CandidateProcess]) -> bool;
+    /// Bounded Condition 4 inspection across all `candidates` for a single poll.
+    ///
+    /// Default delegates to [`Self::is_waiting_on_network_or_lock`] and marks
+    /// every candidate [`NetworkState::Clear`] when not blocked.
+    fn inspect_network_or_lock(&self, candidates: &[CandidateProcess]) -> NetworkInspection {
+        if self.is_waiting_on_network_or_lock(candidates) {
+            NetworkInspection::Blocked
+        } else {
+            NetworkInspection::Checked(vec![NetworkState::Clear; candidates.len()])
+        }
+    }
     fn process_identity(&self, pid: u32) -> Option<ProcessIdentity>;
     fn stop_single_process(&self, identity: &ProcessIdentity) -> std::io::Result<bool>;
 }
@@ -147,6 +187,39 @@ impl OsStallProbe {
     pub fn scope(&self) -> Arc<TurnScopeProbe> {
         self.scope.clone()
     }
+
+    fn reference_lock_held(&self) -> bool {
+        MirrorManager::reference_lock(&self.repo)
+            .ok()
+            .is_some_and(|lock| lock.try_lock().is_err())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn inspect_candidates_until<F, N>(
+    candidates: &[CandidateProcess],
+    deadline: Instant,
+    mut now: N,
+    mut inspect_pid: F,
+) -> NetworkInspection
+where
+    F: FnMut(u32, Instant) -> NetworkState,
+    N: FnMut() -> Instant,
+{
+    let mut states = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        if now() >= deadline {
+            // Remaining candidates cannot be inspected within the shared poll
+            // budget; mark them Unknown so they are never falsely signalled.
+            states.resize(candidates.len(), NetworkState::Unknown);
+            return NetworkInspection::Checked(states);
+        }
+        match inspect_pid(c.sample.pid, deadline) {
+            NetworkState::Active => return NetworkInspection::Blocked,
+            state => states.push(state),
+        }
+    }
+    NetworkInspection::Checked(states)
 }
 
 impl StallProbe for OsStallProbe {
@@ -174,15 +247,39 @@ impl StallProbe for OsStallProbe {
     }
 
     fn is_waiting_on_network_or_lock(&self, candidates: &[CandidateProcess]) -> bool {
-        if MirrorManager::reference_lock(&self.repo)
-            .ok()
-            .is_some_and(|lock| lock.try_lock().is_err())
-        {
-            return true;
+        matches!(
+            self.inspect_network_or_lock(candidates),
+            NetworkInspection::Blocked
+        )
+    }
+
+    fn inspect_network_or_lock(&self, candidates: &[CandidateProcess]) -> NetworkInspection {
+        if self.reference_lock_held() {
+            return NetworkInspection::Blocked;
         }
-        candidates
-            .iter()
-            .any(|c| polyclave_os::has_active_network_connection(c.sample.pid))
+        #[cfg(target_os = "macos")]
+        {
+            let deadline = Instant::now() + polyclave_os::DEFAULT_SOCKET_INSPECT_TIMEOUT;
+            inspect_candidates_until(candidates, deadline, Instant::now, |pid, dl| {
+                match polyclave_os::inspect_network_sockets_until(pid, dl) {
+                    polyclave_os::NetworkSocketStatus::NoRelevantSocket => NetworkState::Clear,
+                    polyclave_os::NetworkSocketStatus::ListeningTcp => NetworkState::Listening,
+                    polyclave_os::NetworkSocketStatus::ActiveTraffic => NetworkState::Active,
+                    polyclave_os::NetworkSocketStatus::Inconclusive => NetworkState::Unknown,
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if candidates
+                .iter()
+                .any(|c| polyclave_os::has_active_network_connection(c.sample.pid))
+            {
+                NetworkInspection::Blocked
+            } else {
+                NetworkInspection::Checked(vec![NetworkState::Clear; candidates.len()])
+            }
+        }
     }
 
     fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
@@ -265,11 +362,25 @@ impl<P: StallProbe> StallWatcher<P> {
         }
         self.last_fingerprint = Some(fp);
 
-        // Condition 4: none of the post-baseline processes waits on network or a Polyclave lock.
-        if self.probe.is_waiting_on_network_or_lock(&candidates) {
-            self.window = None;
-            return None;
-        }
+        // Condition 4: none of the post-baseline processes waits on network or a
+        // Polyclave lock, and inspection did not fail or come back inconclusive.
+        let network_states = match self.probe.inspect_network_or_lock(&candidates) {
+            NetworkInspection::Blocked => {
+                self.window = None;
+                return None;
+            }
+            NetworkInspection::Checked(states) => {
+                if states.len() != candidates.len()
+                    || states
+                        .iter()
+                        .any(|s| matches!(s, NetworkState::Active | NetworkState::Unknown))
+                {
+                    self.window = None;
+                    return None;
+                }
+                states
+            }
+        };
 
         // Condition 3: summed CPU growth of post-baseline processes stays below threshold.
         let cpu_now = candidates.iter().fold(Duration::ZERO, |acc, c| {
@@ -301,7 +412,7 @@ impl<P: StallProbe> StallWatcher<P> {
                 if stuck_for < self.config.limit {
                     return None;
                 }
-                let target = select_deepest_of_newest_chain(&candidates)?;
+                let target = select_stop_target(&candidates, &network_states)?;
                 let identity = self.probe.process_identity(target.sample.pid)?;
                 if let (Some(sampled_start), Some(identity_start)) = (
                     target.started_at,
@@ -379,6 +490,55 @@ fn parse_identity_start_key(started_at: &str) -> Option<u64> {
 pub fn select_deepest_of_newest_chain(
     candidates: &[CandidateProcess],
 ) -> Option<&CandidateProcess> {
+    select_deepest_of_newest_chain_excluding(candidates, &HashSet::new())
+}
+
+/// Selects the stop target among `candidates`, excluding any candidate whose
+/// [`NetworkState`] is not [`NetworkState::Clear`] together with its
+/// post-baseline ancestors so excluding a listener or uninspectable process
+/// never retargets its supervising parent.
+///
+/// Unrelated stuck siblings remain eligible. Returns `None` if `states` is
+/// misaligned with `candidates` or no eligible candidate remains.
+pub fn select_stop_target<'a>(
+    candidates: &'a [CandidateProcess],
+    states: &[NetworkState],
+) -> Option<&'a CandidateProcess> {
+    if candidates.is_empty() || states.len() != candidates.len() {
+        return None;
+    }
+    let protected = protected_indices(candidates, states);
+    select_deepest_of_newest_chain_excluding(candidates, &protected)
+}
+
+fn protected_indices(candidates: &[CandidateProcess], states: &[NetworkState]) -> HashSet<usize> {
+    let idx_by_pid: HashMap<u32, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.sample.pid, i))
+        .collect();
+    let mut protected = HashSet::new();
+    for (i, &state) in states.iter().enumerate() {
+        if state == NetworkState::Clear {
+            continue;
+        }
+        // Protect this candidate and every post-baseline ancestor so excluding
+        // a listener or uninspectable process never retargets its supervising parent.
+        let mut cur = i;
+        while protected.insert(cur) {
+            let Some(&parent_idx) = idx_by_pid.get(&candidates[cur].sample.ppid) else {
+                break;
+            };
+            cur = parent_idx;
+        }
+    }
+    protected
+}
+
+fn select_deepest_of_newest_chain_excluding<'a>(
+    candidates: &'a [CandidateProcess],
+    excluded: &HashSet<usize>,
+) -> Option<&'a CandidateProcess> {
     if candidates.is_empty() {
         return None;
     }
@@ -402,7 +562,9 @@ pub fn select_deepest_of_newest_chain(
             cur = parent_idx;
             depth += 1;
         }
-        chain_members.entry(cur).or_default().push((i, depth));
+        if !excluded.contains(&i) {
+            chain_members.entry(cur).or_default().push((i, depth));
+        }
     }
 
     let (_, members) = chain_members
@@ -942,5 +1104,302 @@ mod tests {
         assert!(watcher.poll(t0 + Duration::from_secs(215)).is_none());
         assert!(watcher.poll(t0 + Duration::from_secs(290)).is_none());
         assert_eq!(probe.stop_calls.get(), 2);
+    }
+
+    struct InspectProbe {
+        baseline_captured: Cell<bool>,
+        candidates: RefCell<Vec<CandidateProcess>>,
+        inspection: RefCell<NetworkInspection>,
+        identity_calls: Cell<usize>,
+        stopped: RefCell<Vec<ProcessIdentity>>,
+    }
+
+    impl InspectProbe {
+        fn new(candidates: Vec<CandidateProcess>, inspection: NetworkInspection) -> Self {
+            Self {
+                baseline_captured: Cell::new(false),
+                candidates: RefCell::new(candidates),
+                inspection: RefCell::new(inspection),
+                identity_calls: Cell::new(0),
+                stopped: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl StallProbe for &InspectProbe {
+        fn capture_baseline(&self) {
+            self.baseline_captured.set(true);
+        }
+        fn has_baseline(&self) -> bool {
+            self.baseline_captured.get()
+        }
+        fn sample_post_baseline(&self) -> Vec<CandidateProcess> {
+            self.candidates.borrow().clone()
+        }
+        fn worktree_fingerprint(&self) -> u64 {
+            1
+        }
+        fn is_waiting_on_network_or_lock(&self, _: &[CandidateProcess]) -> bool {
+            matches!(*self.inspection.borrow(), NetworkInspection::Blocked)
+        }
+        fn inspect_network_or_lock(&self, _: &[CandidateProcess]) -> NetworkInspection {
+            self.inspection.borrow().clone()
+        }
+        fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
+            self.identity_calls.set(self.identity_calls.get() + 1);
+            Some(ProcessIdentity {
+                pid,
+                started_at: format!("start-{pid}"),
+            })
+        }
+        fn stop_single_process(&self, identity: &ProcessIdentity) -> std::io::Result<bool> {
+            self.stopped.borrow_mut().push(identity.clone());
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn select_stop_target_excludes_listeners_and_supervisors_without_exempting_siblings() {
+        // Supervising parent chain -> listener: nothing eligible.
+        let listener_tree = vec![
+            cand(100, 10, 1000, 0, "sh"),
+            cand(101, 100, 1001, 0, "subsh"),
+            cand(102, 101, 1002, 0, "dev-server"),
+        ];
+        assert!(select_stop_target(
+            &listener_tree,
+            &[
+                NetworkState::Clear,
+                NetworkState::Clear,
+                NetworkState::Listening
+            ]
+        )
+        .is_none());
+
+        // Same supervising shell spawns both listener and unrelated stuck sibling.
+        // Listener and shell are excluded; stuck sibling remains eligible.
+        let shared_parent = vec![
+            cand(100, 10, 1000, 0, "sh"),
+            cand(101, 100, 1002, 0, "dev-server"),
+            cand(102, 100, 1001, 0, "sleep"),
+        ];
+        let target = select_stop_target(
+            &shared_parent,
+            &[
+                NetworkState::Clear,
+                NetworkState::Listening,
+                NetworkState::Clear,
+            ],
+        )
+        .unwrap();
+        assert_eq!(target.sample.pid, 102);
+
+        // Separate chains: a newer listener must not exempt an older stuck sibling.
+        let separate_chains = vec![
+            cand(100, 10, 1000, 0, "sh-stuck"),
+            cand(101, 100, 1001, 0, "sleep"),
+            cand(200, 10, 2000, 0, "sh-server"),
+            cand(201, 200, 2001, 0, "dev-server"),
+        ];
+        let target = select_stop_target(
+            &separate_chains,
+            &[
+                NetworkState::Clear,
+                NetworkState::Clear,
+                NetworkState::Clear,
+                NetworkState::Listening,
+            ],
+        )
+        .unwrap();
+        assert_eq!(target.sample.pid, 101);
+
+        // Unknown candidate protects itself and its supervising parent; misaligned
+        // state slice fails closed.
+        let unknown_tree = vec![
+            cand(300, 10, 3000, 0, "sh"),
+            cand(301, 300, 3001, 0, "mystery"),
+        ];
+        assert!(
+            select_stop_target(&unknown_tree, &[NetworkState::Clear, NetworkState::Unknown])
+                .is_none()
+        );
+        assert!(select_stop_target(&unknown_tree, &[NetworkState::Clear]).is_none());
+    }
+
+    #[test]
+    fn watcher_protects_listener_and_supervisor_and_stops_unrelated_sibling() {
+        let cfg = StallWatchConfig {
+            limit: Duration::from_secs(60),
+            cpu_threshold: STALL_CPU_GROWTH_THRESHOLD,
+            poll_interval: Duration::from_secs(5),
+            auto_stop: true,
+        };
+        let t0 = Instant::now();
+
+        // 1) Listener under supervising shell: neither listener nor shell is touched.
+        let only_listener = InspectProbe::new(
+            vec![
+                cand(100, 10, 1000, 0, "sh"),
+                cand(101, 100, 1001, 0, "dev-server"),
+            ],
+            NetworkInspection::Checked(vec![NetworkState::Clear, NetworkState::Listening]),
+        );
+        let mut watcher = StallWatcher::new(cfg, &only_listener);
+        watcher.on_output(t0);
+        assert!(watcher.poll(t0 + Duration::from_secs(5)).is_none());
+        assert!(watcher.poll(t0 + Duration::from_secs(70)).is_none());
+        assert_eq!(only_listener.identity_calls.get(), 0);
+        assert!(only_listener.stopped.borrow().is_empty());
+
+        // 2) Listener + unrelated stuck sibling under same shell: stops only sibling.
+        let mixed = InspectProbe::new(
+            vec![
+                cand(200, 10, 2000, 0, "sh"),
+                cand(201, 200, 2002, 0, "dev-server"),
+                cand(202, 200, 2001, 0, "sleep"),
+            ],
+            NetworkInspection::Checked(vec![
+                NetworkState::Clear,
+                NetworkState::Listening,
+                NetworkState::Clear,
+            ]),
+        );
+        let mut watcher = StallWatcher::new(cfg, &mixed);
+        watcher.on_output(t0);
+        assert!(watcher.poll(t0 + Duration::from_secs(5)).is_none());
+        let action = watcher.poll(t0 + Duration::from_secs(70)).unwrap();
+        assert_eq!(action.target.pid, 202);
+        assert!(action.ended);
+        assert_eq!(mixed.stopped.borrow().len(), 1);
+        assert_eq!(mixed.stopped.borrow()[0].pid, 202);
+
+        // 3) Disabled mode (auto_stop = false): listener alone produces no observation.
+        let cfg_off = StallWatchConfig {
+            auto_stop: false,
+            ..cfg
+        };
+        let mut watcher_off = StallWatcher::new(cfg_off, &only_listener);
+        watcher_off.on_output(t0);
+        assert!(watcher_off.poll(t0 + Duration::from_secs(5)).is_none());
+        assert!(watcher_off.poll(t0 + Duration::from_secs(70)).is_none());
+        assert_eq!(only_listener.identity_calls.get(), 0);
+        assert!(only_listener.stopped.borrow().is_empty());
+    }
+
+    #[test]
+    fn watcher_never_signals_on_unknown_inspection_and_resets_window() {
+        let cfg = StallWatchConfig {
+            limit: Duration::from_secs(60),
+            cpu_threshold: STALL_CPU_GROWTH_THRESHOLD,
+            poll_interval: Duration::from_secs(5),
+            auto_stop: true,
+        };
+        let t0 = Instant::now();
+        let probe = InspectProbe::new(
+            vec![
+                cand(400, 10, 4000, 0, "sh"),
+                cand(401, 400, 4001, 0, "sleep"),
+            ],
+            NetworkInspection::Checked(vec![NetworkState::Clear, NetworkState::Clear]),
+        );
+        let mut watcher = StallWatcher::new(cfg, &probe);
+        watcher.on_output(t0);
+
+        // Initial clear poll starts window at t0 + 5s.
+        assert!(watcher.poll(t0 + Duration::from_secs(5)).is_none());
+
+        // Inspection turns Unknown at limit: must NOT signal and must reset window.
+        probe.inspection.replace(NetworkInspection::Checked(vec![
+            NetworkState::Clear,
+            NetworkState::Unknown,
+        ]));
+        assert!(watcher.poll(t0 + Duration::from_secs(70)).is_none());
+        assert_eq!(probe.identity_calls.get(), 0);
+        assert!(probe.stopped.borrow().is_empty());
+
+        // Returning to Clear starts a fresh window at t0 + 75s rather than firing.
+        probe.inspection.replace(NetworkInspection::Checked(vec![
+            NetworkState::Clear,
+            NetworkState::Clear,
+        ]));
+        assert!(watcher.poll(t0 + Duration::from_secs(75)).is_none());
+        assert!(watcher.poll(t0 + Duration::from_secs(134)).is_none());
+        let action = watcher.poll(t0 + Duration::from_secs(140)).unwrap();
+        assert_eq!(action.target.pid, 401);
+        assert!(action.ended);
+        assert_eq!(probe.stopped.borrow().len(), 1);
+
+        // Active traffic / lock (Blocked) also blocks even when another candidate is Listening.
+        probe.inspection.replace(NetworkInspection::Blocked);
+        assert!(watcher.poll(t0 + Duration::from_secs(145)).is_none());
+        assert!(watcher.poll(t0 + Duration::from_secs(210)).is_none());
+        assert_eq!(probe.stopped.borrow().len(), 1);
+    }
+
+    #[test]
+    fn inspect_candidates_until_shares_single_deadline_and_short_circuits_active() {
+        let base = Instant::now();
+        let deadline = base + Duration::from_millis(250);
+        let cands = vec![
+            cand(1, 10, 100, 0, "a"),
+            cand(2, 10, 101, 0, "b"),
+            cand(3, 10, 102, 0, "c"),
+            cand(4, 10, 103, 0, "d"),
+        ];
+
+        // Shared deadline passed identically to every PID; stops once expired
+        // and marks remaining candidates Unknown.
+        let mut ticks = 0usize;
+        let mut seen = Vec::new();
+        let res = inspect_candidates_until(
+            &cands,
+            deadline,
+            || {
+                ticks += 1;
+                if ticks <= 2 {
+                    base
+                } else {
+                    deadline
+                }
+            },
+            |pid, dl| {
+                assert_eq!(dl, deadline);
+                seen.push(pid);
+                if pid == 1 {
+                    NetworkState::Listening
+                } else {
+                    NetworkState::Clear
+                }
+            },
+        );
+        assert_eq!(seen, vec![1, 2]);
+        assert_eq!(
+            res,
+            NetworkInspection::Checked(vec![
+                NetworkState::Listening,
+                NetworkState::Clear,
+                NetworkState::Unknown,
+                NetworkState::Unknown,
+            ])
+        );
+
+        // Active short-circuits immediately without inspecting later PIDs.
+        let mut active_seen = Vec::new();
+        let res = inspect_candidates_until(
+            &cands,
+            deadline,
+            || base,
+            |pid, dl| {
+                assert_eq!(dl, deadline);
+                active_seen.push(pid);
+                match pid {
+                    1 => NetworkState::Listening,
+                    2 => NetworkState::Active,
+                    _ => NetworkState::Clear,
+                }
+            },
+        );
+        assert_eq!(active_seen, vec![1, 2]);
+        assert_eq!(res, NetworkInspection::Blocked);
     }
 }

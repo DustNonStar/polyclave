@@ -724,6 +724,629 @@ exit 1
             assert!(stuck_command_events(&manager.store).is_empty());
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn create_fifo(path: &Path) {
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo should succeed");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn send_listener_stop(port: u16) -> String {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::{SocketAddr, TcpStream},
+        };
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .expect("listener should still accept loopback TCP connections");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
+        stream.write_all(b"stop\n").unwrap();
+        stream.flush().unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).unwrap();
+        reply
+    }
+
+    #[cfg(target_os = "macos")]
+    fn send_fifo_line(path: &Path, line: &[u8]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("fifo open for write should succeed");
+        f.write_all(line).unwrap();
+        f.flush().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    const PY_IDLE_LISTENER: &str = r#"
+import os, select, socket, sys
+ready_fifo = sys.argv[1] if len(sys.argv) > 1 else ""
+stop_fifo = sys.argv[2] if len(sys.argv) > 2 else ""
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+port = srv.getsockname()[1]
+stop_fd = os.open(stop_fifo, os.O_RDWR) if stop_fifo else None
+if ready_fifo:
+    with open(ready_fifo, "w") as f:
+        f.write(f"READY:{port}:{os.getpid()}\n")
+print(f"READY:{port}:{os.getpid()}", flush=True)
+wait_fds = [srv] + ([stop_fd] if stop_fd is not None else [])
+readable, _, _ = select.select(wait_fds, [], [])
+if stop_fd is not None and stop_fd in readable:
+    os.read(stop_fd, 64)
+elif srv in readable:
+    conn, _ = srv.accept()
+    data = conn.recv(64)
+    if data.strip() == b"stop":
+        conn.sendall(b"bye\n")
+    conn.close()
+if stop_fd is not None:
+    os.close(stop_fd)
+srv.close()
+"#;
+
+    #[cfg(target_os = "macos")]
+    struct TestPidGuard(Vec<polyclave_os::ProcessIdentity>);
+    #[cfg(target_os = "macos")]
+    impl TestPidGuard {
+        fn track(&mut self, pid: u32) {
+            if let Ok(Some(identity)) = polyclave_os::process_identity(pid) {
+                self.0.push(identity);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    impl Drop for TestPidGuard {
+        fn drop(&mut self) {
+            for identity in &self.0 {
+                let _ = polyclave_os::stop_single_process(identity, None);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ListenerCase<'a> {
+        wrapper: &'a Path,
+        gate_fifo: &'a Path,
+        stop_fifo: &'a Path,
+        work: &'a polyclave_core::runs::RunWork,
+        state: &'a Path,
+        store: &'a polyclave_store::Store,
+        turn_id: i64,
+        expect_sibling_stop: bool,
+    }
+
+    /// Runs the real `spawn_supervised` + `/bin/sh` wrapper `exec`ing a
+    /// differently named fake CLI + `OsStallProbe` + `StallWatcher` loop using
+    /// FIFO barriers, channel events, and bounded deadlines (no fixed sleeps).
+    #[cfg(target_os = "macos")]
+    fn run_supervised_listener_case(case: ListenerCase<'_>) -> (i32, u32, u32, u16) {
+        let ListenerCase {
+            wrapper,
+            gate_fifo,
+            stop_fifo,
+            work,
+            state,
+            store,
+            turn_id,
+            expect_sibling_stop,
+        } = case;
+        use polyclave_core::stall::{
+            record_stuck_command, redact_command_line, OsStallProbe, StallWatcher,
+        };
+        use polyclave_os::{
+            inspect_network_sockets, spawn_supervised, NetworkSocketStatus, SpawnSpec,
+            TURN_SCOPE_ENV,
+        };
+        use std::{
+            ffi::OsString,
+            io::{BufRead, Write},
+            time::Instant,
+        };
+
+        let worktree = &work.workspace.cwd;
+        let repo = &work.id.run.repo;
+        let run_id = work.run.id.as_str();
+
+        let turn_scope = format!("test-stall-listen-{}", uuid::Uuid::new_v4());
+        let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        env.push((OsString::from(TURN_SCOPE_ENV), OsString::from(&turn_scope)));
+        let released = state.join(format!("turn-{turn_id}.released"));
+        let spec = SpawnSpec {
+            supervisor: PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+            worker: wrapper.to_path_buf(),
+            args: Vec::new(),
+            cwd: worktree.to_path_buf(),
+            env,
+            released,
+        };
+        let mut supervised = spawn_supervised(&spec).unwrap();
+        let root_pid = supervised.identity().pid;
+        supervised.go(b"go").unwrap();
+
+        let probe = OsStallProbe::new(
+            Some(turn_scope),
+            Some(root_pid),
+            worktree.to_path_buf(),
+            repo.to_path_buf(),
+        );
+        let reader_scope = probe.scope();
+        let gate_path = gate_fifo.to_path_buf();
+        let (tx, rx) = mpsc::channel::<String>();
+        let mut stdout = supervised.take_stdout().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            let mut opened_gate = false;
+            loop {
+                line.clear();
+                match stdout.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        reader_scope.capture_baseline();
+                        if !opened_gate {
+                            opened_gate = true;
+                            if let Ok(mut f) =
+                                std::fs::OpenOptions::new().write(true).open(&gate_path)
+                            {
+                                let _ = f.write_all(b"go\n");
+                            }
+                        }
+                        let _ = tx.send(line.trim_end().to_owned());
+                    }
+                }
+            }
+        });
+
+        let mut watcher = StallWatcher::new(
+            StallWatchConfig {
+                limit: TEST_STALL_LIMIT,
+                cpu_threshold: STALL_CPU_GROWTH_THRESHOLD,
+                poll_interval: TEST_POLL_INTERVAL,
+                auto_stop: true,
+            },
+            probe,
+        );
+
+        let deadline = Instant::now() + OUTER_TIMEOUT;
+        let hold_beyond = TEST_STALL_LIMIT + TEST_POLL_INTERVAL * 4;
+        let mut next_poll_at = Instant::now() + TEST_POLL_INTERVAL;
+        let mut shell_pid: Option<u32> = None;
+        let mut listener_info: Option<(u16, u32, Instant)> = None;
+        let mut post_limit_polls = 0usize;
+        let mut stopped_listener = false;
+        let mut guard = TestPidGuard(Vec::new());
+
+        let code = loop {
+            assert!(
+                Instant::now() < deadline,
+                "supervised listener turn hung past outer timeout ({OUTER_TIMEOUT:?})"
+            );
+            let wait = next_poll_at.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(line) => {
+                    if let Some(rest) = line.strip_prefix("SHELL:") {
+                        if let Ok(pid) = rest.parse::<u32>() {
+                            shell_pid = Some(pid);
+                            guard.track(pid);
+                        }
+                    } else if let Some(rest) = line.strip_prefix("READY:") {
+                        if let Some((p, pid_s)) = rest.split_once(':') {
+                            let port: u16 = p.parse().unwrap();
+                            let lpid: u32 = pid_s.parse().unwrap();
+                            guard.track(lpid);
+                            listener_info = Some((port, lpid, Instant::now()));
+                        }
+                    }
+                    watcher.on_output(Instant::now());
+                    next_poll_at = Instant::now() + TEST_POLL_INTERVAL;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = Instant::now();
+                    if let Some(action) = watcher.poll(now) {
+                        let command_line =
+                            redact_command_line(&action.target.command_line, worktree, state, &[]);
+                        let record = StuckCommandRecord {
+                            run_id: run_id.to_owned(),
+                            turn_id,
+                            command_line: command_line.clone(),
+                            pid: action.target.pid,
+                            duration_stuck_secs: action.duration_stuck.as_secs(),
+                            ended: action.ended,
+                        };
+                        record_stuck_command(store, "hub", &record).unwrap();
+                        assert!(
+                            expect_sibling_stop,
+                            "idle listener or its supervising parent was stopped unexpectedly: {record:?}"
+                        );
+                        assert!(action.ended, "stuck sibling should have been ended");
+                        assert!(
+                            command_line.contains("sleep") && command_line.contains("60"),
+                            "expected stuck sibling sleep 60, got: {command_line}"
+                        );
+                        let (_, lpid, _) =
+                            listener_info.expect("listener must be ready before sibling stop");
+                        let spid = shell_pid.expect("shell pid must be known");
+                        assert_eq!(
+                            inspect_network_sockets(lpid),
+                            NetworkSocketStatus::ListeningTcp,
+                            "listener must remain listening when sibling is stopped"
+                        );
+                        assert!(
+                            polyclave_os::process_identity(spid).unwrap().is_some(),
+                            "supervising parent shell must remain alive"
+                        );
+                        if !stopped_listener {
+                            send_fifo_line(stop_fifo, b"stop\n");
+                            stopped_listener = true;
+                        }
+                    } else if !expect_sibling_stop && !stopped_listener {
+                        if let Some((_, lpid, ready_at)) = listener_info {
+                            if now.saturating_duration_since(ready_at) >= hold_beyond {
+                                post_limit_polls += 1;
+                                if post_limit_polls >= 3 {
+                                    assert_eq!(
+                                        inspect_network_sockets(lpid),
+                                        NetworkSocketStatus::ListeningTcp,
+                                        "idle listener should still be ListeningTcp past limit"
+                                    );
+                                    let spid = shell_pid.expect("shell pid must be known");
+                                    assert!(
+                                        polyclave_os::process_identity(spid).unwrap().is_some(),
+                                        "supervising parent shell should still be alive past limit"
+                                    );
+                                    send_fifo_line(stop_fifo, b"stop\n");
+                                    stopped_listener = true;
+                                }
+                            }
+                        }
+                    }
+                    next_poll_at = now + TEST_POLL_INTERVAL;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            }
+            if let Some(code) = supervised.try_wait().unwrap() {
+                break code;
+            }
+        };
+        let _ = reader.join();
+        // Child exited cleanly; disarm guard so we don't signal recycled PIDs.
+        guard.0.clear();
+        let (port, lpid, _) = listener_info.expect("listener should have started");
+        let spid = shell_pid.expect("shell should have reported pid");
+        assert!(
+            stopped_listener,
+            "listener shutdown handshake must have run"
+        );
+        (code, spid, lpid, port)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn supervised_macos_idle_listener_and_supervisor_survive_and_stop_only_stuck_sibling() {
+        // 1. Idle ephemeral loopback TCP listener under a supervising subshell survives
+        //    beyond TEST_STALL_LIMIT without stuck_command and cleans up normally.
+        {
+            let (tmp, manager, request) = common::repository();
+            let (admitted, _) = manager.accept(request).unwrap();
+            let work = manager.begin(&admitted.id, TurnMode::Start).unwrap();
+            let turn_id = seed_turn_row(&manager.store, &admitted.id);
+            let gate = tmp.path().join("gate-listen.fifo");
+            let ready = tmp.path().join("ready-listen.fifo");
+            let stop = tmp.path().join("stop-listen.fifo");
+            let listener_py = tmp.path().join("idle_listener.py");
+            create_fifo(&gate);
+            create_fifo(&ready);
+            create_fifo(&stop);
+            std::fs::write(&listener_py, PY_IDLE_LISTENER).unwrap();
+            let wrapper = create_wrapped_fake_cli(
+                tmp.path(),
+                &format!(
+                    r#"#!/bin/sh
+printf '{{"type":"thread.started","thread_id":"sup-listen-idle"}}\n'
+read _ < '{gate}'
+/bin/sh -c 'printf "SHELL:%s\n" "$$"; python3 -u "{py}" "{ready}" "{stop}"' &
+sh_pid=$!
+read _ < '{ready}'
+wait "$sh_pid"
+rc=$?
+exit "$rc"
+"#,
+                    gate = gate.display(),
+                    ready = ready.display(),
+                    stop = stop.display(),
+                    py = listener_py.display(),
+                ),
+            );
+            let (code, _shell_pid, listener_pid, _port) =
+                run_supervised_listener_case(ListenerCase {
+                    wrapper: &wrapper,
+                    gate_fifo: &gate,
+                    stop_fifo: &stop,
+                    work: &work,
+                    state: &tmp.path().join("state"),
+                    store: &manager.store,
+                    turn_id,
+                    expect_sibling_stop: false,
+                });
+            assert_eq!(code, 0, "idle listener turn should exit cleanly");
+            assert!(
+                polyclave_os::process_identity(listener_pid)
+                    .unwrap()
+                    .is_none(),
+                "listener process should be gone after normal shutdown"
+            );
+            assert!(
+                stuck_command_events(&manager.store).is_empty(),
+                "idle listener must not emit stuck_command"
+            );
+            assert!(manager
+                .store
+                .hub_messages("hub")
+                .unwrap()
+                .iter()
+                .all(|m| m.source != "host"));
+        }
+
+        // 2. Mixed tree under the same supervising subshell: idle listener + unrelated
+        //    stuck sibling (/bin/sleep 60). Only the stuck sibling is stopped; the
+        //    listener and supervising shell survive and finish cleanly.
+        {
+            let (tmp, manager, request) = common::repository();
+            let (admitted, _) = manager.accept(request).unwrap();
+            let work = manager.begin(&admitted.id, TurnMode::Start).unwrap();
+            let turn_id = seed_turn_row(&manager.store, &admitted.id);
+            let gate = tmp.path().join("gate-mixed.fifo");
+            let ready = tmp.path().join("ready-mixed.fifo");
+            let stop = tmp.path().join("stop-mixed.fifo");
+            let listener_py = tmp.path().join("idle_listener.py");
+            create_fifo(&gate);
+            create_fifo(&ready);
+            create_fifo(&stop);
+            std::fs::write(&listener_py, PY_IDLE_LISTENER).unwrap();
+            let wrapper = create_wrapped_fake_cli(
+                tmp.path(),
+                &format!(
+                    r#"#!/bin/sh
+printf '{{"type":"thread.started","thread_id":"sup-listen-mixed"}}\n'
+read _ < '{gate}'
+/bin/sh -c '
+    printf "SHELL:%s\n" "$$"
+    python3 -u "{py}" "{ready}" "{stop}" &
+    lpid=$!
+    read _ < "{ready}"
+    /bin/sleep 60
+    sleep_rc=$?
+    wait "$lpid"
+    listen_rc=$?
+    if [ "$sleep_rc" -ne 0 ] && [ "$listen_rc" -eq 0 ]; then
+        printf "sleep_rc=%s\nlisten_rc=%s\n" "$sleep_rc" "$listen_rc" > mixed-ok.txt
+        exit 0
+    fi
+    exit 1
+'
+exit $?
+"#,
+                    gate = gate.display(),
+                    ready = ready.display(),
+                    stop = stop.display(),
+                    py = listener_py.display(),
+                ),
+            );
+            let (code, _shell_pid, listener_pid, _port) =
+                run_supervised_listener_case(ListenerCase {
+                    wrapper: &wrapper,
+                    gate_fifo: &gate,
+                    stop_fifo: &stop,
+                    work: &work,
+                    state: &tmp.path().join("state"),
+                    store: &manager.store,
+                    turn_id,
+                    expect_sibling_stop: true,
+                });
+            assert_eq!(code, 0, "mixed listener+sibling turn should exit cleanly");
+            let ok = std::fs::read_to_string(work.workspace.cwd.join("mixed-ok.txt"))
+                .expect("mixed-ok.txt should confirm sibling ended and listener returned 0");
+            assert!(
+                ok.contains("sleep_rc=")
+                    && !ok.contains("sleep_rc=0\n")
+                    && ok.contains("listen_rc=0"),
+                "unexpected mixed-ok contents: {ok:?}"
+            );
+            assert!(
+                polyclave_os::process_identity(listener_pid)
+                    .unwrap()
+                    .is_none(),
+                "listener process should be gone after normal shutdown"
+            );
+            let events = stuck_command_events(&manager.store);
+            assert_eq!(events.len(), 1, "expected only 1 stuck_command event");
+            assert_eq!(events[0].0, turn_id);
+            assert!(events[0].1.ended);
+            assert!(
+                events[0].1.command_line.contains("sleep")
+                    && events[0].1.command_line.contains("60"),
+                "expected sleep 60, got {}",
+                events[0].1.command_line
+            );
+            let host_msgs: Vec<_> = manager
+                .store
+                .hub_messages("hub")
+                .unwrap()
+                .into_iter()
+                .filter(|m| m.source == "host")
+                .collect();
+            assert_eq!(host_msgs.len(), 1);
+            assert!(host_msgs[0].text.contains("sleep"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_macos_tcp_listener_survives_beyond_limit_via_turn_runner() {
+        let (tmp, manager, request) = common::repository();
+        let gate = tmp.path().join("gate-runner.fifo");
+        let ready = tmp.path().join("ready-runner.fifo");
+        let listener_py = tmp.path().join("idle_listener.py");
+        create_fifo(&gate);
+        create_fifo(&ready);
+        std::fs::write(&listener_py, PY_IDLE_LISTENER).unwrap();
+        let fake_cli = create_wrapped_fake_cli(
+            tmp.path(),
+            &format!(
+                r#"#!/bin/sh
+if [ -f listener-survived.txt ]; then
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+printf '{{"type":"thread.started","thread_id":"stall-listen-runner"}}\n'
+read _ < '{gate}'
+/bin/sh -c 'python3 -u "{py}" "{ready}" >/dev/null' &
+sh_pid=$!
+IFS= read -r ready_line < '{ready}'
+printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"%s"}}}}\n' "$ready_line"
+wait "$sh_pid"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    printf 'ok\n' > listener-survived.txt
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+exit "$rc"
+"#,
+                gate = gate.display(),
+                ready = ready.display(),
+                py = listener_py.display(),
+            ),
+        );
+
+        let (ready_tx, ready_rx) = mpsc::channel::<(u16, u32)>();
+        let gate_for_cb = gate.clone();
+        let user_codex = tmp.path().join("user-codex");
+        std::fs::create_dir_all(&user_codex).unwrap();
+        let opened_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let text_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let runner = TurnRunner::new(
+            manager.clone(),
+            &tmp.path().join("state"),
+            "stall-listen-runner-test".into(),
+            RunnerConfig {
+                supervisor: PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+                mcp_url: "http://127.0.0.1:1/mcp".into(),
+                codex: fake_cli,
+                claude: "unavailable".into(),
+                worker_isolation: None,
+            },
+            move |_, ev| match ev {
+                polyclave_proto::AgentEvent::Session { .. } => {
+                    if !opened_gate.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        let gate_path = gate_for_cb.clone();
+                        std::thread::spawn(move || {
+                            use std::io::Write;
+                            if let Ok(mut f) =
+                                std::fs::OpenOptions::new().write(true).open(&gate_path)
+                            {
+                                let _ = f.write_all(b"go\n");
+                            }
+                        });
+                    }
+                }
+                polyclave_proto::AgentEvent::TextDelta { text } => {
+                    let mut buf = text_buf.lock().unwrap_or_else(|e| e.into_inner());
+                    buf.push_str(&text);
+                    if let Some(pos) = buf.find("READY:") {
+                        let tail = buf[pos + "READY:".len()..].trim();
+                        if let Some((p, pid_s)) = tail.split_once(':') {
+                            let pid_tok = pid_s
+                                .split(|c: char| !c.is_ascii_digit())
+                                .next()
+                                .unwrap_or("");
+                            if let (Ok(port), Ok(pid)) = (p.parse::<u16>(), pid_tok.parse::<u32>())
+                            {
+                                let _ = ready_tx.send((port, pid));
+                                buf.clear();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+        )
+        .unwrap()
+        .with_codex_user_home(user_codex)
+        .with_stall_config(StallWatchConfig {
+            limit: TEST_STALL_LIMIT,
+            cpu_threshold: STALL_CPU_GROWTH_THRESHOLD,
+            poll_interval: TEST_POLL_INTERVAL,
+            auto_stop: true,
+        });
+
+        let (admitted, _) = manager.accept(request).unwrap();
+        let handle = runner
+            .schedule(&admitted.id, TurnMode::Start, "run listener test".into())
+            .unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(handle.join());
+        });
+
+        let (port, listener_pid) = match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(info) => info,
+            Err(_) => {
+                let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+                panic!("listener never reported ready; turn outcome={outcome:?}");
+            }
+        };
+        let mut guard = TestPidGuard(Vec::new());
+        guard.track(listener_pid);
+
+        // Wait beyond TEST_STALL_LIMIT using channel timeout (no fixed sleep).
+        let hold = TEST_STALL_LIMIT + Duration::from_millis(400);
+        if let Ok(early) = done_rx.recv_timeout(hold) {
+            panic!("turn finished early before listener hold elapsed: {early:?}");
+        }
+        assert!(
+            stuck_command_events(&manager.store).is_empty(),
+            "idle listener must not trigger stuck_command"
+        );
+        assert_eq!(send_listener_stop(port).trim(), "bye");
+
+        let mut guard = guard;
+        let run = match done_rx.recv_timeout(OUTER_TIMEOUT) {
+            Ok(Ok(Ok(run))) => run,
+            Ok(Ok(Err(err))) => panic!("turn failed: {err}"),
+            Ok(Err(_)) => panic!("turn thread panicked"),
+            Err(_) => {
+                let _ = runner.cancel(&admitted.id);
+                let _ = runner.wait_idle(Duration::from_secs(5));
+                panic!("turn hung past outer timeout ({OUTER_TIMEOUT:?})");
+            }
+        };
+        guard.0.clear();
+        let wt = attempt_worktree(&manager.store, &admitted.id);
+        assert!(
+            wt.join("listener-survived.txt").is_file(),
+            "listener should have survived past limit; run={run:?}"
+        );
+        let (_, status, exit_code, end_reason) = first_turn_status(&manager.store, &admitted.id);
+        assert_eq!(status, "completed");
+        assert_eq!(exit_code, Some(0));
+        assert_eq!(end_reason.as_deref(), Some("exit"));
+        assert!(stuck_command_events(&manager.store).is_empty());
+        assert!(manager
+            .store
+            .hub_messages("hub")
+            .unwrap()
+            .iter()
+            .all(|m| m.source != "host"));
+    }
 }
 
 #[cfg(windows)]
