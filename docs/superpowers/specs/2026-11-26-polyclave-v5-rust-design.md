@@ -11,7 +11,9 @@
 
 2026-12-20 04:57（UTC−05:00） · [D35 外部接管](v5/35-external-reviewer.md) 补充现有 Hub 的外部协作入口。用户指定的外部规划者作交付判断，宿主按授权执行。单独核验反向启动客户端、原生模型接入和计费归属。
 
-[设计分篇 D01–D35](v5/README.md) · [开发路线](../plans/v5/58-roadmap.md) · [审查收尾](../audits/batch8-9/closeout.md) · [当前任务](../../../NEXT.md)
+2026-12-20 05:45（UTC−05:00） · [D36 主控模式](v5/36-hub-control-modes.md) 与 [D37 自动调度](v5/37-host-autonomous-scheduling.md) 复用 [D38 代码智能服务](v5/38-code-intelligence.md)。宿主可先于 Worker 分析代码关系，按候选隔离证据，计划修订仍由授权调度流程决定。
+
+[设计分篇 D01–D38](v5/README.md) · [开发路线](../plans/v5/58-roadmap.md) · [审查收尾](../audits/batch8-9/closeout.md) · [当前任务](../../../NEXT.md)
 
 以下修订是产品设计基线。与历史决定、旧接口示例或旧路线有差异时，以下表和对应分篇的用户确认条款为准。保留原编号便于追溯。示例参数、候选阈值和待测能力不能作为已发布承诺。当前仓库的操作权限仍由 AGENTS.md、NEXT.md 和实际委托决定。
 

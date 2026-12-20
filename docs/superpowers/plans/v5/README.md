@@ -1,6 +1,6 @@
 # v5 开发计划与追踪入口
 
-**当前阶段**　8.4c 后的设计与审查已归档。A 类复审五组已合入。M02-5 后暂停开发。Gemini App Neon 先接手规划与最终审查，再核验 App 直连 Hub，恢复开发后做[自动化五批](../../specs/v5/35-external-reviewer.md)，再续 M02 工具安全底线、M09 Manager 基础和 M10。请先看[当前授权](../../../../NEXT.md)，再查[正式设计](../../specs/2026-11-26-polyclave-v5-rust-design.md)和[模块依赖](58-roadmap.md)。
+**当前阶段**　8.4c 后的设计与审查已归档。A 类复审五组已合入。Gemini App Neon 已接手并恢复开发。先按 [D35 五批](../../specs/v5/35-external-reviewer.md) 推进，再协同建设 D36、D37 与 [D38 代码智能基础](../../specs/v5/38-code-intelligence.md)，续做 M02、M09 和 M10。请先看[当前授权](../../../../NEXT.md)，再查[正式设计](../../specs/2026-11-26-polyclave-v5-rust-design.md)和[模块依赖](58-roadmap.md)。
 
 | 要解决的问题 | 入口 |
 |---|---|

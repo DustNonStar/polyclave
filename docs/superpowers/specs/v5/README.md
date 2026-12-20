@@ -16,6 +16,7 @@
 
 | 工作 | 先读 | 核心约束 |
 |---|---|---|
+| 代码智能与并行影响分析 | [38](38-code-intelligence.md)、[04](04-workspace.md)、[37](37-host-autonomous-scheduling.md) | 派发前分析，按 Attempt 隔离，代码关系仅作依赖与复审证据 |
 | 三种主控模式与统一交接 | [36](36-hub-control-modes.md)、[35](35-external-reviewer.md) | 长期支持内部/外部/混合主控；单主控互斥；10 项结构化交接包与无历史兜底 |
 | 宿主自动调度与确定性执行 | [37](37-host-autonomous-scheduling.md)、[07](07-scheduling.md) | 主控定计划，宿主按 DAG 与状态机确定性推进，不冗余唤醒；严守审批与预算边界 |
 | 外部规划与合并审查 | [35](35-external-reviewer.md)、[36](36-hub-control-modes.md) | 外部主控直接派单，优先补齐宿主检查、CI 与受控交付；本地通知加游标增量读取 |
@@ -31,6 +32,8 @@
 | 评估与排期 | [23](23-review-tradeoffs.md)、[27](27-ui-schedule.md)、[28](28-review-sampling.md) | 按风险和收益收敛，功能优先，额外抽检默认关闭 |
 
 ## 分篇与决定沿革
+
+2026-12-20 05:45（UTC−05:00） · [D38 代码智能服务与多 Agent 协同分析](38-code-intelligence.md) · Rust 起步，衔接 D37 §8 动态依赖。D37 §9 低成本辅助模型可选，语义查询不依赖该模型。
 
 2026-12-20 05:20（UTC−05:00） · [D36 三种主控模式与统一交接](36-hub-control-modes.md) · [D37 宿主自动调度与确定性执行引擎](37-host-autonomous-scheduling.md) · 同步修订 [D35](35-external-reviewer.md)。用户正式确认 Gemini App Neon 接管并恢复开发，确立内部/外部/混合三种长期主控模式与宿主自动调度架构，暂缓 App 原生 Hub 适配器（保留 M09），不做 Gmail 自动唤醒与单独额度实验。
 
