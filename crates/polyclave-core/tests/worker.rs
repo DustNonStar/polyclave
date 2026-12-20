@@ -3653,12 +3653,15 @@ msg="shell-probe:$vendor:$result"
 case "$vendor" in
   claude)
     printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"%s"}}]}}}}\n' "$msg"
+    printf '{{"type":"result","subtype":"success","is_error":false}}\n'
     ;;
   agy|mcode)
     printf '{{"event":"text","text":"%s"}}\n' "$msg"
+    printf '{{"event":"result","result":{{"status":"OK"}}}}\n'
     ;;
   dsh)
     printf '{{"type":"text","text":"%s"}}\n' "$msg"
+    printf '{{"type":"final","sessionId":"fake-shell-dsh","reason":{{"kind":"completed"}}}}\n'
     ;;
 esac
 exit 0
@@ -3687,8 +3690,9 @@ exit 0
         .with_home_dir(fake_home)
         .with_dsh_home(fake_dsh_home.clone());
 
-    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let events_sink = events.clone();
+    let turn_texts: Arc<Mutex<(String, Vec<String>)>> =
+        Arc::new(Mutex::new((String::new(), Vec::new())));
+    let turn_texts_sink = turn_texts.clone();
     let runner = TurnRunner::new(
         f.manager.clone(),
         &state,
@@ -3700,10 +3704,18 @@ exit 0
             claude: claude_wrapper,
             worker_isolation: Some(Arc::new(iso)),
         },
-        move |_, event| {
-            if let AgentEvent::TextDelta { text } = event {
-                events_sink.lock().unwrap().push(text);
+        move |_, event| match event {
+            AgentEvent::TextDelta { text } => {
+                turn_texts_sink.lock().unwrap().0.push_str(&text);
             }
+            AgentEvent::Finished { .. } => {
+                let mut state = turn_texts_sink.lock().unwrap();
+                if !state.0.is_empty() {
+                    let completed = std::mem::take(&mut state.0);
+                    state.1.push(completed);
+                }
+            }
+            AgentEvent::Session { .. } | AgentEvent::ReasoningDelta { .. } => {}
         },
     )
     .unwrap()
@@ -3718,7 +3730,11 @@ exit 0
         (Vendor::Dsh, "dsh"),
         (Vendor::Mcode, "mcode"),
     ] {
-        events.lock().unwrap().clear();
+        {
+            let mut state = turn_texts.lock().unwrap();
+            state.0.clear();
+            state.1.clear();
+        }
         let mut req = f.request.clone();
         req.request_id = format!("real-reviewer-shell-{tag}");
         req.vendor = vendor;
@@ -3750,10 +3766,13 @@ exit 0
         let expected = format!(
             "shell-probe:{tag}:target=ok,wt=denied,gitdir=denied,gitfile={expected_gitfile},loopback=denied"
         );
+        let (pending_turn, completed_turns) = {
+            let state = turn_texts.lock().unwrap();
+            (state.0.clone(), state.1.clone())
+        };
         assert!(
-            events.lock().unwrap().iter().any(|t| t == &expected),
-            "{tag} missing expected shell probe `{expected}`; got {:?}",
-            events.lock().unwrap()
+            completed_turns.iter().any(|t| t == &expected),
+            "{tag} missing expected shell probe `{expected}`; completed={completed_turns:?}, pending={pending_turn:?}"
         );
         assert!(
             !wt.join("shell-worktree-probe.txt").exists(),
