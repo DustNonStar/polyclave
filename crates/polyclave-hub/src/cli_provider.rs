@@ -116,6 +116,7 @@ fn args_with_effort_and_dsh_patch(
                 "features.shell_tool=false",
                 "features.view_image=false",
                 "web_search=\"disabled\"",
+                "features.plugins=false",
                 "features.remote_plugin=false",
                 "mcp_servers.host.bearer_token_env_var=\"POLYCLAVE_MCP_TOKEN\"",
                 "mcp_servers.host.required=true",
@@ -2161,6 +2162,128 @@ mod tests {
             polyclave_adapters::acp::PermissionPolicy::HostToolsOnly
         );
         assert!(default_opts.strict_resume);
+    }
+
+    #[test]
+    fn codex_hub_args_disable_local_and_remote_plugins_before_delimiter() {
+        let mcp_url = "http://127.0.0.1:4310/mcp";
+        let config = Path::new("unused.json");
+        for (model, effort, thread, manager) in [
+            ("default", None, None, false),
+            (
+                "codex-fixture-model",
+                Some(ReasoningEffort::High),
+                None,
+                true,
+            ),
+            ("default", None, Some("thread-123"), false),
+            (
+                "codex-fixture-model",
+                Some(ReasoningEffort::High),
+                Some("thread-123"),
+                true,
+            ),
+        ] {
+            let argv: Vec<String> = args_with_effort(
+                Vendor::Codex,
+                (model, effort),
+                thread,
+                manager,
+                mcp_url,
+                config,
+                None,
+            )
+            .into_iter()
+            .map(|a| a.into_string().expect("utf-8 arg"))
+            .collect();
+            let case =
+                format!("model={model} effort={effort:?} thread={thread:?} manager={manager}");
+
+            if thread.is_some() {
+                assert_eq!(
+                    &argv[..4],
+                    ["exec", "resume", "--json", "--skip-git-repo-check"],
+                    "{case}: {argv:?}"
+                );
+            } else {
+                assert_eq!(
+                    &argv[..3],
+                    ["exec", "--json", "--skip-git-repo-check"],
+                    "{case}: {argv:?}"
+                );
+            }
+
+            let delim = argv
+                .iter()
+                .position(|a| a == "--")
+                .unwrap_or_else(|| panic!("{case}: missing -- delimiter in {argv:?}"));
+            let before = &argv[..delim];
+            let after = &argv[delim + 1..];
+
+            let plugin_entries: Vec<&str> = argv
+                .iter()
+                .filter(|a| a.contains("features.plugins") || a.contains("features.remote_plugin"))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                plugin_entries,
+                ["features.plugins=false", "features.remote_plugin=false"],
+                "{case}: expected paired plugin disable settings with no contradictory overrides: {argv:?}"
+            );
+
+            for required in [
+                "sandbox_mode=\"read-only\"",
+                "approval_policy=\"never\"",
+                "features.shell_tool=false",
+                "features.view_image=false",
+                "web_search=\"disabled\"",
+                "features.plugins=false",
+                "features.remote_plugin=false",
+                "mcp_servers.host.bearer_token_env_var=\"POLYCLAVE_MCP_TOKEN\"",
+                "mcp_servers.host.required=true",
+                "mcp_servers.host.default_tools_approval_mode=\"approve\"",
+                "mcp_servers.host.url=\"http://127.0.0.1:4310/mcp\"",
+            ] {
+                let count = before
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-c" && pair[1] == required)
+                    .count();
+                assert_eq!(
+                    count, 1,
+                    "{case}: expected exactly one -c {required} before -- in {argv:?}"
+                );
+            }
+
+            if model != "default" {
+                assert!(
+                    before
+                        .windows(2)
+                        .any(|pair| pair[0] == "--model" && pair[1] == model),
+                    "{case}: missing --model {model} before -- in {argv:?}"
+                );
+            } else {
+                assert!(!before.iter().any(|a| a == "--model"), "{case}: {argv:?}");
+            }
+
+            if effort.is_some() {
+                assert!(
+                    before
+                        .windows(2)
+                        .any(|pair| pair[0] == "-c" && pair[1] == "model_reasoning_effort=\"high\""),
+                    "{case}: missing reasoning effort before -- in {argv:?}"
+                );
+            }
+
+            if let Some(t) = thread {
+                assert_eq!(after, [t, "-"], "{case}: {argv:?}");
+            } else {
+                assert_eq!(after, ["-"], "{case}: {argv:?}");
+            }
+            assert!(
+                !argv.iter().any(|a| a == "--ignore-user-config"),
+                "{case}: {argv:?}"
+            );
+        }
     }
 }
 
@@ -4617,6 +4740,436 @@ for i in range(12):
             );
             assert!(!overlay_path.exists());
             assert_eq!(std::fs::read_to_string(&user_patch).unwrap(), bad_yaml);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_hub_provider_enforces_paired_plugin_disable_contract_fresh_resume_and_clean_home() {
+        // Verifies the Hub launch contract (argv, env, cwd, stdin gating, cleanup)
+        // using synthetic temp homes and a fake CLI wrapper. It does NOT claim
+        // real Codex CLI plugin enforcement.
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct DoneSignal(PathBuf);
+        impl Drop for DoneSignal {
+            fn drop(&mut self) {
+                if let Ok(mut fifo) = std::fs::OpenOptions::new().write(true).open(&self.0) {
+                    let _ = fifo.write_all(b"DONE\n");
+                    let _ = fifo.flush();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let repo_clean = dir.path().join("repo-clean");
+        let scratch = dir.path().join("scratch");
+        let tmp = dir.path().join("tmp");
+        let home1 = dir.path().join("home-primary");
+        let home2 = dir.path().join("home-clean-new");
+        for p in [&repo, &repo_clean, &scratch, &tmp, &home1, &home2] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let pid_fifo = dir.path().join("pid.fifo");
+        let start_fifo = dir.path().join("start.fifo");
+        for fifo in [&pid_fifo, &start_fifo] {
+            let status = std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .expect("mkfifo must succeed");
+            assert!(status.success(), "mkfifo failed for {}", fifo.display());
+        }
+
+        let expected_path = dir.path().join("expected.json");
+        let invocations_path = dir.path().join("invocations.jsonl");
+        let supervisor = dir.path().join("fake-supervisor");
+        let fake_codex_py = dir.path().join("fake_codex.py");
+        let fake_wrapper = dir.path().join("fake-codex-wrapper");
+        let mcp_url = "http://127.0.0.1:4310/mcp";
+        let canonical_scratch = polyclave_os::canonical_real_path(&scratch).unwrap();
+
+        let supervisor_script = format!(
+            r#"#!/usr/bin/env python3
+import os, subprocess, sys
+from pathlib import Path
+
+assert sys.argv[1] == '--supervisor-exec', sys.argv
+marker, worker, worker_args = sys.argv[2], sys.argv[3], sys.argv[4:]
+with open({pid_fifo:?}, 'w') as pf:
+    pf.write(f'{{os.getpid()}}\n')
+    pf.flush()
+with open({start_fifo:?}, 'r') as sf:
+    started_at = sf.readline().strip()
+assert started_at, 'missing supervisor started_at'
+print(f'ready\t{{started_at}}', flush=True)
+control = sys.stdin.buffer
+assert control.readline() == b'go\n'
+length = int(control.readline())
+prompt = control.read(length)
+assert len(prompt) == length
+Path(marker).write_bytes(b'released\n')
+proc = subprocess.Popen([worker, *worker_args], stdin=subprocess.PIPE)
+try:
+    if proc.stdin is not None:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+except BrokenPipeError:
+    pass
+sys.exit(proc.wait())
+"#,
+            pid_fifo = pid_fifo.to_string_lossy(),
+            start_fifo = start_fifo.to_string_lossy(),
+        );
+        std::fs::write(&supervisor, supervisor_script).unwrap();
+
+        let fake_codex_script = format!(
+            r#"import json, os, sys
+from pathlib import Path
+
+expected = json.loads(Path({expected_path:?}).read_text())
+invocations = Path({invocations_path:?})
+args = sys.argv[1:]
+codex_home = os.environ.get('CODEX_HOME', '')
+home_entries_before = sorted(os.listdir(codex_home)) if codex_home and os.path.isdir(codex_home) else None
+has_mcp_token = bool(os.environ.get('POLYCLAVE_MCP_TOKEN'))
+cwd = os.path.realpath(os.getcwd())
+
+errors = []
+thread = expected['thread']
+if thread is not None:
+    if args[:4] != ['exec', 'resume', '--json', '--skip-git-repo-check']:
+        errors.append(f'unexpected resume prefix: {{args[:4]!r}}')
+else:
+    if args[:3] != ['exec', '--json', '--skip-git-repo-check']:
+        errors.append(f'unexpected fresh prefix: {{args[:3]!r}}')
+
+if '--' not in args:
+    errors.append('missing -- delimiter')
+    before, after = args, []
+else:
+    delim = args.index('--')
+    before, after = args[:delim], args[delim + 1:]
+
+plugin_entries = [
+    a for a in args if 'features.plugins' in a or 'features.remote_plugin' in a
+]
+if plugin_entries != ['features.plugins=false', 'features.remote_plugin=false']:
+    errors.append(f'plugin control mismatch: {{plugin_entries!r}}')
+
+required_opts = [
+    'sandbox_mode="read-only"',
+    'approval_policy="never"',
+    'features.shell_tool=false',
+    'features.view_image=false',
+    'web_search="disabled"',
+    'features.plugins=false',
+    'features.remote_plugin=false',
+    'mcp_servers.host.bearer_token_env_var="POLYCLAVE_MCP_TOKEN"',
+    'mcp_servers.host.required=true',
+    'mcp_servers.host.default_tools_approval_mode="approve"',
+    f'mcp_servers.host.url="{mcp_url}"',
+]
+for opt in required_opts:
+    count = sum(
+        1 for i in range(len(before) - 1) if before[i] == '-c' and before[i + 1] == opt
+    )
+    if count != 1:
+        errors.append(f'expected exactly one -c {{opt}} before --, got {{count}}')
+
+if expected['model'] is not None:
+    if not any(
+        before[i] == '--model' and before[i + 1] == expected['model']
+        for i in range(len(before) - 1)
+    ):
+        errors.append(f'missing --model {{expected["model"]}} before --')
+if expected['effort'] is not None:
+    target = f'model_reasoning_effort="{{expected["effort"]}}"'
+    if not any(
+        before[i] == '-c' and before[i + 1] == target
+        for i in range(len(before) - 1)
+    ):
+        errors.append(f'missing -c {{target}} before --')
+
+expected_after = [thread, '-'] if thread is not None else ['-']
+if after != expected_after:
+    errors.append(f'unexpected trailing args: {{after!r}} != {{expected_after!r}}')
+if codex_home != expected['home']:
+    errors.append(f'CODEX_HOME mismatch: {{codex_home!r}} != {{expected["home"]!r}}')
+if home_entries_before != []:
+    errors.append(f'expected clean empty CODEX_HOME, found {{home_entries_before!r}}')
+if cwd != os.path.realpath({scratch:?}):
+    errors.append(f'cwd mismatch: {{cwd!r}}')
+if not has_mcp_token:
+    errors.append('missing POLYCLAVE_MCP_TOKEN')
+
+record = {{
+    'label': expected['label'],
+    'args': args,
+    'codex_home': codex_home,
+    'home_entries_before': home_entries_before,
+    'cwd': cwd,
+    'has_mcp_token': has_mcp_token,
+    'accepted_stdin': not errors,
+    'stdin_read': False,
+    'errors': errors,
+}}
+if errors:
+    with invocations.open('a') as f:
+        f.write(json.dumps(record) + '\n')
+    sys.stderr.write('contract rejected before stdin: ' + '; '.join(errors) + '\n')
+    sys.exit(64)
+
+_ = sys.stdin.buffer.read()
+record['stdin_read'] = True
+with invocations.open('a') as f:
+    f.write(json.dumps(record) + '\n')
+
+thread_id = thread if thread is not None else expected['new_thread']
+print(json.dumps({{'type': 'thread.started', 'thread_id': thread_id}}), flush=True)
+print(
+    json.dumps({{
+        'type': 'item.completed',
+        'item': {{'type': 'agent_message', 'text': expected['reply']}},
+    }}),
+    flush=True,
+)
+print(json.dumps({{'type': 'turn.completed'}}), flush=True)
+"#,
+            expected_path = expected_path.to_string_lossy(),
+            invocations_path = invocations_path.to_string_lossy(),
+            mcp_url = mcp_url,
+            scratch = canonical_scratch.to_string_lossy(),
+        );
+        std::fs::write(&fake_codex_py, fake_codex_script).unwrap();
+
+        let py_escaped = fake_codex_py.to_string_lossy().replace('\'', "'\\''");
+        std::fs::write(
+            &fake_wrapper,
+            format!("#!/bin/sh\nexec python3 -u '{py_escaped}' \"$@\"\n"),
+        )
+        .unwrap();
+        for path in [&supervisor, &fake_codex_py, &fake_wrapper] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let store = Store::open(dir.path().join("hub.db")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let repo_clean_str = repo_clean.to_string_lossy().into_owned();
+        store
+            .write({
+                let repo_str = repo_str.clone();
+                let repo_clean_str = repo_clean_str.clone();
+                move |db| {
+                    db.execute_batch(
+                        "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                         VALUES('codex-cli','Codex CLI','codex_cli','[\"default\",\"codex-fixture\"]','now');",
+                    )?;
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('s-primary','HubPrimary','hub',?1,'codex-cli','codex-fixture','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('s-clean','HubClean','hub',?1,'codex-cli','default','now')",
+                        [&repo_clean_str],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let run_turn = |provider: Arc<CliHubProvider>,
+                        turn: HubTurn,
+                        effort: Option<ReasoningEffort>|
+         -> Result<HubReply> {
+            let mut pid_rx = BufReader::new(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pid_fifo)
+                    .unwrap(),
+            );
+            let mut start_tx = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&start_fifo)
+                .unwrap();
+            let done_fifo = pid_fifo.clone();
+            let handle = std::thread::spawn(move || {
+                let _done = DoneSignal(done_fifo);
+                provider.reply_with_effort(
+                    turn,
+                    "hub system instructions",
+                    &[],
+                    broadcast::channel(8).0,
+                    effort,
+                )
+            });
+            loop {
+                let mut line = String::new();
+                let n = pid_rx.read_line(&mut line).unwrap();
+                assert!(n > 0, "unexpected EOF on pid_fifo");
+                let trimmed = line.trim();
+                if trimmed == "DONE" {
+                    break;
+                }
+                let pid: u32 = trimmed
+                    .parse()
+                    .unwrap_or_else(|e| panic!("invalid supervisor pid {trimmed:?}: {e}"));
+                let identity = polyclave_os::process_identity(pid)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing identity for supervisor pid {pid}"));
+                writeln!(start_tx, "{}", identity.started_at).unwrap();
+                start_tx.flush().unwrap();
+            }
+            handle.join().unwrap()
+        };
+
+        let make_provider = |home: &Path| {
+            let cli = SupervisedCli {
+                store: store.clone(),
+                vendor: Vendor::Codex,
+                supervisor: supervisor.clone(),
+                executable: fake_wrapper.clone(),
+                home: home.to_path_buf(),
+                scratch: scratch.clone(),
+                tmp: tmp.clone(),
+                mcp_url: mcp_url.into(),
+                manager: false,
+                stop: Arc::new(AtomicBool::new(false)),
+            };
+            Arc::new(CliHubProvider::new(store.clone(), Arc::new(cli)))
+        };
+
+        let read_invocations = || -> Vec<Value> {
+            let text = std::fs::read_to_string(&invocations_path).unwrap_or_default();
+            text.lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .collect()
+        };
+
+        let primary_provider = make_provider(&home1);
+
+        // 1. Fresh turn on clean empty primary home.
+        std::fs::write(
+            &expected_path,
+            serde_json::to_vec(&json!({
+                "label": "fresh",
+                "thread": Value::Null,
+                "new_thread": "codex-thread-1",
+                "reply": "codex-fresh-reply",
+                "model": "codex-fixture",
+                "effort": "high",
+                "home": home1.to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        store.hub_enqueue("s-primary", "u1", "fresh hello").unwrap();
+        let turn1 = store
+            .hub_claim("s-primary", "fixture-host", "boot")
+            .unwrap()
+            .unwrap();
+        let turn1_id = turn1.id;
+        let reply1 = run_turn(
+            primary_provider.clone(),
+            turn1,
+            Some(ReasoningEffort::High),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "fresh Codex Hub turn must satisfy paired plugin disable contract: {err:?}; invocations={:?}",
+                read_invocations()
+            )
+        });
+        assert_eq!(reply1.text, "codex-fresh-reply");
+        assert_eq!(reply1.native_thread.as_deref(), Some("codex-thread-1"));
+        assert!(!tmp.join(format!("turn-{turn1_id}.released")).exists());
+        assert!(!tmp.join(format!("mcp-turn-{turn1_id}.json")).exists());
+        assert_eq!(read_invocations().len(), 1);
+        assert!(std::fs::read_dir(&home1).unwrap().next().is_none());
+
+        // 2. Resumed turn reusing codex-thread-1 on primary home.
+        std::fs::write(
+            &expected_path,
+            serde_json::to_vec(&json!({
+                "label": "resume",
+                "thread": "codex-thread-1",
+                "new_thread": "unexpected",
+                "reply": "codex-resume-reply",
+                "model": "codex-fixture",
+                "effort": "high",
+                "home": home1.to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        store
+            .hub_enqueue("s-primary", "u2", "resumed hello")
+            .unwrap();
+        let turn2 = store
+            .hub_claim("s-primary", "fixture-host", "boot")
+            .unwrap()
+            .unwrap();
+        let turn2_id = turn2.id;
+        let reply2 = run_turn(primary_provider, turn2, Some(ReasoningEffort::High))
+            .expect("resumed Codex Hub turn must satisfy paired plugin disable contract");
+        assert_eq!(reply2.text, "codex-resume-reply");
+        assert_eq!(reply2.native_thread.as_deref(), Some("codex-thread-1"));
+        assert!(!tmp.join(format!("turn-{turn2_id}.released")).exists());
+        assert!(!tmp.join(format!("mcp-turn-{turn2_id}.json")).exists());
+        assert_eq!(read_invocations().len(), 2);
+        assert!(std::fs::read_dir(&home1).unwrap().next().is_none());
+
+        // 3. Clean new empty home on a separate session (default model, no effort).
+        let clean_provider = make_provider(&home2);
+        std::fs::write(
+            &expected_path,
+            serde_json::to_vec(&json!({
+                "label": "clean-new-home",
+                "thread": Value::Null,
+                "new_thread": "codex-clean-thread",
+                "reply": "codex-clean-home-reply",
+                "model": Value::Null,
+                "effort": Value::Null,
+                "home": home2.to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        store
+            .hub_enqueue("s-clean", "u3", "clean home hello")
+            .unwrap();
+        let turn3 = store
+            .hub_claim("s-clean", "fixture-host", "boot")
+            .unwrap()
+            .unwrap();
+        let turn3_id = turn3.id;
+        let reply3 = run_turn(clean_provider, turn3, None)
+            .expect("clean new home Codex Hub turn must satisfy paired plugin disable contract");
+        assert_eq!(reply3.text, "codex-clean-home-reply");
+        assert_eq!(reply3.native_thread.as_deref(), Some("codex-clean-thread"));
+        assert!(!tmp.join(format!("turn-{turn3_id}.released")).exists());
+        assert!(!tmp.join(format!("mcp-turn-{turn3_id}.json")).exists());
+        assert!(std::fs::read_dir(&home2).unwrap().next().is_none());
+
+        let invocations = read_invocations();
+        assert_eq!(
+            invocations.len(),
+            3,
+            "expected exactly one invocation per turn (no extra model round trips): {invocations:?}"
+        );
+        for (idx, expected_label) in ["fresh", "resume", "clean-new-home"].iter().enumerate() {
+            let rec = &invocations[idx];
+            assert_eq!(rec["label"], *expected_label);
+            assert_eq!(rec["accepted_stdin"], true, "{rec:?}");
+            assert_eq!(rec["stdin_read"], true, "{rec:?}");
+            assert_eq!(rec["has_mcp_token"], true, "{rec:?}");
+            assert_eq!(rec["home_entries_before"], json!([]), "{rec:?}");
+            assert_eq!(rec["errors"], json!([]), "{rec:?}");
         }
     }
 }
