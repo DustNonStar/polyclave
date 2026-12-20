@@ -6515,30 +6515,115 @@ fn dsh_reviewer_refuses_launch_when_user_headless_patch_is_unparsable() {
 }
 
 #[test]
-fn codex_reviewer_disables_plugins_while_worker_stays_unchanged() {
-    use polyclave_adapters::{codex_reviewer_args, codex_reviewer_from};
+fn codex_worker_and_reviewer_disable_plugins() {
+    use polyclave_adapters::{codex_reviewer_args, codex_reviewer_from, codex_worker_from};
 
-    let reviewer_args: Vec<_> = codex_reviewer_args("http://127.0.0.1:4310/mcp", None, None)
-        .unwrap()
-        .into_iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        reviewer_args
+    let assert_plugin_controls = |label: &str, args: &[String], thread: Option<&str>| {
+        let sep = args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or_else(|| panic!("{label}: missing '--' delimiter: {args:?}"));
+        let before = &args[..sep];
+        let after = &args[sep + 1..];
+        let expected_after: Vec<&str> = match thread {
+            Some(t) => vec![t, "-"],
+            None => vec!["-"],
+        };
+        assert_eq!(
+            after.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected_after,
+            "{label}: unexpected args after '--': {args:?}"
+        );
+        let expected_head: Vec<&str> = if thread.is_some() {
+            vec!["exec", "resume"]
+        } else {
+            vec!["exec"]
+        };
+        assert_eq!(
+            &args[..expected_head.len()],
+            expected_head.as_slice(),
+            "{label}: unexpected command prefix: {args:?}"
+        );
+        for required in ["features.plugins=false", "features.remote_plugin=false"] {
+            let count = before.windows(2).filter(|w| *w == ["-c", required]).count();
+            assert_eq!(
+                count, 1,
+                "{label}: expected exactly one '-c {required}' pair before '--': {args:?}"
+            );
+        }
+        let plugin_args: Vec<&str> = args
+            .iter()
+            .map(String::as_str)
+            .filter(|a| a.contains("features.plugins") || a.contains("features.remote_plugin"))
+            .collect();
+        assert_eq!(
+            plugin_args.len(),
+            2,
+            "{label}: unexpected or contradictory plugin args: {plugin_args:?} in {args:?}"
+        );
+        assert!(plugin_args.contains(&"features.plugins=false"));
+        assert!(plugin_args.contains(&"features.remote_plugin=false"));
+        for host_cfg in [
+            "approval_policy=\"never\"",
+            "mcp_servers.host.bearer_token_env_var=\"POLYCLAVE_MCP_TOKEN\"",
+            "mcp_servers.host.default_tools_approval_mode=\"approve\"",
+            "mcp_servers.host.url=\"http://127.0.0.1:4310/mcp\"",
+        ] {
+            assert!(
+                before.windows(2).any(|w| w == ["-c", host_cfg]),
+                "{label}: missing '-c {host_cfg}' before '--': {args:?}"
+            );
+        }
+    };
+
+    for (label, thread) in [("fresh", None), ("resumed", Some("fixture-thread"))] {
+        let reviewer_args: Vec<_> =
+            codex_reviewer_args("http://127.0.0.1:4310/mcp", Some("fixture-model"), thread)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_plugin_controls(&format!("{label}-reviewer-args"), &reviewer_args, thread);
+        assert!(reviewer_args
             .windows(2)
-            .any(|w| w == ["-c", "features.plugins=false"]),
-        "codex reviewer args must disable plugins: {reviewer_args:?}"
-    );
+            .any(|w| w == ["-c", "sandbox_mode=\"read-only\""]));
+        assert!(reviewer_args
+            .windows(2)
+            .any(|w| w == ["--model", "fixture-model"]));
 
-    let worker_args: Vec<_> = codex_args(&[], "http://127.0.0.1:4310/mcp", None, None)
+        let worker_roots = [PathBuf::from("worktree"), PathBuf::from("staging")];
+        let worker_args: Vec<_> = codex_args(
+            &worker_roots,
+            "http://127.0.0.1:4310/mcp",
+            Some("fixture-model"),
+            thread,
+        )
         .unwrap()
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    assert!(
-        !worker_args.iter().any(|a| a == "features.plugins=false"),
-        "codex worker args must stay unchanged: {worker_args:?}"
-    );
+        assert_plugin_controls(&format!("{label}-worker-args"), &worker_args, thread);
+        assert!(worker_args
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""]));
+        assert!(worker_args
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_workspace_write.network_access=false"]));
+        assert!(worker_args
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_workspace_write.exclude_slash_tmp=true"]));
+        assert!(worker_args
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true"]));
+        assert!(worker_args.windows(2).any(|w| w
+            == [
+                "-c",
+                "sandbox_workspace_write.writable_roots=[\"worktree\",\"staging\"]"
+            ]));
+        assert!(worker_args
+            .windows(2)
+            .any(|w| w == ["--model", "fixture-model"]));
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
@@ -6558,6 +6643,7 @@ fn codex_reviewer_disables_plugins_while_worker_stays_unchanged() {
     ] {
         std::fs::create_dir_all(path).unwrap();
     }
+    std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
     let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
     std::fs::write(&executable, "").unwrap();
     #[cfg(unix)]
@@ -6565,30 +6651,86 @@ fn codex_reviewer_disables_plugins_while_worker_stays_unchanged() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let ctx = WorkerContext {
-        executable: &executable,
-        state_dir: &state,
-        worktree: &work,
-        staging: &stage,
-        primary_repo: &primary,
-        final_mirror: &mirror,
-        mcp_url: "http://127.0.0.1:4310/mcp",
-        turn_id: 330,
-        token: "codex-plugin-token",
-        model: None,
-        reasoning_effort: None,
-        codex_service_tier: None,
-        thread: None,
-    };
-    let cmd = codex_reviewer_from(&ctx, None, Some(&codex_home)).unwrap();
-    let args: Vec<_> = cmd
-        .args
-        .iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    assert!(args
-        .windows(2)
-        .any(|w| w == ["-c", "features.plugins=false"]));
+    for (idx, (label, thread)) in [("fresh", None), ("resumed", Some("fixture-thread"))]
+        .into_iter()
+        .enumerate()
+    {
+        let ctx = WorkerContext {
+            executable: &executable,
+            state_dir: &state,
+            worktree: &work,
+            staging: &stage,
+            primary_repo: &primary,
+            final_mirror: &mirror,
+            mcp_url: "http://127.0.0.1:4310/mcp",
+            turn_id: 330 + idx as i64,
+            token: "codex-plugin-token",
+            model: Some("fixture-model"),
+            reasoning_effort: Some(ReasoningEffort::High),
+            codex_service_tier: Some("priority".into()),
+            thread,
+        };
+
+        let reviewer_cmd = codex_reviewer_from(&ctx, None, Some(&codex_home)).unwrap();
+        let reviewer_args: Vec<_> = reviewer_cmd
+            .args
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let reviewer_sep = reviewer_args.iter().position(|a| a == "--").unwrap();
+        assert_plugin_controls(&format!("{label}-reviewer-cmd"), &reviewer_args, thread);
+        for pair in [
+            ["-c", "sandbox_mode=\"read-only\""],
+            ["--model", "fixture-model"],
+            ["-c", "model_reasoning_effort=\"high\""],
+            ["-c", "service_tier=\"priority\""],
+        ] {
+            assert!(
+                reviewer_args[..reviewer_sep].windows(2).any(|w| w == pair),
+                "{label}-reviewer-cmd missing {pair:?}: {reviewer_args:?}"
+            );
+        }
+        assert!(!reviewer_args.iter().any(|a| {
+            a.contains("workspace-write")
+                || a.contains("sandbox_workspace_write")
+                || a.contains("danger-full-access")
+                || a.contains("default_permissions")
+        }));
+        assert!(reviewer_cmd
+            .env
+            .iter()
+            .any(|(k, v)| k == "POLYCLAVE_MCP_TOKEN" && v == "codex-plugin-token"));
+
+        let worker_cmd = codex_worker_from(&ctx, Some(&codex_home)).unwrap();
+        let worker_args: Vec<_> = worker_cmd
+            .args
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let worker_sep = worker_args.iter().position(|a| a == "--").unwrap();
+        assert_plugin_controls(&format!("{label}-worker-cmd"), &worker_args, thread);
+        let expected_roots = serde_json::to_string(&[&work, &stage.join("polyclave-tmp")]).unwrap();
+        let roots_cfg = format!("sandbox_workspace_write.writable_roots={expected_roots}");
+        for pair in [
+            ["-c", "sandbox_mode=\"workspace-write\""],
+            ["-c", "sandbox_workspace_write.network_access=false"],
+            ["-c", "sandbox_workspace_write.exclude_slash_tmp=true"],
+            ["-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true"],
+            ["-c", roots_cfg.as_str()],
+            ["--model", "fixture-model"],
+            ["-c", "model_reasoning_effort=\"high\""],
+            ["-c", "service_tier=\"priority\""],
+        ] {
+            assert!(
+                worker_args[..worker_sep].windows(2).any(|w| w == pair),
+                "{label}-worker-cmd missing {pair:?}: {worker_args:?}"
+            );
+        }
+        assert!(worker_cmd
+            .env
+            .iter()
+            .any(|(k, v)| k == "POLYCLAVE_MCP_TOKEN" && v == "codex-plugin-token"));
+    }
 }
 
 #[test]

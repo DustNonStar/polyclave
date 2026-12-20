@@ -13,6 +13,14 @@ use std::{
 
 // Source: user codex config, 2026-12-08.
 
+/// Disable Codex's local and remote plugin discovery so bundled `.mcp.json`
+/// servers cannot enter Polyclave Runs through default plugin loading.
+/// `features.plugins` is registered as `Stage::Stable` default-on in
+/// `openai/codex` `codex-rs/features/src/lib.rs`; `features.remote_plugin`
+/// disables remote plugin discovery alongside it.
+const CODEX_PLUGIN_DISABLE_CONFIG: [&str; 2] =
+    ["features.plugins=false", "features.remote_plugin=false"];
+
 pub fn codex_args(
     roots: &[PathBuf],
     url: &str,
@@ -60,6 +68,8 @@ fn codex_args_with_effort(
         "sandbox_workspace_write.network_access=false",
         "sandbox_workspace_write.exclude_slash_tmp=true",
         "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+        CODEX_PLUGIN_DISABLE_CONFIG[0],
+        CODEX_PLUGIN_DISABLE_CONFIG[1],
         "mcp_servers.host.bearer_token_env_var=\"POLYCLAVE_MCP_TOKEN\"",
         "mcp_servers.host.default_tools_approval_mode=\"approve\"",
     ] {
@@ -110,10 +120,10 @@ fn codex_args_with_effort(
 /// not compose with `sandbox_mode` (falling back to legacy mode if any loaded
 /// config sets `sandbox_mode`) and are not verified across installed CLIs.
 ///
-/// Also disables Codex's plugin system (`features.plugins=false`, registered as
-/// `Stage::Stable` default-on in `openai/codex` `codex-rs/features/src/lib.rs`)
-/// because plugins under `$CODEX_HOME/plugins/` can bundle `.mcp.json` MCP
-/// servers.
+/// Also disables Codex's local and remote plugin discovery
+/// (`features.plugins=false` and `features.remote_plugin=false`) because
+/// plugins under `$CODEX_HOME/plugins/` or remote discovery can bundle
+/// `.mcp.json` MCP servers.
 fn codex_reviewer_args_with_effort(
     url: &str,
     model: Option<&str>,
@@ -129,7 +139,8 @@ fn codex_reviewer_args_with_effort(
     for conf in [
         "approval_policy=\"never\"",
         "sandbox_mode=\"read-only\"",
-        "features.plugins=false",
+        CODEX_PLUGIN_DISABLE_CONFIG[0],
+        CODEX_PLUGIN_DISABLE_CONFIG[1],
         "mcp_servers.host.bearer_token_env_var=\"POLYCLAVE_MCP_TOKEN\"",
         "mcp_servers.host.default_tools_approval_mode=\"approve\"",
     ] {
@@ -294,6 +305,120 @@ mod tier_tests {
                 assert_eq!(matches[0], ["-c", "service_tier=\"priority\""]);
             } else {
                 assert!(matches.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn four_codex_launch_modes_disable_plugins_without_losing_controls() {
+        let roots = [PathBuf::from("worktree"), PathBuf::from("staging")];
+        for (label, reviewer, thread) in [
+            ("fresh-worker", false, None),
+            ("resumed-worker", false, Some("fixture-thread")),
+            ("fresh-reviewer", true, None),
+            ("resumed-reviewer", true, Some("fixture-thread")),
+        ] {
+            let raw = if reviewer {
+                codex_reviewer_args_with_effort(
+                    "http://127.0.0.1:4310/mcp",
+                    Some("fixture-model"),
+                    thread,
+                    Some(ReasoningEffort::High),
+                    Some("priority"),
+                )
+            } else {
+                codex_args_with_effort(
+                    &roots,
+                    "http://127.0.0.1:4310/mcp",
+                    Some("fixture-model"),
+                    thread,
+                    Some(ReasoningEffort::High),
+                    Some("priority"),
+                )
+            }
+            .unwrap();
+            let args: Vec<_> = raw
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            let sep = args.iter().position(|a| a == "--").unwrap();
+            let before = &args[..sep];
+            let after = &args[sep + 1..];
+            let expected_head: Vec<&str> = if thread.is_some() {
+                vec!["exec", "resume"]
+            } else {
+                vec!["exec"]
+            };
+            assert_eq!(
+                &args[..expected_head.len()],
+                expected_head.as_slice(),
+                "{label}"
+            );
+            let expected_after: Vec<&str> = match thread {
+                Some(t) => vec![t, "-"],
+                None => vec!["-"],
+            };
+            assert_eq!(
+                after.iter().map(String::as_str).collect::<Vec<_>>(),
+                expected_after,
+                "{label}"
+            );
+            for required in CODEX_PLUGIN_DISABLE_CONFIG {
+                assert_eq!(
+                    before.windows(2).filter(|w| *w == ["-c", required]).count(),
+                    1,
+                    "{label}: {args:?}"
+                );
+            }
+            let plugin_args: Vec<_> = args
+                .iter()
+                .filter(|a| a.contains("features.plugins") || a.contains("features.remote_plugin"))
+                .collect();
+            assert_eq!(plugin_args.len(), 2, "{label}: {plugin_args:?}");
+            for pair in [
+                ["-c", "approval_policy=\"never\""],
+                [
+                    "-c",
+                    "mcp_servers.host.bearer_token_env_var=\"POLYCLAVE_MCP_TOKEN\"",
+                ],
+                [
+                    "-c",
+                    "mcp_servers.host.default_tools_approval_mode=\"approve\"",
+                ],
+                ["-c", "mcp_servers.host.url=\"http://127.0.0.1:4310/mcp\""],
+                ["--model", "fixture-model"],
+                ["-c", "model_reasoning_effort=\"high\""],
+                ["-c", "service_tier=\"priority\""],
+            ] {
+                assert!(
+                    before.windows(2).any(|w| w == pair),
+                    "{label}: missing {pair:?}"
+                );
+            }
+            if reviewer {
+                assert!(before
+                    .windows(2)
+                    .any(|w| w == ["-c", "sandbox_mode=\"read-only\""]));
+                assert!(!args.iter().any(|a| a.contains("workspace-write")
+                    || a.contains("sandbox_workspace_write")
+                    || a.contains("danger-full-access")
+                    || a.contains("default_permissions")));
+            } else {
+                for pair in [
+                    ["-c", "sandbox_mode=\"workspace-write\""],
+                    ["-c", "sandbox_workspace_write.network_access=false"],
+                    ["-c", "sandbox_workspace_write.exclude_slash_tmp=true"],
+                    ["-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true"],
+                    [
+                        "-c",
+                        "sandbox_workspace_write.writable_roots=[\"worktree\",\"staging\"]",
+                    ],
+                ] {
+                    assert!(
+                        before.windows(2).any(|w| w == pair),
+                        "{label}: missing {pair:?}"
+                    );
+                }
             }
         }
     }

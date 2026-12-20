@@ -57,6 +57,249 @@ use std::{
 
 #[cfg(unix)]
 #[tokio::test]
+async fn codex_worker_rejects_missing_plugin_controls_and_delivers_when_set() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, manager, request) = repository();
+    let host = "worker-suite".to_owned();
+    let (addr, server) = Mcp::new(
+        manager.store.clone(),
+        host.clone(),
+        Arc::new(manager.clone()),
+    )
+    .listen()
+    .await
+    .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let event_log = events.clone();
+    let empty_user_codex = tmp.path().join("empty-user-codex");
+    std::fs::create_dir_all(&empty_user_codex).unwrap();
+    std::fs::write(empty_user_codex.join("auth.json"), "{}").unwrap();
+    let status_file = tmp.path().join("codex-contract-status.txt");
+    let fake_codex = tmp.path().join("fake-codex-plugins");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+argv = sys.argv[1:]
+status_path = os.environ["FAKE_CODEX_STATUS_FILE"]
+
+def fail_before_input(reason):
+    with open(status_path, "w", encoding="utf-8") as fh:
+        fh.write("rejected_before_stdin:" + reason + "\n")
+    sys.stderr.write("missing codex plugin controls: " + reason + "\n")
+    sys.exit(42)
+
+if not argv or argv[0] != "exec":
+    fail_before_input("expected exec prefix")
+if "--" not in argv:
+    fail_before_input("missing '--' delimiter")
+
+sep = argv.index("--")
+before = argv[:sep]
+after = argv[sep + 1:]
+
+for required in ("features.plugins=false", "features.remote_plugin=false"):
+    matches = sum(
+        1 for i in range(len(before) - 1)
+        if before[i] == "-c" and before[i + 1] == required
+    )
+    if matches != 1:
+        fail_before_input(f"{required} count={matches}")
+
+plugin_args = [
+    a for a in argv
+    if "features.plugins" in a or "features.remote_plugin" in a
+]
+if len(plugin_args) != 2:
+    fail_before_input(f"unexpected plugin args={plugin_args!r}")
+
+if after != ["-"]:
+    fail_before_input(f"unexpected post-delimiter args={after!r}")
+
+def config_value(prefix):
+    for i in range(len(before) - 1):
+        if before[i] == "-c" and before[i + 1].startswith(prefix):
+            return before[i + 1][len(prefix):]
+    return None
+
+raw_url = config_value("mcp_servers.host.url=")
+if not raw_url:
+    fail_before_input("missing mcp_servers.host.url")
+url = json.loads(raw_url)
+if config_value("mcp_servers.host.bearer_token_env_var=") != '"POLYCLAVE_MCP_TOKEN"':
+    fail_before_input("missing bearer token env config")
+if config_value("sandbox_mode=") != '"workspace-write"':
+    fail_before_input("missing workspace-write sandbox")
+if config_value("sandbox_workspace_write.network_access=") != "false":
+    fail_before_input("missing network_access=false")
+if config_value("service_tier=") != '"priority"':
+    fail_before_input("missing service_tier=priority")
+if config_value("model_reasoning_effort=") != '"high"':
+    fail_before_input("missing model_reasoning_effort=high")
+if "--model" not in before or before[before.index("--model") + 1] != "fixture-model":
+    fail_before_input("missing --model fixture-model")
+
+token = os.environ["POLYCLAVE_MCP_TOKEN"]
+prompt = sys.stdin.read()
+with open(status_path, "w", encoding="utf-8") as fh:
+    fh.write("accepted_after_stdin\n")
+
+run_id = next(l[len("Run: "):] for l in prompt.splitlines() if l.startswith("Run: "))
+branch = next(l[len("Attempt branch: "):] for l in prompt.splitlines() if l.startswith("Attempt branch: "))
+
+def rpc(name, arguments):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }).encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        assert resp.status == 200
+        return json.loads(resp.read().decode())
+
+print(json.dumps({"type": "thread.started", "thread_id": "codex-plugin-thread"}), flush=True)
+with open("allowed.txt", "w", encoding="utf-8") as fh:
+    fh.write("codex plugin-isolated change\n")
+
+staged = rpc("commit_and_stage", {"message": "codex plugin test stage", "paths": ["allowed.txt"]})
+assert staged["result"]["isError"] is False, staged
+sha = staged["result"]["structuredContent"]["sha"]
+
+receipt = rpc("submit_result", {
+    "run_id": run_id,
+    "branch": branch,
+    "sha": sha,
+    "tests": "fake codex plugin check",
+    "tests_status": "passed",
+})
+assert receipt["result"]["isError"] is False, receipt
+
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "staged ok"}}), flush=True)
+print(json.dumps({"type": "turn.completed"}), flush=True)
+"#;
+    let wrapper = tmp.path().join("fake-codex-wrapper");
+    let py_script = fake_codex;
+    std::fs::write(&py_script, script).unwrap();
+    std::fs::set_permissions(&py_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport FAKE_CODEX_STATUS_FILE='{}'\nexec '{}' \"$@\"\n",
+            status_file.display(),
+            py_script.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    manager
+        .store
+        .set_codex_service_tier(Some("priority"))
+        .unwrap();
+    let runner = TurnRunner::new(
+        manager.clone(),
+        &tmp.path().join("state"),
+        host,
+        RunnerConfig {
+            supervisor: std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+            mcp_url: format!("http://{addr}/mcp"),
+            codex: wrapper,
+            claude: "unavailable".into(),
+            worker_isolation: None,
+        },
+        move |_, event| event_log.lock().unwrap().push(event),
+    )
+    .unwrap()
+    .with_codex_user_home(empty_user_codex);
+    let f = Fixture {
+        _temp: tmp,
+        manager,
+        runner,
+        request,
+        server,
+        events,
+    };
+
+    let msg = f
+        .manager
+        .store
+        .hub_enqueue("hub", "m-codex-plugins", "stage allowed.txt")
+        .unwrap();
+    let ticket = f
+        .manager
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "Codex plugin isolation scope",
+            json!({
+                "goal": "edit allowed.txt",
+                "allowed_paths": ["allowed.txt"],
+                "forbidden_actions": [],
+                "acceptance_criteria": []
+            }),
+            2,
+        )
+        .unwrap();
+
+    let mut req = f.request.clone();
+    req.request_id = "codex-plugin-e2e-r1".into();
+    req.vendor = polyclave_proto::Vendor::Codex;
+    req.model = Some("fixture-model".into());
+    req.reasoning_effort = Some(polyclave_proto::ReasoningEffort::High);
+    req.instructions = "edit allowed.txt".into();
+    req.ticket_id = Some(ticket.id);
+    let (admitted, _) = f.manager.accept(req).unwrap();
+    let job = f
+        .runner
+        .schedule(&admitted.id, TurnMode::Start, "edit allowed.txt".into())
+        .unwrap();
+    let result = finished(job).await;
+    let status_text = std::fs::read_to_string(&status_file).unwrap_or_default();
+    assert_eq!(
+        status_text.trim(),
+        "accepted_after_stdin",
+        "result={result:?}"
+    );
+    assert_eq!(result.status, RunStatus::Done, "{result:?}");
+
+    let mirror: String = f
+        .manager
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT mirror_remote FROM runs WHERE id=?1",
+                [&result.id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let tip = git(
+        std::path::Path::new(&mirror),
+        &["rev-parse", &format!("refs/heads/agent/{}/a1", result.id)],
+    );
+    assert_eq!(result.result_sha.as_deref(), Some(tip.as_str()));
+    assert_eq!(
+        git(
+            std::path::Path::new(&mirror),
+            &["show", &format!("{tip}:allowed.txt")]
+        ),
+        "codex plugin-isolated change"
+    );
+    assert!(f.events.lock().unwrap().contains(&AgentEvent::Session {
+        id: "codex-plugin-thread".into()
+    }));
+    assert_cleanup(&f);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn invalid_stored_tier_does_not_block_worker_spawn() {
     use std::os::unix::fs::PermissionsExt;
     let f = fixture().await;
