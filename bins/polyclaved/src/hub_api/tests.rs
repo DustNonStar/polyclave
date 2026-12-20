@@ -1379,71 +1379,10 @@ async fn async_gate_failure_persists_sanitized_notice_and_detail() {
 #[tokio::test]
 #[cfg(unix)]
 async fn cli_model_discovery_routes_use_fixtures_and_user_patch() {
-    use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("POLYCLAVE_DISCOVERY_CHILD").is_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let patch = dir
-            .path()
-            .join("profiles")
-            .join("headless")
-            .join("cordis.patch.yml");
-        std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
-        let user_patch_yaml = "\
-- id: agent-default-model
-  config:
-    provider: alpha
-    model: first
-- id: providers
-  config:
-    providers:
-      alpha:
-        models:
-          - id: first
-      beta:
-        models:
-          - id: second
-- insert:
-    - id: synthetic-unapproved-mcp
-      name: '@deepseek-ai/dsh-mcp-client'
-      config:
-        serverName: synthetic-unapproved
-";
-        std::fs::write(&patch, user_patch_yaml).unwrap();
-        for (name, script) in [
-            ("agy", "#!/bin/sh\nprintf 'agy-model\\tAgy model\\n'\n"),
-            ("dsh", "#!/bin/sh\n[ \"$#\" -eq 7 ] && [ \"$1\" = --profile ] && [ \"$2\" = headless ] && [ \"$3\" = --patch ] && [ \"$5\" = --patch ] && [ \"$7\" = --dump-config ] || exit 1\norig=\"$DSH_HOME/profiles/headless/cordis.patch.yml\"\n[ \"$4\" != \"$orig\" ] && [ \"$6\" != \"$orig\" ] && [ \"$6\" != \"$4\" ] || exit 2\ncmp -s \"$4\" \"$orig\" || exit 3\ngrep -q 'provider: alpha' \"$4\" && grep -q 'alpha:' \"$4\" && grep -q 'beta:' \"$4\" && grep -q 'id: second' \"$4\" || exit 4\nawk '\n  $0 == \"- id: synthetic-unapproved-mcp\" { saw = 1; next }\n  saw && $0 == \"  disabled: true\" { ok = 1; saw = 0; next }\n  { saw = 0 }\n  END { exit(ok ? 0 : 1) }\n' \"$6\" || exit 5\n! grep -q 'mcp-polyclave' \"$6\" && ! grep -q 'agent-default-model' \"$6\" && ! grep -q 'reasoningEffort' \"$6\" || exit 6\nprintf '%s\\n' '- id: agent-default-model' '  config:' '    provider: alpha' '    model: first' '- id: providers' '    providers:' '      alpha:' '        models:' '          - id: first' '      beta:' '        models:' '          - id: second'\n"),
-        ] {
-            let path = bin.join(name);
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "hub_api::tests::cli_model_discovery_routes_use_fixtures_and_user_patch",
-                "--nocapture",
-            ])
-            .env("POLYCLAVE_DISCOVERY_CHILD", "1")
-            .env(
-                "PATH",
-                std::env::join_paths([
-                    bin.as_path(),
-                    std::path::Path::new("/usr/bin"),
-                    std::path::Path::new("/bin"),
-                ])
-                .unwrap(),
-            )
-            .env("DSH_HOME", dir.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+        http::model_discovery_fixture_helpers::run_cli_model_discovery_parent(
+            "hub_api::tests::cli_model_discovery_routes_use_fixtures_and_user_patch",
         );
-        assert_eq!(std::fs::read_to_string(&patch).unwrap(), user_patch_yaml);
         return;
     }
     let (_dir, hub, _rx) = test_hub().await;
