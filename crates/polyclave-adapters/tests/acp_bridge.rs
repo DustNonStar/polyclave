@@ -5619,3 +5619,575 @@ while True:
         1,
     );
 }
+
+/// Regression for Task 2 of `m02-acp-phase`: through `run_acp_bridge` and a
+/// `/bin/sh` wrapper `exec`ing a scripted offline ACP runtime:
+/// - `session/new` rejects missing/null/blank/wrong-type/whitespace/control IDs
+///   and non-object results before `init`, setup, or `session/prompt`;
+/// - `session/load` rejects conflicting/null/blank/wrong-type/padded explicit
+///   `sessionId`s and non-object results before `init`, `session/new`, setup,
+///   or `session/prompt`, while omitting `sessionId`, exact match, missing-
+///   session fallback (`strict_resume=false`), and `strict_resume=true` all
+///   keep working;
+/// - malformed `resume` values fail before spawning or sending task text;
+/// - during `session/prompt`, present `params.sessionId` must be an exact
+///   nonempty match; null/blank/wrong-type/foreign/padded IDs and non-object
+///   `params` are refused without reflecting raw identifiers or foreign tool
+///   titles (DenyAll cancels; others pick an unambiguous `reject_once` or
+///   cancel), while omitted IDs remain compatible on the dedicated pipe;
+/// - a valid call after a rejected mismatched call succeeds and role-level
+///   safeguards, redaction, and cleanup stay intact.
+#[cfg(unix)]
+#[test]
+fn bridge_validates_acp_permission_session_identities() {
+    use polyclave_adapters::acp::{run_acp_bridge, AcpAgent, AcpBridgeOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    const MCP_URL: &str = "http://127.0.0.1:4310/mcp";
+    const TOKEN: &str = "m02-sess-synthetic-token";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+
+    let runtime = root.join("sess-id-acp-runtime.py");
+    std::fs::write(
+        &runtime,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+data_dir = os.environ.get("MINIMAX_DATA_DIR") or os.environ.get("GEMINI_HOME")
+with open(os.path.join(data_dir, "scenario.json")) as f:
+    scenario = json.load(f)
+log = open(os.path.join(data_dir, "log.jsonl"), "a")
+
+def record(obj):
+    log.write(json.dumps(obj) + "\n")
+    log.flush()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def read_msg():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    msg = json.loads(line)
+    record(msg)
+    return msg
+
+config_options = [
+    {"id": "permissionMode", "currentValue": "auto"},
+    {"id": "reasoning_effort", "category": "reasoning_effort", "currentValue": "low"},
+]
+
+while True:
+    m = read_msg()
+    if m is None:
+        break
+    method = m.get("method")
+    mid = m.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/load":
+        if "load_error" in scenario:
+            send({"jsonrpc": "2.0", "id": mid, "error": scenario["load_error"]})
+        elif "load_result" in scenario:
+            send({"jsonrpc": "2.0", "id": mid, "result": scenario["load_result"]})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": config_options}})
+    elif method == "session/new":
+        if "new_result" in scenario:
+            send({"jsonrpc": "2.0", "id": mid, "result": scenario["new_result"]})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": scenario["session_id"], "configOptions": config_options}})
+    elif method == "session/set_config_option":
+        cfg_id = m.get("params", {}).get("configId", "")
+        val = m.get("params", {}).get("value")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": [{"id": cfg_id, "currentValue": val}]}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/prompt":
+        reqs = scenario.get("prompt_requests", [])
+        for req in reqs:
+            msg = {"jsonrpc": "2.0", "id": req["id"], "method": "session/request_permission"}
+            if "params" in req:
+                msg["params"] = req["params"]
+            send(msg)
+        pending = {req["id"] for req in reqs}
+        while pending:
+            reply = read_msg()
+            if reply is None:
+                sys.exit(2)
+            if reply.get("id") in pending and "result" in reply:
+                pending.remove(reply["id"])
+        if scenario.get("emit_reply", True):
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": scenario.get("session_id", "active"),
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": scenario.get("reply_text", "OK")},
+                    },
+                },
+            })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let wrapper = root.join("sess-id-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec \"{}\"\n", runtime.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let standard_opts = |allow_id: &str, reject_id: &str| {
+        json!([
+            {"kind": "allow_always", "optionId": "always-allow"},
+            {"kind": "allow_once", "optionId": allow_id},
+            {"kind": "reject_always", "optionId": "always-reject"},
+            {"kind": "reject_once", "optionId": reject_id},
+        ])
+    };
+    let tool_req = |session_id: Option<serde_json::Value>,
+                    kind: &str,
+                    title: &str,
+                    options: serde_json::Value| {
+        let mut params = json!({
+            "options": options,
+            "toolCall": {"toolCallId": "tc-1", "kind": kind, "title": title},
+        });
+        if let Some(sid) = session_id {
+            params["sessionId"] = sid;
+        }
+        params
+    };
+    let host_req = |session_id: Option<serde_json::Value>, options: serde_json::Value| {
+        let mut params = json!({
+            "options": options,
+            "toolCall": {
+                "toolCallId": "tc-host",
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool list_branches",
+                "rawInput": {"ServerName": "host", "ToolName": "list_branches"},
+                "args": {"ServerName": "host", "ToolName": "list_branches"},
+            },
+        });
+        if let Some(sid) = session_id {
+            params["sessionId"] = sid;
+        }
+        params
+    };
+    let selected = |id: &str| json!({"outcome": {"outcome": "selected", "optionId": id}});
+    let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+    let invalid_label = "permission request (invalid session identity)";
+
+    let run_raw = |name: &str,
+                   agent: AcpAgent,
+                   policy: PermissionPolicy,
+                   resume: Option<&str>,
+                   strict_resume: bool,
+                   scenario: serde_json::Value|
+     -> (i32, String, Vec<serde_json::Value>) {
+        let case_dir = root.join(name);
+        let data_dir = case_dir.join("data");
+        let worktree = case_dir.join("work");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(data_dir.join("auth.json"), "{}").unwrap();
+        std::fs::write(
+            data_dir.join("scenario.json"),
+            serde_json::to_string(&scenario).unwrap(),
+        )
+        .unwrap();
+        let opts = AcpBridgeOptions {
+            agent,
+            executable: wrapper.clone(),
+            data_dir: data_dir.clone(),
+            cwd: worktree,
+            add_dirs: vec![],
+            model: Some("MiniMax-M4".to_owned()),
+            reasoning_effort: Some("low".to_owned()),
+            resume: resume.map(str::to_owned),
+            mcp_url: Some(MCP_URL.to_owned()),
+            permission_policy: policy,
+            strict_resume,
+        };
+        let mut out = Vec::new();
+        let code = run_acp_bridge(&opts, "SECRET_TASK_TEXT", Some(TOKEN), &mut out);
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(!out_str.contains(TOKEN), "{name}: token leaked: {out_str}");
+        let log_path = data_dir.join("log.jsonl");
+        let records: Vec<serde_json::Value> = if log_path.exists() {
+            std::fs::read_to_string(log_path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for rec in &records {
+            if let Some(opt_id) = rec["result"]["outcome"]["optionId"].as_str() {
+                assert!(
+                    opt_id != "always-allow" && opt_id != "always-reject",
+                    "{name}: persistent option selected: {rec}"
+                );
+            }
+        }
+        (code, out_str, records)
+    };
+
+    // 1. Fresh Worker session: valid + omitted allowed; explicit null, blank,
+    //    wrong-type, foreign, padded, ambiguous-options, and non-object params
+    //    refused/cancelled without reflecting raw IDs or foreign titles; a
+    //    correct call after rejection succeeds.
+    let (code, out, records) = run_raw(
+        "worker-prompt-identities",
+        AcpAgent::Agy,
+        PermissionPolicy::Worker,
+        None,
+        false,
+        json!({
+            "session_id": "fresh-ok-1",
+            "prompt_requests": [
+                {"id": 101, "params": tool_req(Some(json!("fresh-ok-1")), "edit", "valid_edit", standard_opts("allow-101", "rej-101"))},
+                {"id": 102, "params": tool_req(None, "edit", "omitted_edit", standard_opts("allow-102", "rej-102"))},
+                {"id": 103, "params": tool_req(Some(json!(null)), "edit", "FOREIGN_TITLE_103", standard_opts("allow-103", "rej-103"))},
+                {"id": 104, "params": tool_req(Some(json!("")), "edit", "FOREIGN_TITLE_104", standard_opts("allow-104", "rej-104"))},
+                {"id": 105, "params": tool_req(Some(json!("   ")), "edit", "FOREIGN_TITLE_105", standard_opts("allow-105", "rej-105"))},
+                {"id": 106, "params": tool_req(Some(json!(123)), "edit", "FOREIGN_TITLE_106", standard_opts("allow-106", "rej-106"))},
+                {"id": 107, "params": tool_req(Some(json!(true)), "edit", "FOREIGN_TITLE_107", standard_opts("allow-107", "rej-107"))},
+                {"id": 108, "params": tool_req(Some(json!([])), "edit", "FOREIGN_TITLE_108", standard_opts("allow-108", "rej-108"))},
+                {"id": 109, "params": tool_req(Some(json!({})), "edit", "FOREIGN_TITLE_109", standard_opts("allow-109", "rej-109"))},
+                {"id": 110, "params": tool_req(Some(json!("FOREIGN_RAW_ID_110")), "edit", "FOREIGN_TITLE_110", standard_opts("allow-110", "rej-110"))},
+                {"id": 111, "params": tool_req(Some(json!(" fresh-ok-1 ")), "edit", "FOREIGN_TITLE_111", standard_opts("allow-111", "rej-111"))},
+                {"id": 112, "params": tool_req(Some(json!("FOREIGN_RAW_ID_112")), "edit", "FOREIGN_TITLE_112", json!([
+                    {"kind": "allow_once", "optionId": "allow-112"},
+                    {"kind": "reject_once", "optionId": "dup"},
+                    {"kind": "reject_once", "optionId": "dup"},
+                ]))},
+                {"id": 113, "params": ["non-object-params"]},
+                {"id": 114, "params": tool_req(Some(json!("fresh-ok-1")), "edit", "recovered_edit", standard_opts("allow-114", "rej-114"))},
+            ],
+            "reply_text": "WORKER_RECOVERED",
+        }),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("FOREIGN_RAW_ID"), "raw ID leaked: {out}");
+    assert!(
+        !out.contains("FOREIGN_TITLE_"),
+        "foreign tool title leaked: {out}"
+    );
+    let result_line: serde_json::Value = out
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event"] == "result")
+        .unwrap();
+    assert_eq!(result_line["result"]["status"], "SUCCESS");
+    assert_eq!(
+        result_line["result"]["denied_tools"],
+        json!([invalid_label])
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["method"] == "session/prompt")
+            .count(),
+        1
+    );
+    for (req_id, expected) in [
+        (101, selected("allow-101")),
+        (102, selected("allow-102")),
+        (103, selected("rej-103")),
+        (104, selected("rej-104")),
+        (105, selected("rej-105")),
+        (106, selected("rej-106")),
+        (107, selected("rej-107")),
+        (108, selected("rej-108")),
+        (109, selected("rej-109")),
+        (110, selected("rej-110")),
+        (111, selected("rej-111")),
+        (112, cancelled.clone()),
+        (113, cancelled.clone()),
+        (114, selected("allow-114")),
+    ] {
+        let reply = records
+            .iter()
+            .find(|r| r["id"] == req_id && r.get("result").is_some())
+            .unwrap_or_else(|| panic!("missing reply for {req_id}"));
+        assert_eq!(reply["result"], expected, "req {req_id}");
+    }
+
+    // 2. Loaded HostToolsOnly session with exact matching sessionId in
+    //    session/load response: foreign host tool rejected, matching host tool
+    //    allowed, omitted non-host edit still refused by role policy.
+    let (code, out, records) = run_raw(
+        "host-loaded-identities",
+        AcpAgent::Mcode,
+        PermissionPolicy::HostToolsOnly,
+        Some("loaded-host-id"),
+        false,
+        json!({
+            "session_id": "loaded-host-id",
+            "load_result": {
+                "sessionId": "loaded-host-id",
+                "configOptions": [
+                    {"id": "permissionMode", "currentValue": "auto"},
+                    {"id": "reasoning_effort", "category": "reasoning_effort", "currentValue": "low"},
+                ],
+            },
+            "prompt_requests": [
+                {"id": 201, "params": host_req(Some(json!("FOREIGN_HOST_ID")), standard_opts("allow-201", "rej-201"))},
+                {"id": 202, "params": host_req(Some(json!("loaded-host-id")), standard_opts("allow-202", "rej-202"))},
+                {"id": 203, "params": tool_req(None, "edit", "edit_file", standard_opts("allow-203", "rej-203"))},
+            ],
+            "reply_text": "HOST_RECOVERED",
+        }),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("FOREIGN_HOST_ID"), "{out}");
+    let host_result: serde_json::Value = out
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event"] == "result")
+        .unwrap();
+    assert_eq!(
+        host_result["result"]["denied_tools"],
+        json!([invalid_label, "edit_file (edit)"])
+    );
+    for (req_id, expected) in [
+        (201, selected("rej-201")),
+        (202, selected("allow-202")),
+        (203, selected("rej-203")),
+    ] {
+        let reply = records
+            .iter()
+            .find(|r| r["id"] == req_id && r.get("result").is_some())
+            .unwrap();
+        assert_eq!(reply["result"], expected, "req {req_id}");
+    }
+
+    // 3. Loaded DenyAll session: foreign, matching, and omitted all cancel.
+    let (code, out, records) = run_raw(
+        "deny-all-identities",
+        AcpAgent::Mcode,
+        PermissionPolicy::DenyAll,
+        Some("loaded-deny-id"),
+        false,
+        json!({
+            "session_id": "loaded-deny-id",
+            "prompt_requests": [
+                {"id": 301, "params": tool_req(Some(json!("FOREIGN_DENY_ID")), "read", "FOREIGN_READ", standard_opts("allow-301", "rej-301"))},
+                {"id": 302, "params": tool_req(Some(json!("loaded-deny-id")), "read", "read_file", standard_opts("allow-302", "rej-302"))},
+                {"id": 303, "params": tool_req(None, "read", "read_omitted", standard_opts("allow-303", "rej-303"))},
+            ],
+            "reply_text": "DENY_OK",
+        }),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("FOREIGN_DENY_ID"), "{out}");
+    assert!(!out.contains("FOREIGN_READ"), "{out}");
+    for req_id in [301, 302, 303] {
+        let reply = records
+            .iter()
+            .find(|r| r["id"] == req_id && r.get("result").is_some())
+            .unwrap();
+        assert_eq!(reply["result"], cancelled, "req {req_id}");
+    }
+
+    // 4. Silent turn after foreign sessionId rejection: emits fixed sanitized
+    //    denial text without leaking raw ID or foreign tool title.
+    let (code, out, _) = run_raw(
+        "silent-foreign-denial",
+        AcpAgent::Agy,
+        PermissionPolicy::Worker,
+        None,
+        false,
+        json!({
+            "session_id": "silent-ok-1",
+            "emit_reply": false,
+            "prompt_requests": [
+                {"id": 401, "params": tool_req(Some(json!("FOREIGN_SILENT_m02-sess-synthetic-token")), "edit", "FOREIGN_TOOL_SECRET", standard_opts("allow-401", "rej-401"))},
+            ],
+        }),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("FOREIGN_SILENT"), "{out}");
+    assert!(!out.contains("FOREIGN_TOOL_SECRET"), "{out}");
+    assert!(
+        out.contains("Polyclave denied: permission request (invalid session identity). The agent ended its turn without a reply."),
+        "{out}"
+    );
+
+    // 5. Malformed session/new results fail before init, setup, or prompt.
+    for (idx, new_result) in [
+        json!({}),
+        json!({"sessionId": null}),
+        json!({"sessionId": ""}),
+        json!({"sessionId": "   "}),
+        json!({"sessionId": 42}),
+        json!({"sessionId": true}),
+        json!({"sessionId": []}),
+        json!({"sessionId": {}}),
+        json!({"sessionId": "BAD_RAW_NEW_ID space"}),
+        json!({"sessionId": "BAD_RAW_NEW_ID\nline"}),
+        json!({"sessionId": " BAD_RAW_NEW_ID"}),
+        json!("non-object-new-result"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("bad-new-{idx}");
+        let (code, out, records) = run_raw(
+            &name,
+            AcpAgent::Mcode,
+            PermissionPolicy::Worker,
+            None,
+            false,
+            json!({"new_result": new_result}),
+        );
+        assert_eq!(code, 1, "{name}: {out}");
+        assert!(!out.contains("BAD_RAW_NEW_ID"), "{name}: {out}");
+        assert!(!out.contains("event\":\"init"), "{name}: {out}");
+        assert!(
+            !records.iter().any(|r| matches!(
+                r["method"].as_str(),
+                Some("session/set_config_option" | "session/set_model" | "session/prompt")
+            )),
+            "{name}: must not configure or prompt after malformed session/new: {records:?}"
+        );
+    }
+
+    // 6. Conflicting/malformed explicit session/load identities fail before
+    //    init, session/new fallback, setup, or prompt (strict_resume false+true).
+    for (idx, load_result) in [
+        json!({"sessionId": "FOREIGN_LOAD_ID"}),
+        json!({"sessionId": null}),
+        json!({"sessionId": ""}),
+        json!({"sessionId": "   "}),
+        json!({"sessionId": 99}),
+        json!({"sessionId": " resume-expected "}),
+        json!(42),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for strict in [false, true] {
+            let name = format!("bad-load-{idx}-{strict}");
+            let (code, out, records) = run_raw(
+                &name,
+                AcpAgent::Mcode,
+                PermissionPolicy::Worker,
+                Some("resume-expected"),
+                strict,
+                json!({"load_result": load_result}),
+            );
+            assert_eq!(code, 1, "{name}: {out}");
+            assert!(!out.contains("FOREIGN_LOAD_ID"), "{name}: {out}");
+            assert!(!out.contains("resume-expected"), "{name}: {out}");
+            assert!(!out.contains("event\":\"init"), "{name}: {out}");
+            assert!(
+                !records.iter().any(|r| matches!(
+                    r["method"].as_str(),
+                    Some(
+                        "session/new"
+                            | "session/set_config_option"
+                            | "session/set_model"
+                            | "session/prompt"
+                    )
+                )),
+                "{name}: must not fallback, configure, or prompt: {records:?}"
+            );
+        }
+    }
+
+    // 7. Missing-session fallback and strict_resume are preserved.
+    let (code, out, records) = run_raw(
+        "missing-load-fallback",
+        AcpAgent::Agy,
+        PermissionPolicy::Worker,
+        Some("stale-id"),
+        false,
+        json!({
+            "session_id": "fresh-after-missing",
+            "load_error": {"code": -32000, "message": "unknown session"},
+            "reply_text": "FALLBACK_OK",
+        }),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["method"] == "session/load")
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["method"] == "session/new")
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["method"] == "session/prompt")
+            .count(),
+        1
+    );
+
+    let (code, out, records) = run_raw(
+        "missing-load-strict",
+        AcpAgent::Agy,
+        PermissionPolicy::Worker,
+        Some("stale-id"),
+        true,
+        json!({
+            "load_error": {"code": -32002, "message": "session not found"},
+        }),
+    );
+    assert_eq!(code, 1, "{out}");
+    let strict_result: serde_json::Value = out
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event"] == "result")
+        .unwrap();
+    assert_eq!(strict_result["result"]["code"], "session_not_found");
+    assert!(
+        !records
+            .iter()
+            .any(|r| matches!(r["method"].as_str(), Some("session/new" | "session/prompt"))),
+        "{records:?}"
+    );
+
+    // 8. Malformed resume session IDs fail before spawning the ACP process.
+    for (idx, bad_resume) in ["", "   ", "BAD_RESUME space", "BAD_RESUME\nline"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("bad-resume-{idx}");
+        let (code, out, records) = run_raw(
+            &name,
+            AcpAgent::Agy,
+            PermissionPolicy::Worker,
+            Some(bad_resume),
+            false,
+            json!({"session_id": "never-started"}),
+        );
+        assert_eq!(code, 1, "{name}: {out}");
+        assert!(!out.contains("BAD_RESUME"), "{name}: {out}");
+        assert!(
+            records.is_empty(),
+            "{name}: must not spawn ACP peer for malformed resume id: {records:?}"
+        );
+    }
+}

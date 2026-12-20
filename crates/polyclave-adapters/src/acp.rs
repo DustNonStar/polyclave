@@ -729,19 +729,101 @@ fn reject_once_unambiguous_or_cancel(params: &Value) -> Value {
     json!({"outcome": {"outcome": "selected", "optionId": id}})
 }
 
-fn permission_answer_for_method(
-    method: &str,
-    params: &Value,
-    policy: PermissionPolicy,
-    worktree: Option<&Path>,
-) -> Value {
-    if method == "session/prompt" {
-        permission_answer_for_worktree(params, policy, worktree)
-    } else if policy == PermissionPolicy::DenyAll {
+const INVALID_SESSION_DENIED_LABEL: &str = "permission request (invalid session identity)";
+
+fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+fn refuse_permission_answer(params: &Value, policy: PermissionPolicy) -> Value {
+    if policy == PermissionPolicy::DenyAll {
         json!({"outcome": {"outcome": "cancelled"}})
     } else {
         reject_once_unambiguous_or_cancel(params)
     }
+}
+
+fn validate_loaded_session_id(meta: &Value, expected: &str) -> Result<(), BridgeError> {
+    if meta.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = meta.as_object() else {
+        return Err(BridgeError::Other(
+            "session/load returned an invalid session response".to_owned(),
+        ));
+    };
+    match obj.get("sessionId") {
+        None => Ok(()),
+        Some(Value::String(got)) if is_valid_session_id(got) && got == expected => Ok(()),
+        Some(_) => Err(BridgeError::Other(
+            "session/load returned a conflicting or invalid session id".to_owned(),
+        )),
+    }
+}
+
+fn validated_created_session_id(created: &Value) -> Result<String, BridgeError> {
+    let Some(obj) = created.as_object() else {
+        return Err(BridgeError::Other(
+            "session/new returned no session id".to_owned(),
+        ));
+    };
+    let Some(raw) = obj.get("sessionId") else {
+        return Err(BridgeError::Other(
+            "session/new returned no session id".to_owned(),
+        ));
+    };
+    let Some(id) = raw.as_str() else {
+        return Err(BridgeError::Other(
+            "session/new returned an invalid session id".to_owned(),
+        ));
+    };
+    if !is_valid_session_id(id) {
+        return Err(BridgeError::Other(
+            "session/new returned an invalid session id".to_owned(),
+        ));
+    }
+    Ok(id.to_owned())
+}
+
+fn permission_session_id_matches(raw_params: Option<&Value>, active_session_id: &str) -> bool {
+    if !is_valid_session_id(active_session_id) {
+        return false;
+    }
+    match raw_params {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(obj)) => match obj.get("sessionId") {
+            None => true,
+            Some(Value::String(id)) => is_valid_session_id(id) && id == active_session_id,
+            Some(_) => false,
+        },
+        Some(_) => false,
+    }
+}
+
+fn permission_decision_for_request(
+    method: &str,
+    raw_params: Option<&Value>,
+    active_session_id: Option<&str>,
+    policy: PermissionPolicy,
+    worktree: Option<&Path>,
+    token: Option<&str>,
+) -> (Value, Option<String>) {
+    let params = raw_params.unwrap_or(&Value::Null);
+    if method != "session/prompt" {
+        return (refuse_permission_answer(params, policy), None);
+    }
+    let valid_session = active_session_id
+        .is_some_and(|active_id| permission_session_id_matches(raw_params, active_id));
+    if !valid_session {
+        return (
+            refuse_permission_answer(params, policy),
+            Some(INVALID_SESSION_DENIED_LABEL.to_owned()),
+        );
+    }
+    let answer = permission_answer_for_worktree(params, policy, worktree);
+    let denied_label = is_denied_permission_answer(params, &answer)
+        .then(|| format_denied_tool_call(params, token));
+    (answer, denied_label)
 }
 
 fn is_denied_permission_answer(params: &Value, answer: &Value) -> bool {
@@ -1759,6 +1841,7 @@ struct Session {
     next_id: u64,
     permission_policy: PermissionPolicy,
     worktree: PathBuf,
+    active_session_id: Option<String>,
     denied_tools: Vec<String>,
     emitted_agent_text: bool,
     token: Option<String>,
@@ -1911,17 +1994,15 @@ impl Session {
                 }
                 (Some(request_id), Some(request)) => {
                     let reply = if request == "session/request_permission" {
-                        let active_prompt = method == "session/prompt";
-                        let answer = permission_answer_for_method(
+                        let (answer, denied_label) = permission_decision_for_request(
                             method,
-                            &message["params"],
+                            message.get("params"),
+                            self.active_session_id.as_deref(),
                             self.permission_policy,
                             Some(&self.worktree),
+                            self.token.as_deref(),
                         );
-                        if active_prompt && is_denied_permission_answer(&message["params"], &answer)
-                        {
-                            let label =
-                                format_denied_tool_call(&message["params"], self.token.as_deref());
+                        if let Some(label) = denied_label {
                             if self.denied_tools.len() < MAX_DENIED_TOOLS
                                 && !self.denied_tools.contains(&label)
                             {
@@ -2175,6 +2256,7 @@ fn spawn_with_control(
         next_id: 0,
         permission_policy: effective_policy,
         worktree: opts.cwd.clone(),
+        active_session_id: None,
         denied_tools: Vec::new(),
         emitted_agent_text: false,
         token: token.filter(|t| !t.is_empty()).map(str::to_owned),
@@ -2313,6 +2395,13 @@ fn drive_session(
         }
         (None, _) => json!([]),
     };
+    if let Some(resume_id) = opts.resume.as_deref() {
+        if !is_valid_session_id(resume_id) {
+            return Err(BridgeError::Other(
+                "resume session id is invalid".to_owned(),
+            ));
+        }
+    }
     let cancel = control.cancel.unwrap_or_default();
     let deadline = control.timeout.map(|duration| {
         Instant::now()
@@ -2333,7 +2422,10 @@ fn drive_session(
             out,
             false,
         ) {
-            Ok(meta) => Some((id.clone(), meta)),
+            Ok(meta) => {
+                validate_loaded_session_id(&meta, id)?;
+                Some((id.clone(), meta))
+            }
             Err(BridgeError::Rpc {
                 code: code @ (RpcCode::Absent | RpcCode::Int(_)),
                 message,
@@ -2362,13 +2454,11 @@ fn drive_session(
         None => {
             let created =
                 session.call("session/new", json!({"cwd": cwd, "mcpServers": mcp}), out)?;
-            let id = created["sessionId"]
-                .as_str()
-                .ok_or_else(|| BridgeError::Other("session/new returned no session id".to_owned()))?
-                .to_owned();
+            let id = validated_created_session_id(&created)?;
             (id, created)
         }
     };
+    session.active_session_id = Some(id.clone());
     if opts.agent == AcpAgent::Mcode {
         enforce_mcode_default_permission_mode(&mut session, &id, &session_meta, out)?;
     }
@@ -2391,6 +2481,11 @@ fn drive_session(
             json!({"sessionId": id, "configId": config_id, "value": effort}),
             out,
         )?;
+    }
+    if !is_valid_session_id(&id) || session.active_session_id.as_deref() != Some(id.as_str()) {
+        return Err(BridgeError::Other(
+            "active session id is invalid before prompting".to_owned(),
+        ));
     }
     let prompt_result = session.call(
         "session/prompt",
