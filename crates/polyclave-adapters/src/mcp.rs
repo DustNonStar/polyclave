@@ -1,3 +1,5 @@
+mod grants;
+
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
@@ -89,11 +91,38 @@ pub trait HostTools: Send + Sync + 'static {
     }
 }
 
+enum ResolvedGrant {
+    Static(&'static grants::WorkerGrant),
+    #[cfg(test)]
+    Dynamic(Arc<grants::WorkerGrant>),
+}
+
+impl std::ops::Deref for ResolvedGrant {
+    type Target = grants::WorkerGrant;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(grant) => grant,
+            #[cfg(test)]
+            Self::Dynamic(grant) => grant.as_ref(),
+        }
+    }
+}
+
+#[cfg(test)]
+type GrantOverride = Arc<
+    dyn Fn(grants::WorkerToolRole) -> std::result::Result<grants::WorkerGrant, grants::GrantError>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct Mcp {
     store: Store,
     host_id: Arc<str>,
     tools: Arc<dyn HostTools>,
+    #[cfg(test)]
+    grant_override: Option<GrantOverride>,
 }
 
 impl Mcp {
@@ -102,7 +131,15 @@ impl Mcp {
             store,
             host_id: host_id.into(),
             tools,
+            #[cfg(test)]
+            grant_override: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_grant_override(mut self, grant_override: GrantOverride) -> Self {
+        self.grant_override = Some(grant_override);
+        self
     }
 
     pub fn router(self) -> Router {
@@ -127,9 +164,52 @@ impl Mcp {
         self.store.read(|db| active(db, token, &self.host_id))
     }
 
+    fn resolve_grant(
+        &self,
+        turn: &ActiveTurn,
+    ) -> std::result::Result<ResolvedGrant, grants::GrantError> {
+        let role = grants::WorkerToolRole::from_flags(
+            turn.mode.is_consult(),
+            turn.can_stage,
+            turn.review_only,
+        )?;
+        #[cfg(test)]
+        let grant = if let Some(override_fn) = &self.grant_override {
+            ResolvedGrant::Dynamic(Arc::new(override_fn(role)?))
+        } else {
+            ResolvedGrant::Static(grants::checked_worker_grant(
+                turn.mode.is_consult(),
+                turn.can_stage,
+                turn.review_only,
+            )?)
+        };
+        #[cfg(not(test))]
+        let grant = ResolvedGrant::Static(grants::checked_worker_grant(
+            turn.mode.is_consult(),
+            turn.can_stage,
+            turn.review_only,
+        )?);
+        if grant.role() != role {
+            return Err(grants::GrantError::InconsistentRole(
+                "resolved grant role does not match active turn",
+            ));
+        }
+        Ok(grant)
+    }
+
+    fn authorize(&self, token: &str) -> Result<Option<(ActiveTurn, ResolvedGrant)>> {
+        let Some(turn) = self.auth(token)? else {
+            return Ok(None);
+        };
+        let grant = self
+            .resolve_grant(&turn)
+            .map_err(|_| Error::Invalid("worker MCP grant validation failed"))?;
+        Ok(Some((turn, grant)))
+    }
+
     fn dispatch(&self, request: Value, token: &str) -> Response {
-        let turn = match self.auth(token) {
-            Ok(Some(turn)) => turn,
+        let (turn, grant) = match self.authorize(token) {
+            Ok(Some(auth)) => auth,
             Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
@@ -172,21 +252,18 @@ impl Mcp {
             }
             "ping" => json!({}),
             "tools/list" => {
-                json!({"tools":definitions(turn.mode.is_consult(), turn.can_stage, turn.review_only)})
+                json!({"tools": grant.tools()})
             }
             "tools/call" => {
                 let name = request["params"]["name"].as_str().unwrap_or_default();
-                if !definitions(turn.mode.is_consult(), turn.can_stage, turn.review_only)
-                    .iter()
-                    .any(|t| t["name"] == name)
-                {
+                if !grant.allows_tool(name) {
                     return rpc_error(id, -32601, "Unknown or unavailable tool");
                 }
                 let args = request["params"]
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let reply = self.call(name, args, token, turn);
+                let reply = self.call(name, args, token, turn, &grant);
                 return match reply {
                     Ok(v) => Json(json!({"jsonrpc":"2.0","id":id,"result":v})).into_response(),
                     Err(CallError::Expired) => StatusCode::UNAUTHORIZED.into_response(),
@@ -206,7 +283,11 @@ impl Mcp {
         args: Value,
         token: &str,
         turn: ActiveTurn,
+        grant: &grants::WorkerGrant,
     ) -> std::result::Result<Value, CallError> {
+        if !grant.allows_tool(name) {
+            return Err(CallError::Invalid);
+        }
         let attempt = &turn.attempt;
         match name {
             "commit_and_stage" => {
@@ -608,6 +689,8 @@ fn active(db: &Connection, token: &str, host: &str) -> Result<Option<ActiveTurn>
         && polyclave_store::decode_enum::<polyclave_proto::Vendor>(&vendor)
             .ok()
             .is_some_and(|v| crate::vendor_capabilities(v).uses_host_staging);
+    grants::WorkerToolRole::from_flags(mode.is_consult(), can_stage, review_only)
+        .map_err(|_| Error::Invalid("inconsistent worker MCP role capabilities"))?;
     Ok(Some(ActiveTurn {
         id,
         mode,
@@ -831,88 +914,9 @@ struct Proposal {
 }
 
 pub fn worker_tool_definitions(read_only: bool, can_stage: bool, review_only: bool) -> Vec<Value> {
-    definitions(read_only, can_stage, review_only)
-}
-
-fn definitions(read_only: bool, can_stage: bool, review_only: bool) -> Vec<Value> {
-    let str_type = json!({"type":"string"});
-    let mut result = vec![];
-    let mut tool = |name, description, p: Value, required: Value| {
-        result.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":p,"required":required,"additionalProperties":false}}));
-    };
-    // Both tools/list and tools/call use this grant. Project memory is not
-    // scoped to the candidate and may include previous reviews.
-    if !review_only {
-        tool(
-            "memory_brief",
-            "Read verified project memory",
-            json!({}),
-            json!([]),
-        );
-        tool(
-            "memory_search",
-            "Search verified project memory",
-            json!({"query":str_type}),
-            json!(["query"]),
-        );
-    }
-    if !read_only {
-        if can_stage && !review_only {
-            tool(
-                "commit_and_stage",
-                "Commit changes within this Attempt's Ticket scope and publish to its staging branch. Returns the SHA for submit_result.",
-                json!({"message":str_type,"paths":{"type":"array","items":str_type}}),
-                json!(["message"]),
-            );
-        }
-        let (submit_desc, submit_required) = if review_only {
-            (
-                "Submit a review report without a commit for host verification",
-                json!(["run_id", "branch", "report"]),
-            )
-        } else {
-            (
-                "Submit a pushed commit for host verification",
-                json!(["run_id", "branch", "sha"]),
-            )
-        };
-        tool(
-            "submit_result",
-            submit_desc,
-            json!({"run_id":str_type,"branch":str_type,"sha":str_type,"report":str_type,
-                "tests":str_type,"tests_status":str_type,"not_done":str_type,
-                "complete":{"type":"boolean","description":"false if the requested work is not finished; omit or true when it is"}}),
-            submit_required,
-        );
-        tool(
-            "report_blocked",
-            "Call this instead of submit_result when you cannot finish because the request conflicts with the code, a test or a rule, or you need a decision. Explain the conflict and what you need.",
-            json!({"reason":str_type}),
-            json!(["reason"]),
-        );
-        tool(
-            "report_progress",
-            "Report progress without marking a Run complete",
-            json!({"text":str_type}),
-            json!(["text"]),
-        );
-        if review_only {
-            return result;
-        }
-        tool(
-            "consult",
-            "Ask a depth-one read-only advisor",
-            json!({"question":str_type}),
-            json!(["question"]),
-        );
-        tool(
-            "memory_propose",
-            "Propose candidate memory for later review",
-            json!({"kind":{"type":"string","enum":["decision","constraint","progress","codebase_fact","pitfall","preference","receipt"]},"title":str_type,"content":str_type,"tags":{"type":"array","items":str_type}}),
-            json!(["kind", "title", "content"]),
-        );
-    }
-    result
+    grants::checked_worker_grant(read_only, can_stage, review_only)
+        .map(grants::WorkerGrant::tools_cloned)
+        .unwrap_or_default()
 }
 fn tool_text(text: &str, is_error: bool) -> Value {
     json!({"content":[{"type":"text","text":text}],"isError":is_error})
@@ -941,7 +945,7 @@ async fn handle(State(mcp): State<Mcp>, req: Request<Body>) -> Response {
     let request = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => {
-            return match tokio::task::spawn_blocking(move || mcp.auth(&token)).await {
+            return match tokio::task::spawn_blocking(move || mcp.authorize(&token)).await {
                 Ok(Ok(Some(_))) => rpc_error(Value::Null, -32700, "Parse error"),
                 Ok(Ok(None)) => StatusCode::UNAUTHORIZED.into_response(),
                 _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1302,5 +1306,113 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored_report, None);
+    }
+
+    #[tokio::test]
+    async fn drifted_catalog_fails_closed_at_router_without_host_or_ledger_effects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHost(Arc<AtomicUsize>);
+        impl HostTools for CountingHost {
+            fn verified_tip(&self, _attempt: &AttemptScope, _sha: &str) -> Result<bool> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+            fn consult_read_only(&self, _attempt: &AttemptScope, _q: &str) -> Result<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("unexpected".into())
+            }
+            fn commit_and_stage(
+                &self,
+                _attempt: &AttemptScope,
+                _turn_id: i64,
+                _message: &str,
+                _paths: Option<&[String]>,
+            ) -> Result<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("a".repeat(40))
+            }
+        }
+
+        let (_dir, store, _unused_app) = fixture();
+        let host_calls = Arc::new(AtomicUsize::new(0));
+        let mcp = Mcp::new(store.clone(), "host", Arc::new(CountingHost(host_calls.clone())))
+            .with_grant_override(Arc::new(|role| {
+                let mut drifted = grants::checked_worker_grant(
+                    matches!(
+                        role,
+                        grants::WorkerToolRole::Consult | grants::WorkerToolRole::ReviewConsult
+                    ),
+                    role == grants::WorkerToolRole::StagingCapable,
+                    matches!(
+                        role,
+                        grants::WorkerToolRole::ReviewOnly | grants::WorkerToolRole::ReviewConsult
+                    ),
+                )?
+                .tools_cloned();
+                drifted.push(json!({
+                    "name": "unexpected_extra",
+                    "description": "must fail closed",
+                    "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}
+                }));
+                grants::validate_worker_catalog(role, &drifted)
+            }));
+        let app = mcp.router();
+
+        for (method, params) in [
+            ("initialize", json!({"protocolVersion":"2025-06-18"})),
+            ("ping", json!({})),
+            ("tools/list", json!({})),
+            (
+                "tools/call",
+                json!({"name":"submit_result","arguments":{"run_id":"run","branch":"agent/run/a1","sha":"a".repeat(40)}}),
+            ),
+            (
+                "tools/call",
+                json!({"name":"report_progress","arguments":{"text":"should not write"}}),
+            ),
+            (
+                "tools/call",
+                json!({"name":"commit_and_stage","arguments":{"message":"should not stage"}}),
+            ),
+            (
+                "tools/call",
+                json!({"name":"consult","arguments":{"question":"should not consult"}}),
+            ),
+        ] {
+            let (status, _) = rpc(app.clone(), WORKER, method, params).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
+        }
+        let bad_json = Request::post("/mcp")
+            .header("authorization", format!("Bearer {WORKER}"))
+            .body(Body::from("{broken"))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(bad_json).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(host_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(accepted(&store), 0);
+        let events: i64 = store
+            .read(|db| Ok(db.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(events, 0);
+
+        // Defense-in-depth: direct call() also rejects tools outside the grant.
+        let (turn, _) = Mcp::new(store.clone(), "host", Arc::new(DummyHost))
+            .authorize(WORKER)
+            .unwrap()
+            .unwrap();
+        let review_grant = grants::checked_worker_grant(false, false, true).unwrap();
+        let err = Mcp::new(store, "host", Arc::new(DummyHost))
+            .call(
+                "commit_and_stage",
+                json!({"message":"blocked"}),
+                WORKER,
+                turn,
+                review_grant,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CallError::Invalid));
     }
 }

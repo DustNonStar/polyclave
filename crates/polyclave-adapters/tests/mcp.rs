@@ -1010,3 +1010,194 @@ async fn worker_endpoint_preserves_valid_run_modes_and_status_checks() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
     }
 }
+
+#[test]
+fn worker_tool_definitions_matches_role_expectations_and_fails_closed_on_inconsistent_flags() {
+    use polyclave_adapters::mcp::worker_tool_definitions;
+
+    let cases = [
+        (
+            false,
+            false,
+            false,
+            vec![
+                "memory_brief",
+                "memory_search",
+                "submit_result",
+                "report_blocked",
+                "report_progress",
+                "consult",
+                "memory_propose",
+            ],
+            Some(vec!["run_id", "branch", "sha"]),
+        ),
+        (
+            false,
+            true,
+            false,
+            vec![
+                "memory_brief",
+                "memory_search",
+                "commit_and_stage",
+                "submit_result",
+                "report_blocked",
+                "report_progress",
+                "consult",
+                "memory_propose",
+            ],
+            Some(vec!["run_id", "branch", "sha"]),
+        ),
+        (
+            false,
+            false,
+            true,
+            vec!["submit_result", "report_blocked", "report_progress"],
+            Some(vec!["run_id", "branch", "report"]),
+        ),
+        (
+            true,
+            false,
+            false,
+            vec!["memory_brief", "memory_search"],
+            None,
+        ),
+        (true, false, true, vec![], None),
+    ];
+
+    for (read_only, can_stage, review_only, expected_names, submit_req) in cases {
+        let defs = worker_tool_definitions(read_only, can_stage, review_only);
+        let names: Vec<_> = defs.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, expected_names);
+        for tool in &defs {
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        }
+        let submit = defs.iter().find(|t| t["name"] == "submit_result");
+        match submit_req {
+            Some(req) => {
+                let got: Vec<_> = submit.unwrap()["inputSchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect();
+                assert_eq!(got, req);
+            }
+            None => assert!(submit.is_none()),
+        }
+    }
+
+    // Inconsistent role capabilities fail closed.
+    for (read_only, can_stage, review_only) in
+        [(true, true, false), (true, true, true), (false, true, true)]
+    {
+        assert!(worker_tool_definitions(read_only, can_stage, review_only).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn live_list_and_direct_calls_recheck_caller_rights_and_revocation() {
+    let (_dir, store, app) = fixture(None);
+
+    // Staging-capable worker sees exact 8 tools; foreign tool direct call denied.
+    let (status, listed) = rpc(app.clone(), WORKER, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        tool_names(&listed),
+        [
+            "memory_brief",
+            "memory_search",
+            "commit_and_stage",
+            "submit_result",
+            "report_blocked",
+            "report_progress",
+            "consult",
+            "memory_propose",
+        ]
+    );
+    let (_, foreign) = call(app.clone(), WORKER, "runpod__create", json!({})).await;
+    assert_eq!(foreign["error"]["code"], -32601);
+
+    // Live transition to review_only drops memory/consult/staging immediately.
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET review_only=1 WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, review_list) = rpc(app.clone(), WORKER, "tools/list", json!({})).await;
+    assert_eq!(
+        tool_names(&review_list),
+        ["submit_result", "report_blocked", "report_progress"]
+    );
+    for (tool, args) in [
+        ("memory_brief", json!({})),
+        ("commit_and_stage", json!({"message": "blocked"})),
+        ("consult", json!({"question": "blocked"})),
+        (
+            "memory_propose",
+            json!({"kind":"decision","title":"t","content":"c"}),
+        ),
+    ] {
+        let (_, body) = call(app.clone(), WORKER, tool, args).await;
+        assert_eq!(body["error"]["code"], -32601, "{tool}: {body}");
+    }
+
+    // Restoring ordinary/staging state re-exposes the cached catalog unchanged.
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET review_only=0 WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, restored) = rpc(app.clone(), WORKER, "tools/list", json!({})).await;
+    assert_eq!(restored, listed);
+
+    // Consult role lists only read-only memory tools and denies direct write calls.
+    let (_, consult_list) = rpc(app.clone(), CONSULT, "tools/list", json!({})).await;
+    assert_eq!(tool_names(&consult_list), ["memory_brief", "memory_search"]);
+    for tool in [
+        "commit_and_stage",
+        "submit_result",
+        "report_progress",
+        "consult",
+        "memory_propose",
+    ] {
+        let (_, body) = call(app.clone(), CONSULT, tool, json!({})).await;
+        assert_eq!(body["error"]["code"], -32601, "consult {tool}: {body}");
+    }
+
+    // Revocation blocks list, initialize, and direct calls immediately with zero writes.
+    let before = effect_counts(&store);
+    store
+        .write(|db| {
+            db.execute("UPDATE turns SET mcp_revoked=1 WHERE id IN (1, 5)", [])?;
+            Ok(())
+        })
+        .unwrap();
+    for (token, tool, args) in [
+        (WORKER, "report_progress", json!({"text": "after revoke"})),
+        (WORKER, "submit_result", submit("a")),
+        (CONSULT, "memory_brief", json!({})),
+    ] {
+        assert_eq!(
+            rpc(app.clone(), token, "tools/list", json!({})).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            rpc(
+                app.clone(),
+                token,
+                "initialize",
+                json!({"protocolVersion":"2025-06-18"}),
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(app.clone(), token, tool, args).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(effect_counts(&store), before);
+}
