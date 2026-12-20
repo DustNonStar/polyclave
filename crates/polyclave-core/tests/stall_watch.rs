@@ -1189,6 +1189,212 @@ exit $?
     }
 
     #[cfg(target_os = "macos")]
+    fn macos_idle_listener_runner_script(gate: &Path, ready: &Path, listener_py: &Path) -> String {
+        format!(
+            r#"#!/bin/sh
+if [ -f listener-survived.txt ]; then
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+if [ -f listener-attempt-started.txt ]; then
+    exit 1
+fi
+printf 'started\n' > listener-attempt-started.txt
+printf '{{"type":"thread.started","thread_id":"stall-listen-runner"}}\n'
+read _ < '{gate}'
+/bin/sh -c 'python3 -u "{py}" "{ready}" >/dev/null' &
+sh_pid=$!
+IFS= read -r ready_line < '{ready}'
+printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"%s"}}}}\n' "$ready_line"
+wait "$sh_pid"
+rc=$?
+printf '%s\n' "$rc" > listener-rc.txt
+if [ "$rc" -eq 0 ]; then
+    printf 'ok\n' > listener-survived.txt
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+exit "$rc"
+"#,
+            gate = gate.display(),
+            ready = ready.display(),
+            py = listener_py.display(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ListenerDiagState<'a> {
+        phase: &'a str,
+        outcome: &'a str,
+        gate_triggered: bool,
+        gate_opened: bool,
+        ready_seen: bool,
+        stop_replied: bool,
+    }
+
+    #[cfg(target_os = "macos")]
+    type TurnDiagRow = (
+        i64,
+        String,
+        String,
+        Option<i32>,
+        Option<String>,
+        Option<String>,
+    );
+
+    #[cfg(target_os = "macos")]
+    fn listener_turn_diagnostics(
+        store: &polyclave_store::Store,
+        run_id: &str,
+        state: ListenerDiagState<'_>,
+    ) -> String {
+        let turns: Vec<TurnDiagRow> = store
+            .read(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT id, mode, status, exit_code, end_reason, writer_check \
+                     FROM turns WHERE run_id=?1 ORDER BY id ASC LIMIT 8",
+                )?;
+                let rows = stmt
+                    .query_map([run_id], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+        let worktree: Option<PathBuf> = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT worktree_path FROM attempts WHERE run_id=?1 ORDER BY id DESC LIMIT 1",
+                    [run_id],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .ok()
+            .map(PathBuf::from);
+        let started = worktree
+            .as_ref()
+            .is_some_and(|wt| wt.join("listener-attempt-started.txt").is_file());
+        let survived = worktree
+            .as_ref()
+            .is_some_and(|wt| wt.join("listener-survived.txt").is_file());
+        let listener_rc = worktree.as_ref().and_then(|wt| {
+            std::fs::read_to_string(wt.join("listener-rc.txt"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+        });
+        let stuck: Vec<(i64, u32, u64, bool)> = stuck_command_events(store)
+            .into_iter()
+            .take(8)
+            .map(|(tid, rec)| (tid, rec.pid, rec.duration_stuck_secs, rec.ended))
+            .collect();
+        let host_msg_count = store
+            .hub_messages("hub")
+            .map(|msgs| msgs.into_iter().filter(|m| m.source == "host").count())
+            .unwrap_or(0);
+        format!(
+            "phase={} outcome={} gate_triggered={} gate_opened={} ready_seen={} stop_replied={} \
+             started_marker={} survived_marker={} listener_rc={listener_rc:?} \
+             turns={turns:?} stuck_events={stuck:?} host_msg_count={host_msg_count}",
+            state.phase,
+            state.outcome,
+            state.gate_triggered,
+            state.gate_opened,
+            state.ready_seen,
+            state.stop_replied,
+            started,
+            survived,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_idle_listener_fixture_reentry_does_not_block_or_mask_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = tmp.path().join("gate-runner.fifo");
+        let ready = tmp.path().join("ready-runner.fifo");
+        let listener_py = tmp.path().join("idle_listener.py");
+        create_fifo(&gate);
+        create_fifo(&ready);
+        std::fs::write(&listener_py, PY_IDLE_LISTENER).unwrap();
+        let wrapper = create_wrapped_fake_cli(
+            tmp.path(),
+            &macos_idle_listener_runner_script(&gate, &ready, &listener_py),
+        );
+
+        let run_once = |cwd: &Path, out_name: &str| -> (std::process::ExitStatus, String) {
+            let stdout_path = tmp.path().join(out_name);
+            let mut child = std::process::Command::new(&wrapper)
+                .current_dir(cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(
+                    std::fs::File::create(&stdout_path).unwrap(),
+                ))
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut guard = TestPidGuard(Vec::new());
+            guard.track(child.id());
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(child.wait());
+            });
+            let status = match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(status)) => {
+                    guard.0.clear();
+                    status
+                }
+                Ok(Err(err)) => panic!("wrapper wait failed: {err}"),
+                Err(_) => {
+                    drop(guard);
+                    panic!("fixture re-entry blocked on consumed gate FIFO");
+                }
+            };
+            let out = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            (status, out)
+        };
+
+        // Failed Turn 1 simulation: started marker present, survived marker absent.
+        // Re-entry must exit non-zero immediately without touching the one-use gate.
+        let failed_cwd = tmp.path().join("failed-turn1");
+        std::fs::create_dir_all(&failed_cwd).unwrap();
+        std::fs::write(
+            failed_cwd.join("listener-attempt-started.txt"),
+            b"started\n",
+        )
+        .unwrap();
+        let (status, out) = run_once(&failed_cwd, "failed-reentry.out");
+        assert!(
+            !status.success(),
+            "re-entry after failed Turn 1 must not succeed"
+        );
+        assert!(!failed_cwd.join("listener-survived.txt").exists());
+        assert!(
+            !out.contains("turn.completed"),
+            "re-entry after failed Turn 1 must not emit turn.completed"
+        );
+
+        // Succeeded Turn 1 simulation: both markers present. Re-entry exits 0 cleanly.
+        let ok_cwd = tmp.path().join("ok-turn1");
+        std::fs::create_dir_all(&ok_cwd).unwrap();
+        std::fs::write(ok_cwd.join("listener-attempt-started.txt"), b"started\n").unwrap();
+        std::fs::write(ok_cwd.join("listener-survived.txt"), b"ok\n").unwrap();
+        let (status, out) = run_once(&ok_cwd, "ok-reentry.out");
+        assert!(
+            status.success(),
+            "re-entry after succeeded Turn 1 must exit 0"
+        );
+        assert!(out.contains("\"type\":\"turn.completed\""));
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn idle_macos_tcp_listener_survives_beyond_limit_via_turn_runner() {
         let (tmp, manager, request) = common::repository();
@@ -1200,38 +1406,17 @@ exit $?
         std::fs::write(&listener_py, PY_IDLE_LISTENER).unwrap();
         let fake_cli = create_wrapped_fake_cli(
             tmp.path(),
-            &format!(
-                r#"#!/bin/sh
-if [ -f listener-survived.txt ]; then
-    printf '{{"type":"turn.completed"}}\n'
-    exit 0
-fi
-printf '{{"type":"thread.started","thread_id":"stall-listen-runner"}}\n'
-read _ < '{gate}'
-/bin/sh -c 'python3 -u "{py}" "{ready}" >/dev/null' &
-sh_pid=$!
-IFS= read -r ready_line < '{ready}'
-printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"%s"}}}}\n' "$ready_line"
-wait "$sh_pid"
-rc=$?
-if [ "$rc" -eq 0 ]; then
-    printf 'ok\n' > listener-survived.txt
-    printf '{{"type":"turn.completed"}}\n'
-    exit 0
-fi
-exit "$rc"
-"#,
-                gate = gate.display(),
-                ready = ready.display(),
-                py = listener_py.display(),
-            ),
+            &macos_idle_listener_runner_script(&gate, &ready, &listener_py),
         );
 
         let (ready_tx, ready_rx) = mpsc::channel::<(u16, u32)>();
         let gate_for_cb = gate.clone();
         let user_codex = tmp.path().join("user-codex");
         std::fs::create_dir_all(&user_codex).unwrap();
-        let opened_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_triggered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_triggered_cb = gate_triggered.clone();
+        let gate_opened_cb = gate_opened.clone();
         let text_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let runner = TurnRunner::new(
             manager.clone(),
@@ -1246,14 +1431,18 @@ exit "$rc"
             },
             move |_, ev| match ev {
                 polyclave_proto::AgentEvent::Session { .. } => {
-                    if !opened_gate.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    if !gate_triggered_cb.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         let gate_path = gate_for_cb.clone();
+                        let gate_opened_thread = gate_opened_cb.clone();
                         std::thread::spawn(move || {
                             use std::io::Write;
                             if let Ok(mut f) =
                                 std::fs::OpenOptions::new().write(true).open(&gate_path)
                             {
-                                let _ = f.write_all(b"go\n");
+                                if f.write_all(b"go\n").is_ok() {
+                                    gate_opened_thread
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
                             }
                         });
                     }
@@ -1289,6 +1478,20 @@ exit "$rc"
         });
 
         let (admitted, _) = manager.accept(request).unwrap();
+        let diag = |phase, outcome, ready_seen, stop_replied| {
+            listener_turn_diagnostics(
+                &manager.store,
+                &admitted.id,
+                ListenerDiagState {
+                    phase,
+                    outcome,
+                    gate_triggered: gate_triggered.load(std::sync::atomic::Ordering::Acquire),
+                    gate_opened: gate_opened.load(std::sync::atomic::Ordering::Acquire),
+                    ready_seen,
+                    stop_replied,
+                },
+            )
+        };
         let handle = runner
             .schedule(&admitted.id, TurnMode::Start, "run listener test".into())
             .unwrap();
@@ -1300,8 +1503,16 @@ exit "$rc"
         let (port, listener_pid) = match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(info) => info,
             Err(_) => {
-                let outcome = done_rx.recv_timeout(Duration::from_secs(2));
-                panic!("listener never reported ready; turn outcome={outcome:?}");
+                let outcome = match done_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(Ok(Ok(run))) => format!("run:{:?}", run.status),
+                    Ok(Ok(Err(_))) => "err".into(),
+                    Ok(Err(_)) => "panic".into(),
+                    Err(_) => "timeout".into(),
+                };
+                panic!(
+                    "listener never reported ready; {}",
+                    diag("wait_ready", &outcome, false, false)
+                );
             }
         };
         let mut guard = TestPidGuard(Vec::new());
@@ -1310,42 +1521,85 @@ exit "$rc"
         // Wait beyond TEST_STALL_LIMIT using channel timeout (no fixed sleep).
         let hold = TEST_STALL_LIMIT + Duration::from_millis(400);
         if let Ok(early) = done_rx.recv_timeout(hold) {
-            panic!("turn finished early before listener hold elapsed: {early:?}");
+            let outcome = match early {
+                Ok(Ok(run)) => format!("early_run:{:?}", run.status),
+                Ok(Err(_)) => "early_err".into(),
+                Err(_) => "early_panic".into(),
+            };
+            panic!(
+                "turn finished early before listener hold elapsed; {}",
+                diag("hold", &outcome, true, false)
+            );
         }
         assert!(
             stuck_command_events(&manager.store).is_empty(),
-            "idle listener must not trigger stuck_command"
+            "idle listener must not trigger stuck_command; {}",
+            diag("hold", "running", true, false)
         );
         assert_eq!(send_listener_stop(port).trim(), "bye");
 
         let mut guard = guard;
-        let run = match done_rx.recv_timeout(OUTER_TIMEOUT) {
+        let _run = match done_rx.recv_timeout(OUTER_TIMEOUT) {
             Ok(Ok(Ok(run))) => run,
-            Ok(Ok(Err(err))) => panic!("turn failed: {err}"),
-            Ok(Err(_)) => panic!("turn thread panicked"),
+            Ok(Ok(Err(_))) => {
+                panic!("turn failed; {}", diag("wait_join", "err", true, true));
+            }
+            Ok(Err(_)) => {
+                panic!(
+                    "turn thread panicked; {}",
+                    diag("wait_join", "panic", true, true)
+                );
+            }
             Err(_) => {
                 let _ = runner.cancel(&admitted.id);
                 let _ = runner.wait_idle(Duration::from_secs(5));
-                panic!("turn hung past outer timeout ({OUTER_TIMEOUT:?})");
+                panic!(
+                    "turn hung past outer timeout ({OUTER_TIMEOUT:?}); {}",
+                    diag("wait_join", "timeout", true, true)
+                );
             }
         };
         guard.0.clear();
         let wt = attempt_worktree(&manager.store, &admitted.id);
         assert!(
             wt.join("listener-survived.txt").is_file(),
-            "listener should have survived past limit; run={run:?}"
+            "listener should have survived past limit; {}",
+            diag("verify_result", "ok", true, true)
         );
         let (_, status, exit_code, end_reason) = first_turn_status(&manager.store, &admitted.id);
-        assert_eq!(status, "completed");
-        assert_eq!(exit_code, Some(0));
-        assert_eq!(end_reason.as_deref(), Some("exit"));
-        assert!(stuck_command_events(&manager.store).is_empty());
-        assert!(manager
-            .store
-            .hub_messages("hub")
-            .unwrap()
-            .iter()
-            .all(|m| m.source != "host"));
+        assert_eq!(
+            status,
+            "completed",
+            "{}",
+            diag("verify_result", "ok", true, true)
+        );
+        assert_eq!(
+            exit_code,
+            Some(0),
+            "{}",
+            diag("verify_result", "ok", true, true)
+        );
+        assert_eq!(
+            end_reason.as_deref(),
+            Some("exit"),
+            "{}",
+            diag("verify_result", "ok", true, true)
+        );
+        assert!(
+            stuck_command_events(&manager.store).is_empty(),
+            "idle listener must not trigger stuck_command after shutdown; {}",
+            diag("verify_result", "ok", true, true)
+        );
+        assert!(
+            manager
+                .store
+                .hub_messages("hub")
+                .unwrap()
+                .iter()
+                .all(|m| m.source != "host"),
+            "idle listener must not send host messages; {}",
+            diag("verify_result", "ok", true, true)
+        );
     }
 }
 
