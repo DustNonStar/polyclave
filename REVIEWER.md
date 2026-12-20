@@ -27,7 +27,7 @@ If local access is unavailable, state the exact missing capability. Do not subst
 | 4 · Worker and Reviewer | cde558f, active Run scope and role catalogs | Only the Polyclave host endpoint |
 | 5 · ACP | c444b48, pre-prompt refusal and session consistency | Omitted IDs on dedicated pipes remain compatible. Permission requests cover only mediated actions |
 
-The first four slices are settled. No live vendor acceptance or deployment should be inferred from CI. The inherited daemon was not restarted by Astra. Review [open evidence gaps](docs/handoff/open-follow-ups-2026-12-20.md) before relying on an installed version.
+All five listed slices are merged and settled. M02 remains incomplete. No live vendor acceptance or deployment should be inferred from CI. The inherited daemon was not restarted by Astra. Review [open evidence gaps](docs/handoff/open-follow-ups-2026-12-20.md) before relying on an installed version.
 
 After resumption, compare Codex, Claude, AGY, DSH and MiniMax Code across Run, Hub and one-shot entry points with [D03](docs/superpowers/specs/v5/03-tools.md). Distinguish built-ins, host, user and project tools. Identify auto-discovery before start and how the host can establish the actual reachable grant before sending task content. Missing evidence stays unknown. A config file, an empty reply or a model claim alone is insufficient. Track version and configuration changes, revocation, stopping and recovery. Preserve the temporary compatibility decision in D03. No new model calls just to classify tools. Do not jump to M09 or implement M10 early.
 

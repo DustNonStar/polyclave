@@ -13,7 +13,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | A-class batch 1–6 integration, agy login fixes, Windows CI and tests, dsh effort | 2026-12-16 – 12-17 | [integration-a-class-2026-12-16_12-17.md](docs/handoff/integration-a-class-2026-12-16_12-17.md) |
 | A-class follow-up groups (astra review), Windows cancellation flake, CI caches, agy token refresh, read-only reviewers, ACP reviewer refusals, review correction prompt, reviewer shell and its follow-ups, rebased settlement, reviewer MCP isolation, mcode reviewer tools, dsh MCP filter for every role, mcode reviewer allowlist, A-class group 3 stop evidence, stall watch, Windows stall test timeout, A-class group 5a recovery and 5b configuration/notifications | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
 | Manager acceptance, grouped receipts, squash settlement, Hub refusals, DSH discovery, stall probe, Codex plugins and one-shot isolation | 2026-12-19 | [manager-m02-2026-12-19.md](docs/handoff/manager-m02-2026-12-19.md) |
-| Hub and Manager host grants and listener repair | 2026-12-20 | [m02-2026-12-20.md](docs/handoff/m02-2026-12-20.md) |
+| Hub, Manager and Run host grants and listener repair | 2026-12-20 | [m02-2026-12-20.md](docs/handoff/m02-2026-12-20.md) |
 
 ### Sections by file
 
@@ -126,23 +126,6 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Recent jobs
 
-## m02-run-grants — Worker and Reviewer host tool grants
-
-Ready for merge review: lead/m02-run-grants @ 96d9fc88b0a5e5df029c7dd53c124b8723989fc0 (result branch polyclave/r4a571803; base main 8f1fcb5)
-Ticket t9bcb8c26 limit 4, used 3 (reserve unused). Runs: rd3ada3e6 Task1 (agy/gemini-helium-high/high) → 8fc1a412e17f3c70b30a728ad461ee2295f31f07; r4a571803 Task2 (agy/gemini-helium-high/high) → 96d9fc88b0a5e5df029c7dd53c124b8723989fc0; r7be4b919 review (dsh/deepseek-official/deepseek-flash/max, review_only=true, valid_review=true) → APPROVE WITH NITS, no blockers.
-
-Changes (allowed paths exactly: crates/polyclave-adapters/src/mcp.rs, src/mcp/grants.rs, tests/mcp.rs):
-- Task1: WorkerMode exhaustive TurnMode mapping (start/correction/retry/worker_chat/consult only; hub/manager/unknown rejected); ActiveTurn holds typed WorkerMode + non-optional AttemptScope; active() inner-joins runs+attempts (matching run_id and current_attempt, non-superseded/cancelled) + sessions (t.session_id=r.worker_session_id, role='worker'), exact modes, consult parent_turn_id non-null, review_only 0/1 fail closed; auth before initialize/ping/list/call/notifications/parse-error; preserves status/revocation/host_instance/phase/redaction/empty review consult; no new schema; tests via authenticated router + synthetic ledger show pre-fix live hub no-run listing of 7 writable tools then rejection 401/no ledger effects across wrong-role/missing/mismatched/unknown/revoked/malformed JSON, plus positive controls start/correction/retry/worker_chat/consult/review-only consult empty/status exclusions.
-- Task2: new mcp/grants.rs explicit tool sets and WorkerToolRole expectations for ordinary/staging-capable/review-only/consult/review-consult; strict catalog validation (names/unique/non-empty desc/object schemas additionalProperties=false typed props/required subset/submit_result report-vs-sha contract/reviewer blindness/staging restrictions/inconsistent flags) fail closed on missing/extra/duplicate/malformed; per-role OnceLock caches only immutable catalogs; per-request active()+resolve_grant role consistency+call() membership recheck; public worker_tool_definitions compatible (empty on inconsistent flags); test-only per-Mcp override; tests for drift 503 zero host/ledger effects, direct call defense-in-depth, all roles/caches/corrupt catalogs/revocation.
-
-Checks/evidence: review privacy-scan 8f1fcb5 clean; git diff --check clean; scope exactly 3 paths; fmt clean; polyclave-adapters --test mcp 19/19; --lib mcp 15/15; Task2 Worker fmt clean, adapters clippy all-targets -D warnings clean, same tests 19/0 + 15/0; no main tests modified/weakened; no deps/docs/protocol/UI/schema changes; no new model calls. Host-only remaining: workspace clippy/tests, exact-head macOS/Windows CI (Astra host gate; reviewer bounded checks only).
-Non-blocking nits: static schema validation allows any non-empty type string/no nested items check and non-submit_result metadata not compared to exact constants (future drift hardening); pre-fix red evidence inferred from old query + test rather than committed literal snapshot (traceability only).
-Cleanup/restrictions: no background processes; synthetic local fixtures only; no RunPod/GitHub MCP tools, live vendor launches, login access, new deps/services, push/merge/main edits, polling or further jobs.
-
-### Merge review verdict — Astra, 2026-12-20
-
-Merged cde558fccb2842789601c71eabcfba0c0f2526d0 followed by docs-only 52a4cba restoring the 20-minute interval. Independent r7be4b919 APPROVE WITH NITS. Host fmt, Clippy and workspace passed (1353 passed, 2 ignored). Native macOS and Windows checks 50595012628 and privacy 50595012537 passed. Synthetic router tests cover scope and grant checks, not full external inventories. No UI or live vendor checks. Existing daemon unchanged.
-
 ## m02-acp-phase — ACP permission phase and session checks
 
 Ready for merge review: lead/m02-acp-phase @ 4909d355104b927bdc81e780ef8d97e64798b742 (result branch polyclave/rfac59836; base main 886b9c8)
@@ -155,3 +138,9 @@ Changes (allowed paths exactly: crates/polyclave-adapters/src/acp.rs, crates/pol
 Evidence: fmt clean; adapters clippy all-targets -D warnings clean; review privacy-scan 886b9c8 clean; diff --check clean; scope exactly 2 paths; 13 targeted acp_bridge tests 13 passed/0 failed including both new tests; Task2 worker targeted 15/0 and acp_bridge skipped 2 sandbox tests 43 passed/1 failed (the_acp_worker_command... EPERM, unrelated); no existing main tests modified/weakened; no new deps/docs. Host-only remaining: workspace clippy/tests, loopback reviewer test, timeout/process-tree tests, mcode helper-child fixture tests, exact-head macOS/Windows CI.
 Non-blocking nits: no direct top-level omitted/null params + Reviewer invalid-session denial row; large inline fake-peer runtimes not shared helper; baseline red output in Worker Run records not commit bodies. No live vendor behavior claimed (synthetic offline peers only).
 Cleanup/restrictions: no background processes; no RunPod/GitHub MCP tools, live vendor/login/credential access, dependencies, service changes, push/merge/main edits, polling or further jobs.
+
+### Merge review verdict — Astra, 2026-12-20
+
+Merged c444b48fcb8f84a36206a51ed61f34d2ed9a9a6d into main with docs-only handoff bc6c745. Independent review rf446b12a APPROVE WITH NITS. Exact-head host fmt, Clippy and workspace passed (1355 passed, 2 ignored), macOS and Windows checks 50599937437 and privacy 50599937403 passed. Synthetic ACP peers verified permission phase and identity handling. Live vendor inventory remains unverified. No UI changes or daemon restart.
+
+Ticket t3b07c3fc closed done after verifying both Worker results by ancestry. Merged lead, handoff and Run branches and their review worktrees were removed. No running Run at handoff. Hub acknowledged pause in message 3059. No next job or Gemini launch authorized. Resume only on user instruction.

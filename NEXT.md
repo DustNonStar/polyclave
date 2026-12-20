@@ -4,7 +4,7 @@
 
 ## Where to resume after the user says go
 
-1. Check the final disposition of [M02-5](docs/superpowers/plans/2026-12-20-polyclave-v5-m02-acp-phase.md) before selecting another job. Never redispatch a completed item.
+1. The final job [M02-5](docs/superpowers/plans/2026-12-20-polyclave-v5-m02-acp-phase.md) merged at `c444b48` and Ticket `t3b07c3fc` closed done. Never redispatch a completed item.
 2. Finish [M02 tool safety](docs/superpowers/specs/v5/03-tools.md). First map actual evidence by vendor, entry and role. Choose one remaining gap for a small work list. Runtime inventory verification is incomplete.
 3. M09 Manager base, then M10 tools, memory and context. Follow the [roadmap](docs/superpowers/plans/v5/58-roadmap.md). UI redesign stays deferred.
 
