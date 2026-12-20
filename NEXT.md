@@ -1,16 +1,16 @@
 # Development order · 2026-12-18
 
-**Code baseline (2026-12-19):** `main` 30cce4f. A-class follow-up groups 1–5 from the [astra review](docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md) and `stall-watch` are merged. Astra is the merge reviewer and planner. The user resumed development on 2026-12-19. Current job state is in the "Current state" block of `HANDOFF.md`.
+**Code baseline (2026-12-19):** `main` 4d50c8d. A-class follow-up groups 1–5 from the [astra review](docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md) and `stall-watch` are merged. Astra is the merge reviewer and planner. The user resumed development on 2026-12-19. Current job state is in the "Current state" block of `HANDOFF.md`.
 
-## Active job · stall-probe
+## Active job · m02-codex-plugins
 
-[Work list](docs/superpowers/plans/2026-12-19-polyclave-v5-stall-probe.md). The user authorized continued work in roadmap order. One job at a time, with a 20-minute reviewer check. Loose gaps first, then M02 tool safety, M09 Manager base, M10. Escalate product decisions, unavailable models and quota limits. Never use RunPod or GitHub MCP tools in tests, probes or checks.
+[Work list](docs/superpowers/plans/2026-12-19-polyclave-v5-m02-codex-plugins.md). The user authorized continued work in roadmap order. One job at a time, with a 20-minute reviewer check. Loose gaps first, then M02 tool safety, M09 Manager base, M10. Escalate product decisions, unavailable models and quota limits. Never use RunPod or GitHub MCP tools in tests, probes or checks.
 
 ## Order (user, 2026-12-18)
 
 The user chose to finish the A-class items first and then build feature by feature, instead of completing every module layer by layer. Full text: [roadmap, current order](docs/superpowers/plans/v5/58-roadmap.md).
 
-1. **Finish loose gaps.** Squash settlement and Hub HostToolsOnly refusal fixes merged and settled. DSH discovery filtering is merged. Address macOS stall probe and listener safety, then M02. Other follow-ups and revisit triggers are in the active work list.
+1. **Finish loose gaps.** Squash settlement and Hub HostToolsOnly refusal fixes merged and settled. DSH discovery filtering is merged. macOS stall probe and listener safety merged and settled. Follow-ups remain in the [stall-probe plan](docs/superpowers/plans/2026-12-19-polyclave-v5-stall-probe.md).
 2. **M02 tool safety floor.** Every vendor's Runs, Hub turns and one-shots start without the user's MCP servers; after start, compare the actual tool list with the grant and terminate on a mismatch. The unified MCP entry stays in M10.
 3. **M09 Manager base (old Batch 9).** Starts after the M02 tool safety floor; B- and C-class items are handled with the features that need them.
 4. **M10 tools, memory and context.** Unified MCP entry, layered Skill/MCP loading, per-task grants by the lead or a Manager with risk tiers ([spec 03](docs/superpowers/specs/v5/03-tools.md)).
