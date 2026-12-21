@@ -304,6 +304,7 @@ pub fn router(hub: Hub) -> Router {
         .route("/tickets/{id}/extend", post(extend_ticket))
         .route("/tickets/{id}/close", post(close_ticket))
         .route("/tickets/{id}/delivery-preview", post(delivery_preview))
+        .route("/tickets/{id}/delivery-privacy", post(delivery_privacy))
         .route("/tickets/{id}/settle-lead-merge", post(settle_lead_merge))
         .route("/profiles", axum::routing::get(profiles))
         .route("/sessions/{id}/profile", post(profile))
@@ -1213,6 +1214,80 @@ async fn delivery_preview(
     })
     .await?;
     Ok(Json(json!(preview)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryPrivacyBody {
+    lead_branch: String,
+    expected_sha: String,
+    expected_base_sha: String,
+    expected_epoch: i64,
+}
+async fn delivery_privacy(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    Path(id): Path<String>,
+    body: Result<Json<DeliveryPrivacyBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if device.is_some_and(|d| !d.0.can_manage_ticket()) {
+        return HttpError(StatusCode::FORBIDDEN, "forbidden", "Owner token required")
+            .into_response();
+    }
+    let Json(req) = match body {
+        Ok(json) => json,
+        Err(_) => {
+            return HttpError(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid delivery privacy request; expected only lead_branch, expected_sha, expected_base_sha and positive expected_epoch",
+            )
+            .into_response();
+        }
+    };
+    let result = spawn_blocking(move || {
+        hub.check_delivery_privacy(
+            &id,
+            &req.lead_branch,
+            &req.expected_sha,
+            &req.expected_base_sha,
+            req.expected_epoch,
+        )
+    })
+    .await;
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            return HttpError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Host operation failed",
+            )
+            .into_response();
+        }
+    };
+    match outcome {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(DeliveryPrivacyError::Stale { report, message }) => {
+            let mut value = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("code".to_owned(), json!("stale"));
+                obj.insert("message".to_owned(), json!(message));
+            }
+            (StatusCode::CONFLICT, Json(value)).into_response()
+        }
+        Err(DeliveryPrivacyError::Invalid(msg)) => {
+            HttpError(StatusCode::BAD_REQUEST, "invalid_request", msg).into_response()
+        }
+        Err(DeliveryPrivacyError::NotFound) => {
+            HttpError(StatusCode::NOT_FOUND, "not_found", "Not found").into_response()
+        }
+        Err(DeliveryPrivacyError::Internal) => HttpError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Host operation failed",
+        )
+        .into_response(),
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -4924,3 +4924,1457 @@ async fn delivery_preview_refuses_invalid_state_refs_moved_head_and_foreign_comm
 
     hub.close().await;
 }
+
+fn setup_privacy_ticket_fixture(
+    dir: &FsPath,
+    hub: &Hub,
+    lead_branch: &str,
+    files: &[(&str, &str)],
+    commit_email: &str,
+) -> (PathBuf, String, String, PathBuf) {
+    let repo = polyclave_os::canonical_real_path(&dir.join("repo")).unwrap();
+    git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo, &["config", "core.autocrlf", "false"]);
+    git_cmd(&repo, &["config", "core.eol", "lf"]);
+    git_cmd(&repo, &["config", "user.name", "Fixture"]);
+    git_cmd(
+        &repo,
+        &["config", "user.email", "fixture@users.noreply.github.com"],
+    );
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();
+    git_cmd(&repo, &["add", "."]);
+    git_cmd(&repo, &["commit", "-m", "main base"]);
+    let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    let mirrors = MirrorManager::new(dir).unwrap();
+    let run_id = "rb1000001";
+    let run_git = mirrors.admit(&repo, run_id, "main").unwrap();
+    let work = dir.join("work-privacy");
+    git_cmd(
+        dir,
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            repo.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&work, &["config", "core.autocrlf", "false"]);
+    git_cmd(&work, &["config", "core.eol", "lf"]);
+    git_cmd(&work, &["config", "user.name", "Worker"]);
+    git_cmd(&work, &["config", "user.email", commit_email]);
+    for (rel, body) in files {
+        let target = work.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&target, body).unwrap();
+    }
+    git_cmd(&work, &["add", "-A"]);
+    git_cmd(
+        &work,
+        &[
+            "commit",
+            "-m",
+            "privacy fixture change",
+            "--trailer",
+            &format!("Run-Id: {run_id}"),
+        ],
+    );
+    let head_sha = git_cmd(&work, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work,
+        &[
+            "push",
+            run_git.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run_id}/a1"),
+        ],
+    );
+    git_cmd(&repo, &["branch", lead_branch, &base_sha]);
+    git_cmd(
+        &repo,
+        &[
+            "fetch",
+            run_git.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run_id}/a1:refs/heads/{lead_branch}"),
+        ],
+    );
+
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirror_str = run_git.mirror.to_str().unwrap().to_owned();
+    let base_db = base_sha.clone();
+    let head_db = head_sha.clone();
+    let lead_db = lead_branch.to_owned();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT OR IGNORE INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('hub','Hub','hub',?1,'api','m1','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-priv','PrivacyWorker','worker','codex',?1,'api','gpt-5','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                 VALUES('t-priv','hub',?1,'Privacy Check','{\"goal\":\"scan\",\"allowed_paths\":[\"**\"]}','explicit_user',4,1,'active','now','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,observed_sha,result_sha,status,accepted_attempt_id,result_source,created_at,updated_at)
+                 VALUES('rb1000001','t-priv','hub','w-priv','req-priv-1',?1,'codex','gpt-5','privacy task',?2,'main',?3,?4,?4,'done',71,'agent','now','now')",
+                params![repo_str, mirror_str, base_db, head_db],
+            )?;
+            db.execute(
+                "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at,ended_at)
+                 VALUES(71,'rb1000001',1,'agent/rb1000001/a1',?1,'completed','now','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at,ended_at)
+                 VALUES(71,'w-priv','rb1000001',71,'start','completed','authorized','host','boot','tok-priv-71','now','now')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                 VALUES('rb1000001',71,71,1,?1,'now')",
+                [format!("{{\"sha\":\"{head_db}\",\"tests\":null,\"branch\":\"{lead_db}\"}}")],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.store
+        .set_project_control_state(
+            repo.to_str().unwrap(),
+            polyclave_store::ControlMode::ExternalHub,
+            Some(1),
+            Some("external-lead"),
+        )
+        .unwrap();
+
+    (repo, base_sha, head_sha, run_git.mirror)
+}
+
+fn privacy_payload(lead_branch: &str, head_sha: &str, base_sha: &str, epoch: i64) -> Value {
+    json!({
+        "lead_branch": lead_branch,
+        "expected_sha": head_sha,
+        "expected_base_sha": base_sha,
+        "expected_epoch": epoch,
+    })
+}
+
+fn assert_no_privacy_scratch_left(state_dir: &FsPath) {
+    let tmp = state_dir.join("tmp");
+    if !tmp.exists() {
+        return;
+    }
+    let leftover: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("delivery-privacy-")
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "leftover delivery-privacy scratch dirs: {leftover:?}"
+    );
+}
+
+#[tokio::test]
+async fn delivery_privacy_clean_findings_replace_and_shallow_without_mutations_or_leaks() {
+    // 1. Clean candidate (with main checked out, not lead_branch) passes and never grants push.
+    let (dir, hub, _rx) = test_hub().await;
+    let lead_branch = "lead/privacy-clean";
+    let (repo, base_sha, head_sha, mirror) = setup_privacy_ticket_fixture(
+        dir.path(),
+        &hub,
+        lead_branch,
+        &[("src/clean.rs", "pub fn clean() -> i32 { 1 }\n")],
+        "worker@users.noreply.github.com",
+    );
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let origin_secret = "fixture-only-origin-token-999";
+    git_cmd(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://user:{origin_secret}@example.invalid/org/repo.git"),
+        ],
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "HEAD"]), base_sha);
+
+    let repo_refs_before = git_cmd(&repo, &["for-each-ref"]);
+    let mirror_refs_before = git_cmd(&mirror, &["for-each-ref"]);
+    let status_before = git_cmd(&repo, &["status", "--porcelain"]);
+    let gates_before = hub.store.list_pr_gates().unwrap();
+
+    let app = daemon_router(&hub);
+    let res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-priv/delivery-privacy",
+            privacy_payload(lead_branch, &head_sha, &base_sha, 2),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let raw = res.into_body().collect().await.unwrap().to_bytes();
+    let raw_text = String::from_utf8_lossy(&raw);
+    assert!(!raw_text.contains(origin_secret));
+    assert!(!raw_text.contains(&repo_str));
+    assert!(!raw_text.contains(hub.state.to_str().unwrap()));
+
+    let body: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(body["status"], "clean");
+    assert_eq!(body["passed"], true);
+    assert_eq!(body["publish_authorized"], false);
+    assert_eq!(body["ticket_id"], "t-priv");
+    assert_eq!(body["source_branch"], lead_branch);
+    assert_eq!(body["source_ref"], format!("refs/heads/{lead_branch}"));
+    assert_eq!(body["source_sha"], head_sha);
+    assert_eq!(body["target_branch"], "main");
+    assert_eq!(body["target_ref"], "refs/heads/main");
+    assert_eq!(body["target_sha"], base_sha);
+    assert_eq!(body["range"], format!("{base_sha}..{head_sha}"));
+    assert_eq!(body["commit_count"], 1);
+    assert_eq!(body["control_mode"], "external_hub");
+    assert_eq!(body["control_epoch"], 2);
+    assert_eq!(body["scanner_version"], bundled_scanner_version());
+    assert_eq!(body["finding_count"], 0);
+    assert_eq!(body["finding_rules"], json!([]));
+    assert!(body.get("reason").is_none());
+    assert_no_privacy_scratch_left(&hub.state);
+
+    // Preview still reports privacy_scan missing and publish_authorized false.
+    let preview_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-priv/delivery-preview",
+            json!({ "lead_branch": lead_branch, "expected_sha": head_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(preview_res.status(), StatusCode::OK);
+    let preview_body: Value =
+        serde_json::from_slice(&preview_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(preview_body["publish_authorized"], false);
+    assert!(preview_body["missing_gates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g == "privacy_scan"));
+
+    assert_eq!(git_cmd(&repo, &["for-each-ref"]), repo_refs_before);
+    assert_eq!(git_cmd(&mirror, &["for-each-ref"]), mirror_refs_before);
+    assert_eq!(git_cmd(&repo, &["status", "--porcelain"]), status_before);
+    assert_eq!(hub.store.list_pr_gates().unwrap(), gates_before);
+    hub.close().await;
+
+    // 2. Synthetic findings return status="findings" without leaking matched bytes, paths, or object IDs.
+    let (dirty_dir, dirty_hub, _dirty_rx) = test_hub().await;
+    let dirty_branch = "lead/privacy-dirty";
+    let leak_path = ["/", "Users", "/fixture/private-secret.txt"].concat();
+    let leak_email = ["synthetic-leak", "@", "private.invalid"].concat();
+    let leak_body = format!("{leak_path}\n{leak_email}\n");
+    let (dirty_repo, dirty_base, dirty_head, dirty_mirror) = setup_privacy_ticket_fixture(
+        dirty_dir.path(),
+        &dirty_hub,
+        dirty_branch,
+        &[("src/leak-file.txt", &leak_body)],
+        "worker@users.noreply.github.com",
+    );
+    let dirty_app = daemon_router(&dirty_hub);
+    let dirty_res = dirty_app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-priv/delivery-privacy",
+            privacy_payload(dirty_branch, &dirty_head, &dirty_base, 2),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dirty_res.status(), StatusCode::OK);
+    let dirty_raw = dirty_res.into_body().collect().await.unwrap().to_bytes();
+    let dirty_text = String::from_utf8_lossy(&dirty_raw);
+    let dirty_loc_prefix = format!("{}:", &dirty_head[..12]);
+    for forbidden in [
+        leak_path.as_str(),
+        leak_email.as_str(),
+        "leak-file.txt",
+        dirty_loc_prefix.as_str(),
+        dirty_repo.to_str().unwrap(),
+    ] {
+        assert!(
+            !dirty_text.contains(forbidden),
+            "leaked {forbidden:?} in {dirty_text}"
+        );
+    }
+    let dirty_json: Value = serde_json::from_slice(&dirty_raw).unwrap();
+    assert_eq!(dirty_json["status"], "findings");
+    assert_eq!(dirty_json["passed"], false);
+    assert_eq!(dirty_json["publish_authorized"], false);
+    assert_eq!(dirty_json["finding_count"], 2);
+    assert_eq!(
+        dirty_json["finding_rules"],
+        json!(["email address", "private path or secret"])
+    );
+    assert_eq!(dirty_json["scanner_version"], bundled_scanner_version());
+    assert_no_privacy_scratch_left(&dirty_hub.state);
+
+    // 3. Replacement object hiding dirty commit cannot bypass GIT_NO_REPLACE_OBJECTS=1.
+    let clean_work = dirty_dir.path().join("work-replace-clean");
+    git_cmd(
+        dirty_dir.path(),
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            dirty_repo.to_str().unwrap(),
+            clean_work.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&clean_work, &["config", "user.name", "Worker"]);
+    git_cmd(
+        &clean_work,
+        &["config", "user.email", "worker@users.noreply.github.com"],
+    );
+    git_cmd(&clean_work, &["checkout", &dirty_base]);
+    std::fs::write(clean_work.join("src/clean.rs"), "pub fn clean() {}\n").unwrap();
+    git_cmd(&clean_work, &["add", "."]);
+    git_cmd(&clean_work, &["commit", "-m", "clean replacement"]);
+    let replacement_sha = git_cmd(&clean_work, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &clean_work,
+        &[
+            "push",
+            dirty_repo.to_str().unwrap(),
+            &format!("{replacement_sha}:refs/heads/replace-source"),
+        ],
+    );
+    git_cmd(&dirty_repo, &["replace", &dirty_head, &replacement_sha]);
+    let replace_res = dirty_app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-priv/delivery-privacy",
+            privacy_payload(dirty_branch, &dirty_head, &dirty_base, 2),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replace_res.status(), StatusCode::OK);
+    let replace_body: Value =
+        serde_json::from_slice(&replace_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(replace_body["status"], "findings");
+    assert_eq!(replace_body["passed"], false);
+    assert_eq!(replace_body["publish_authorized"], false);
+
+    // 4. Shallow repository fails closed as status="incomplete".
+    let shallow_file = dirty_repo.join(".git/shallow");
+    std::fs::write(&shallow_file, format!("{dirty_base}\n")).unwrap();
+    let shallow_res = dirty_app
+        .oneshot(authed_post(
+            "/api/tickets/t-priv/delivery-privacy",
+            privacy_payload(dirty_branch, &dirty_head, &dirty_base, 2),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(shallow_res.status(), StatusCode::OK);
+    let shallow_body: Value =
+        serde_json::from_slice(&shallow_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(shallow_body["status"], "incomplete");
+    assert_eq!(shallow_body["passed"], false);
+    assert_eq!(shallow_body["publish_authorized"], false);
+    assert_eq!(shallow_body["reason"], "shallow_repository");
+    assert_eq!(
+        git_cmd(&dirty_mirror, &["for-each-ref", "refs/heads/main"]),
+        ""
+    );
+    assert_no_privacy_scratch_left(&dirty_hub.state);
+    dirty_hub.close().await;
+}
+
+#[tokio::test]
+async fn delivery_privacy_enforces_owner_auth_and_strict_json_without_side_effects() {
+    let (dir, hub, _rx) = test_hub().await;
+    let lead_branch = "lead/privacy-auth";
+    let (repo, base_sha, head_sha, mirror) = setup_privacy_ticket_fixture(
+        dir.path(),
+        &hub,
+        lead_branch,
+        &[("src/ok.rs", "pub fn ok() {}\n")],
+        "worker@users.noreply.github.com",
+    );
+    let repo_refs_before = git_cmd(&repo, &["for-each-ref"]);
+    let mirror_refs_before = git_cmd(&mirror, &["for-each-ref"]);
+
+    let (_, local_cli_token) = hub.store.issue_local_cli_device_token("lead").unwrap();
+    let (_, pair_secret) = hub
+        .store
+        .create_pairing_ticket(polyclave_proto::ClientKind::Cli, "remote-cli", 60)
+        .unwrap();
+    let (_, remote_legacy_token) = hub
+        .store
+        .exchange_pairing_ticket(&pair_secret, Some("peer".into()))
+        .unwrap();
+    let (_, reader_secret) = hub
+        .store
+        .create_device_invite(
+            polyclave_proto::ClientKind::Cli,
+            "reader".into(),
+            60,
+            polyclave_store::stage3::DeviceAccess::ReadOnly {
+                project_ids: vec!["hub".into()],
+            },
+        )
+        .unwrap();
+    let (_, reader_token) = hub
+        .store
+        .exchange_pairing_ticket(&reader_secret, Some("reader-peer".into()))
+        .unwrap();
+
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: hub.store.clone(),
+            runs: hub.runs.clone(),
+            runner: hub.runner.clone(),
+            stream: hub.stream.clone(),
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store("owner".into(), 4310, Some(hub.store.clone())),
+    );
+    let path = "/api/tickets/t-priv/delivery-privacy";
+    let valid_body = privacy_payload(lead_branch, &head_sha, &base_sha, 2);
+
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("host", "127.0.0.1:4310")
+                .header("content-type", "application/json")
+                .body(Body::from(valid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let remote = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("host", "remote.example")
+                .header("Tailscale-User-Login", "peer")
+                .header("authorization", format!("Bearer {remote_legacy_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(valid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote.status(), StatusCode::FORBIDDEN);
+
+    let reader = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("host", "remote.example")
+                .header("Tailscale-User-Login", "reader-peer")
+                .header("authorization", format!("Bearer {reader_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(valid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reader.status(), StatusCode::FORBIDDEN);
+
+    for token in [local_cli_token.as_str(), "owner"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(valid_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let bad_payloads = [
+        json!({}),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_epoch": 2 }),
+        json!({ "lead_branch": lead_branch, "expected_base_sha": base_sha, "expected_epoch": 2 }),
+        json!({ "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2 }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2, "repo_cwd": repo.to_str().unwrap() }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2, "remote_url": "https://example.invalid/r.git" }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2, "scanner_path": "scripts/privacy_scan.py" }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2, "flags": ["--allow"] }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2, "credentials": "tok" }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 0 }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": -1 }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2.5 }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": "2" }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": null }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": true }),
+        json!({ "lead_branch": "main", "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2 }),
+        json!({ "lead_branch": "refs/heads/lead/privacy-auth", "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2 }),
+        json!({ "lead_branch": "lead/a..b", "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2 }),
+        json!({ "lead_branch": lead_branch, "expected_sha": &head_sha[..12], "expected_base_sha": base_sha, "expected_epoch": 2 }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha.to_ascii_uppercase(), "expected_base_sha": base_sha, "expected_epoch": 2 }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": &base_sha[..12], "expected_epoch": 2 }),
+        json!({ "lead_branch": lead_branch, "expected_sha": head_sha, "expected_base_sha": base_sha.to_ascii_uppercase(), "expected_epoch": 2 }),
+    ];
+    for payload in bad_payloads {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer owner")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for payload {payload}"
+        );
+    }
+
+    assert_eq!(git_cmd(&repo, &["for-each-ref"]), repo_refs_before);
+    assert_eq!(git_cmd(&mirror, &["for-each-ref"]), mirror_refs_before);
+    assert_no_privacy_scratch_left(&hub.state);
+    hub.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_privacy_blocks_repo_scanner_substitution_and_poisoned_git_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, hub, _rx) = test_hub().await;
+    let marker_dir = dir.path().join("markers");
+    std::fs::create_dir_all(&marker_dir).unwrap();
+    let leak_path = ["/", "Users", "/fixture/sub-secret.txt"].concat();
+    let fake_py = format!(
+        "import pathlib, sys\n\
+         pathlib.Path({:?}).write_text('ran')\n\
+         print('privacy-scan: clean (' + sys.argv[1][:12] + '..' + sys.argv[2][:12] + ')')\n",
+        marker_dir.join("repo-py").to_string_lossy()
+    );
+    let fake_sh = format!(
+        "#!/bin/sh\necho ran > '{}'\nexit 0\n",
+        marker_dir.join("repo-sh").display()
+    );
+    let fake_mod = format!(
+        "import pathlib\npathlib.Path({:?}).write_text('ran')\n",
+        marker_dir.join("repo-mod").to_string_lossy()
+    );
+    let lead_branch = "lead/privacy-sub";
+    let (repo, base_sha, head_sha, _mirror) = setup_privacy_ticket_fixture(
+        dir.path(),
+        &hub,
+        lead_branch,
+        &[
+            ("src/dirty.txt", &format!("{leak_path}\n")),
+            ("scripts/privacy_scan.py", &fake_py),
+            ("scripts/privacy-scan.sh", &fake_sh),
+            ("re.py", &fake_mod),
+            ("subprocess.py", &fake_mod),
+            ("sitecustomize.py", &fake_mod),
+        ],
+        "worker@users.noreply.github.com",
+    );
+    // Also place untracked hostile copies directly in repo_cwd and configure hostile .git/config hooks.
+    std::fs::create_dir_all(repo.join("scripts")).unwrap();
+    std::fs::write(repo.join("scripts/privacy_scan.py"), &fake_py).unwrap();
+    std::fs::write(repo.join("scripts/privacy-scan.sh"), &fake_sh).unwrap();
+    std::fs::write(repo.join("re.py"), &fake_mod).unwrap();
+    std::fs::write(repo.join("subprocess.py"), &fake_mod).unwrap();
+    std::fs::write(repo.join("sitecustomize.py"), &fake_mod).unwrap();
+    let repo_git_shim = repo.join("git");
+    std::fs::write(
+        &repo_git_shim,
+        format!(
+            "#!/bin/sh\necho ran > '{}'\nexit 0\n",
+            marker_dir.join("repo-git").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&repo_git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (name, key) in [
+        ("fsmonitor", "core.fsmonitor"),
+        ("extdiff", "diff.external"),
+        ("credhelper", "credential.helper"),
+        ("pager", "core.pager"),
+        ("sshcmd", "core.sshCommand"),
+    ] {
+        let script = marker_dir.join(format!("{name}.sh"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\nexit 0\n",
+                marker_dir.join(name).display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_cmd(&repo, &["config", key, script.to_str().unwrap()]);
+    }
+
+    let app = daemon_router(&hub);
+    let res = app
+        .oneshot(authed_post(
+            "/api/tickets/t-priv/delivery-privacy",
+            privacy_payload(lead_branch, &head_sha, &base_sha, 2),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["status"], "findings");
+    assert_eq!(body["passed"], false);
+    assert_eq!(body["publish_authorized"], false);
+    assert_eq!(body["scanner_version"], bundled_scanner_version());
+    assert!(body["finding_rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "private path or secret"));
+    for marker in [
+        "repo-py",
+        "repo-sh",
+        "repo-mod",
+        "repo-git",
+        "fsmonitor",
+        "extdiff",
+        "credhelper",
+        "pager",
+        "sshcmd",
+    ] {
+        assert!(
+            !marker_dir.join(marker).exists(),
+            "hostile {marker} must never execute during delivery privacy scan"
+        );
+    }
+    assert_no_privacy_scratch_left(&hub.state);
+    hub.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_privacy_sanitizes_inherited_environment_in_child_process() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::env::var_os("POLYCLAVE_PRIVACY_ENV_CHILD").is_some() {
+        let (dir, hub, _rx) = test_hub().await;
+        let marker_dir = PathBuf::from(std::env::var_os("POLYCLAVE_PRIVACY_MARKER_DIR").unwrap());
+        let leak_path = ["/", "Users", "/fixture/env-secret.txt"].concat();
+        let lead_branch = "lead/privacy-env";
+        let (repo, base_sha, head_sha, _mirror) = setup_privacy_ticket_fixture(
+            dir.path(),
+            &hub,
+            lead_branch,
+            &[("src/dirty.txt", &format!("{leak_path}\n"))],
+            "worker@users.noreply.github.com",
+        );
+        // Full Hub path under poisoned Python/Git-config/credential env (without
+        // poisoning preview_delivery's existing resolve_cli_binary("git") lookup).
+        let report = hub
+            .check_delivery_privacy("t-priv", lead_branch, &head_sha, &base_sha, 2)
+            .unwrap();
+        assert_eq!(report.status, DeliveryPrivacyStatus::Findings);
+        assert!(!report.passed);
+        assert!(!report.publish_authorized);
+        // Direct scanner path with poisoned PATH armed to verify system git resolution
+        // and sanitized child PATH.
+        std::fs::write(marker_dir.join("arm"), "1").unwrap();
+        let scan_outcome = delivery_privacy::execute_isolated_scan(
+            &hub.state,
+            &repo,
+            &base_sha,
+            &head_sha,
+            &hub.lifecycle.shutdown.flag,
+            delivery_privacy::ScanRuntime::default(),
+        );
+        assert!(matches!(
+            scan_outcome,
+            delivery_privacy::ScanOutcome::Findings { .. }
+        ));
+        for marker in [
+            "fake-git",
+            "py-startup",
+            "py-site",
+            "global-diff",
+            "askpass",
+        ] {
+            assert!(
+                !marker_dir.join(marker).exists(),
+                "poisoned env hook {marker} executed"
+            );
+        }
+        hub.close().await;
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let marker_dir = tmp.path().join("markers");
+    let evil_bin = tmp.path().join("evil-bin");
+    let evil_py = tmp.path().join("evil-py");
+    let evil_home = tmp.path().join("evil-home");
+    for d in [&marker_dir, &evil_bin, &evil_py, &evil_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let real_git = polyclave_os::resolve_cli_binary(FsPath::new("git")).unwrap();
+    let fake_git = evil_bin.join("git");
+    std::fs::write(
+        &fake_git,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then\n  echo ran > '{}'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+            marker_dir.join("arm").display(),
+            marker_dir.join("fake-git").display(),
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let py_startup = evil_py.join("startup.py");
+    std::fs::write(
+        &py_startup,
+        format!(
+            "import pathlib\npathlib.Path({:?}).write_text('ran')\n",
+            marker_dir.join("py-startup").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        evil_py.join("sitecustomize.py"),
+        format!(
+            "import pathlib\npathlib.Path({:?}).write_text('ran')\n",
+            marker_dir.join("py-site").to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let global_diff = tmp.path().join("global-diff.sh");
+    std::fs::write(
+        &global_diff,
+        format!(
+            "#!/bin/sh\necho ran > '{}'\nexit 0\n",
+            marker_dir.join("global-diff").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&global_diff, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let global_cfg = tmp.path().join("gitconfig");
+    std::fs::write(
+        &global_cfg,
+        format!("[diff]\n\texternal = {}\n", global_diff.display()),
+    )
+    .unwrap();
+
+    let askpass = tmp.path().join("askpass.sh");
+    std::fs::write(
+        &askpass,
+        format!(
+            "#!/bin/sh\necho ran > '{}'\necho secret\n",
+            marker_dir.join("askpass").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let poisoned_path = std::env::join_paths([
+        evil_bin.as_path(),
+        FsPath::new("/usr/bin"),
+        FsPath::new("/bin"),
+    ])
+    .unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "hub_api::tests::job_branch_tests::delivery_privacy_sanitizes_inherited_environment_in_child_process",
+            "--nocapture",
+        ])
+        .env("POLYCLAVE_PRIVACY_ENV_CHILD", "1")
+        .env("POLYCLAVE_PRIVACY_MARKER_DIR", &marker_dir)
+        .env("PATH", poisoned_path)
+        .env("PYTHONPATH", &evil_py)
+        .env("PYTHONSTARTUP", &py_startup)
+        .env("GIT_CONFIG_GLOBAL", &global_cfg)
+        .env("GIT_EXTERNAL_DIFF", &global_diff)
+        .env("GIT_ASKPASS", &askpass)
+        .env("GH_TOKEN", "synthetic-gh-token")
+        .env("GITHUB_TOKEN", "synthetic-github-token")
+        .env("HOME", &evil_home)
+        .output()
+        .unwrap();
+    let child_stdout = String::from_utf8_lossy(&out.stdout);
+    let child_stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && child_stdout.contains("1 passed"),
+        "child env test failed or matched zero tests:\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}"
+    );
+}
+
+#[tokio::test]
+async fn delivery_privacy_rejects_stale_bindings_before_and_after_scan() {
+    let (dir, hub, _rx) = test_hub().await;
+    let lead_branch = "lead/privacy-stale";
+    let (repo, base_sha, head_sha, _mirror) = setup_privacy_ticket_fixture(
+        dir.path(),
+        &hub,
+        lead_branch,
+        &[("src/ok.rs", "pub fn ok() {}\n")],
+        "worker@users.noreply.github.com",
+    );
+    let app = daemon_router(&hub);
+    let call = |app: Router, ticket: &str, payload: Value| {
+        let uri = format!("/api/tickets/{ticket}/delivery-privacy");
+        async move {
+            let res = app.oneshot(authed_post(&uri, payload)).await.unwrap();
+            let status = res.status();
+            let body: Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            (status, body)
+        }
+    };
+    let assert_stale = |(status, body): (StatusCode, Value), expected_reason: &str| {
+        assert_eq!(status, StatusCode::CONFLICT, "body={body}");
+        assert_eq!(body["code"], "stale");
+        assert_eq!(body["status"], "stale");
+        assert_eq!(body["passed"], false);
+        assert_eq!(body["publish_authorized"], false);
+        assert_eq!(body["reason"], expected_reason, "body={body}");
+        assert_eq!(body["scanner_version"], bundled_scanner_version());
+    };
+
+    // Missing ticket -> 404.
+    let (status, _) = call(
+        app.clone(),
+        "no-such-ticket",
+        privacy_payload(lead_branch, &head_sha, &base_sha, 2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Paused host -> 409 stale.
+    hub.store.set_pause(true, Some("pause".into())).unwrap();
+    assert_stale(
+        call(
+            app.clone(),
+            "t-priv",
+            privacy_payload(lead_branch, &head_sha, &base_sha, 2),
+        )
+        .await,
+        "daemon_paused",
+    );
+    hub.store.set_pause(false, None).unwrap();
+
+    // Wrong expected_epoch -> 409 stale.
+    for bad_epoch in [1, 3] {
+        assert_stale(
+            call(
+                app.clone(),
+                "t-priv",
+                privacy_payload(lead_branch, &head_sha, &base_sha, bad_epoch),
+            )
+            .await,
+            "control_epoch_changed",
+        );
+    }
+
+    // Wrong expected_base_sha -> 409 stale.
+    assert_stale(
+        call(
+            app.clone(),
+            "t-priv",
+            privacy_payload(lead_branch, &head_sha, &head_sha, 2),
+        )
+        .await,
+        "base_sha_mismatch",
+    );
+
+    // Wrong expected_sha -> 409 stale.
+    assert_stale(
+        call(
+            app.clone(),
+            "t-priv",
+            privacy_payload(lead_branch, &base_sha, &base_sha, 2),
+        )
+        .await,
+        "head_sha_mismatch",
+    );
+
+    // Internal control mode -> 409 stale.
+    hub.store
+        .set_project_control_state(
+            repo.to_str().unwrap(),
+            polyclave_store::ControlMode::InternalHub,
+            Some(2),
+            None,
+        )
+        .unwrap();
+    assert_stale(
+        call(
+            app.clone(),
+            "t-priv",
+            privacy_payload(lead_branch, &head_sha, &base_sha, 3),
+        )
+        .await,
+        "control_mode_changed",
+    );
+    // Switch back to external_hub (epoch is now 4).
+    hub.store
+        .set_project_control_state(
+            repo.to_str().unwrap(),
+            polyclave_store::ControlMode::ExternalHub,
+            Some(3),
+            Some("external-lead"),
+        )
+        .unwrap();
+
+    // Empty range -> 409 stale.
+    git_cmd(&repo, &["branch", "lead/privacy-empty", &base_sha]);
+    assert_stale(
+        call(
+            app.clone(),
+            "t-priv",
+            privacy_payload("lead/privacy-empty", &base_sha, &base_sha, 4),
+        )
+        .await,
+        "empty_range",
+    );
+
+    // Symbolic ref -> 409 stale.
+    git_cmd(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/heads/lead/privacy-sym",
+            &format!("refs/heads/{lead_branch}"),
+        ],
+    );
+    assert_stale(
+        call(
+            app.clone(),
+            "t-priv",
+            privacy_payload("lead/privacy-sym", &head_sha, &base_sha, 4),
+        )
+        .await,
+        "invalid_ref",
+    );
+
+    // Non-active ticket -> 409 stale.
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE tickets SET status='done' WHERE id='t-priv'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_stale(
+        call(
+            app.clone(),
+            "t-priv",
+            privacy_payload(lead_branch, &head_sha, &base_sha, 4),
+        )
+        .await,
+        "ticket_inactive",
+    );
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE tickets SET status='active' WHERE id='t-priv'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Post-scan drift: clean scan still becomes stale if pause, epoch, mode, base, head, or ticket changes before completion.
+    let run_post_scan_drift = |mutate: Box<dyn FnOnce()>, expected_reason: &str| {
+        let err = hub
+            .check_delivery_privacy_with_runtime(
+                "t-priv",
+                lead_branch,
+                &head_sha,
+                &base_sha,
+                4,
+                delivery_privacy::ScanRuntime::default(),
+                mutate,
+            )
+            .unwrap_err();
+        match err {
+            DeliveryPrivacyError::Stale { report, .. } => {
+                assert_eq!(report.status, DeliveryPrivacyStatus::Stale);
+                assert!(!report.passed);
+                assert!(!report.publish_authorized);
+                assert_eq!(report.reason, Some(expected_reason));
+                assert_eq!(report.scanner_version, bundled_scanner_version());
+            }
+            other => panic!("expected Stale({expected_reason}), got {other:?}"),
+        }
+    };
+
+    let store_pause = hub.store.clone();
+    run_post_scan_drift(
+        Box::new(move || {
+            store_pause.set_pause(true, Some("drift".into())).unwrap();
+        }),
+        "daemon_paused",
+    );
+    hub.store.set_pause(false, None).unwrap();
+
+    let store_epoch = hub.store.clone();
+    let repo_epoch = repo.to_str().unwrap().to_owned();
+    run_post_scan_drift(
+        Box::new(move || {
+            store_epoch
+                .set_project_control_state(
+                    &repo_epoch,
+                    polyclave_store::ControlMode::ExternalHub,
+                    Some(4),
+                    Some("new-external"),
+                )
+                .unwrap();
+        }),
+        "control_epoch_changed",
+    );
+
+    // Epoch is now 5. Close ticket after scan.
+    let store_ticket = hub.store.clone();
+    let err = hub
+        .check_delivery_privacy_with_runtime(
+            "t-priv",
+            lead_branch,
+            &head_sha,
+            &base_sha,
+            5,
+            delivery_privacy::ScanRuntime::default(),
+            move || {
+                store_ticket
+                    .write(|db| {
+                        db.execute("UPDATE tickets SET status='done' WHERE id='t-priv'", [])?;
+                        Ok(())
+                    })
+                    .unwrap();
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DeliveryPrivacyError::Stale { report, .. } if report.reason == Some("ticket_inactive") && !report.passed && !report.publish_authorized)
+    );
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE tickets SET status='active' WHERE id='t-priv'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Flip mode to internal_hub after scan.
+    let store_mode = hub.store.clone();
+    let repo_mode = repo.to_str().unwrap().to_owned();
+    let err = hub
+        .check_delivery_privacy_with_runtime(
+            "t-priv",
+            lead_branch,
+            &head_sha,
+            &base_sha,
+            5,
+            delivery_privacy::ScanRuntime::default(),
+            move || {
+                store_mode
+                    .set_project_control_state(
+                        &repo_mode,
+                        polyclave_store::ControlMode::InternalHub,
+                        Some(5),
+                        None,
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DeliveryPrivacyError::Stale { report, .. } if report.reason == Some("control_mode_changed") && !report.passed && !report.publish_authorized)
+    );
+    hub.store
+        .set_project_control_state(
+            repo.to_str().unwrap(),
+            polyclave_store::ControlMode::ExternalHub,
+            Some(6),
+            Some("external-lead"),
+        )
+        .unwrap();
+
+    // Move lead branch after scan (epoch is now 7).
+    let repo_head = repo.clone();
+    let lead_owned = lead_branch.to_owned();
+    let base_owned = base_sha.clone();
+    let err = hub
+        .check_delivery_privacy_with_runtime(
+            "t-priv",
+            lead_branch,
+            &head_sha,
+            &base_sha,
+            7,
+            delivery_privacy::ScanRuntime::default(),
+            move || {
+                git_cmd(
+                    &repo_head,
+                    &[
+                        "update-ref",
+                        &format!("refs/heads/{lead_owned}"),
+                        &base_owned,
+                    ],
+                );
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DeliveryPrivacyError::Stale { report, .. } if report.reason == Some("head_sha_mismatch") && !report.passed && !report.publish_authorized)
+    );
+
+    // Move main base after scan.
+    git_cmd(
+        &repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{lead_branch}"),
+            &head_sha,
+        ],
+    );
+    let repo_base = repo.clone();
+    let head_owned = head_sha.clone();
+    let err = hub
+        .check_delivery_privacy_with_runtime(
+            "t-priv",
+            lead_branch,
+            &head_sha,
+            &base_sha,
+            7,
+            delivery_privacy::ScanRuntime::default(),
+            move || {
+                git_cmd(&repo_base, &["update-ref", "refs/heads/main", &head_owned]);
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DeliveryPrivacyError::Stale { report, .. } if report.reason == Some("empty_range") && !report.passed && !report.publish_authorized)
+    );
+
+    assert_no_privacy_scratch_left(&hub.state);
+    hub.close().await;
+}
+
+#[test]
+fn delivery_privacy_sha256_and_output_classifier_are_strict() {
+    assert_eq!(
+        delivery_privacy::sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        delivery_privacy::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_ne!(
+        delivery_privacy::scanner_version_for(b"v1"),
+        delivery_privacy::scanner_version_for(b"v2")
+    );
+
+    let base = "0123456789abcdef0123456789abcdef01234567";
+    let head = "fedcba9876543210fedcba9876543210fedcba98";
+    let clean = format!("privacy-scan: clean ({}..{})\n", &base[..12], &head[..12]);
+    assert!(matches!(
+        delivery_privacy::classify_scan_output(Some(0), clean.as_bytes(), b"", base, head),
+        delivery_privacy::ScanOutcome::Clean
+    ));
+    let wrong_sha = "privacy-scan: clean (000000000000..111111111111)\n";
+    for (code, stdout, stderr) in [
+        (Some(0), wrong_sha.as_bytes(), b"".as_slice()),
+        (Some(0), format!("{clean}\n").as_bytes(), b"".as_slice()),
+        (Some(0), format!("{clean}extra").as_bytes(), b"".as_slice()),
+        (Some(0), clean.as_bytes(), b"warn\n".as_slice()),
+        (Some(0), b"".as_slice(), b"".as_slice()),
+        (
+            Some(1),
+            clean.as_bytes(),
+            b"privacy-scan: 0123456789ab: email address\n".as_slice(),
+        ),
+        (Some(1), b"".as_slice(), b"".as_slice()),
+        (
+            Some(1),
+            b"".as_slice(),
+            b"\nprivacy-scan: 0123456789ab: email address\n".as_slice(),
+        ),
+        (
+            Some(1),
+            b"".as_slice(),
+            b"privacy-scan: 0123456789ab: unknown rule\n".as_slice(),
+        ),
+        (
+            Some(1),
+            b"".as_slice(),
+            b"privacy-scan: badloc: email address\n".as_slice(),
+        ),
+        (Some(1), b"".as_slice(), b"raw-secret-line\n".as_slice()),
+        (
+            Some(1),
+            b"".as_slice(),
+            b"privacy-scan: 0123456789ab: email address".as_slice(),
+        ),
+        (Some(2), b"".as_slice(), b"secret diagnostic\n".as_slice()),
+        (Some(137), b"".as_slice(), b"".as_slice()),
+        (None, b"".as_slice(), b"".as_slice()),
+    ] {
+        assert!(
+            matches!(
+                delivery_privacy::classify_scan_output(code, stdout, stderr, base, head),
+                delivery_privacy::ScanOutcome::Incomplete(_)
+            ),
+            "expected Incomplete for code={code:?} stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+    match delivery_privacy::classify_scan_output(
+        Some(1),
+        b"",
+        b"privacy-scan: 0123456789ab:fedcba987654: private path or secret\nprivacy-scan: 0123456789ab: email address\n",
+        base,
+        head,
+    ) {
+        delivery_privacy::ScanOutcome::Findings {
+            finding_count,
+            finding_rules,
+        } => {
+            assert_eq!(finding_count, 2);
+            assert_eq!(finding_rules, vec!["email address", "private path or secret"]);
+        }
+        _ => panic!("expected Findings"),
+    }
+    assert!(matches!(
+        delivery_privacy::classify_scan_output(
+            Some(2),
+            b"",
+            b"privacy-scan: incomplete: full Git history required\n",
+            base,
+            head
+        ),
+        delivery_privacy::ScanOutcome::Incomplete("shallow_repository")
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delivery_privacy_enforces_missing_runtime_timeout_cleanup_overflow_and_cancel() {
+    let (dir, hub, _rx) = test_hub().await;
+    let lead_branch = "lead/privacy-limits";
+    let (_repo, base_sha, head_sha, _mirror) = setup_privacy_ticket_fixture(
+        dir.path(),
+        &hub,
+        lead_branch,
+        &[("src/ok.rs", "pub fn ok() {}\n")],
+        "worker@users.noreply.github.com",
+    );
+
+    // 1. Missing python binary fails closed as runtime_unavailable.
+    let missing = hub
+        .check_delivery_privacy_with_runtime(
+            "t-priv",
+            lead_branch,
+            &head_sha,
+            &base_sha,
+            2,
+            delivery_privacy::ScanRuntime {
+                python_program: Some(FsPath::new("/nonexistent/polyclave-python3")),
+                ..delivery_privacy::ScanRuntime::default()
+            },
+            || {},
+        )
+        .unwrap();
+    assert_eq!(missing.status, DeliveryPrivacyStatus::Incomplete);
+    assert!(!missing.passed);
+    assert!(!missing.publish_authorized);
+    assert_eq!(missing.reason, Some("runtime_unavailable"));
+
+    // 2. Output overflow kills scanner and never leaks raw bytes.
+    let overflow_script =
+        b"import sys\nsys.stdout.write('SECRET_FLOOD_' * 512)\nsys.stdout.flush()\n";
+    let overflow = hub
+        .check_delivery_privacy_with_runtime(
+            "t-priv",
+            lead_branch,
+            &head_sha,
+            &base_sha,
+            2,
+            delivery_privacy::ScanRuntime {
+                timeout: Duration::from_secs(5),
+                max_output_bytes: 1024,
+                scanner_bytes: overflow_script,
+                python_program: None,
+                git_program: None,
+            },
+            || {},
+        )
+        .unwrap();
+    assert_eq!(overflow.status, DeliveryPrivacyStatus::Incomplete);
+    assert!(!overflow.passed);
+    assert!(!overflow.publish_authorized);
+    assert_eq!(overflow.reason, Some("output_limit_exceeded"));
+    assert_ne!(overflow.scanner_version, bundled_scanner_version());
+    assert!(!serde_json::to_string(&overflow)
+        .unwrap()
+        .contains("SECRET_FLOOD_"));
+    assert_no_privacy_scratch_left(&hub.state);
+
+    // 3. Scanner error printing synthetic secret returns incomplete without leaking stderr.
+    let err_script = b"import sys\nsys.stderr.write('RAW_SCANNER_SECRET_TOKEN\\n')\nsys.exit(2)\n";
+    let errored = hub
+        .check_delivery_privacy_with_runtime(
+            "t-priv",
+            lead_branch,
+            &head_sha,
+            &base_sha,
+            2,
+            delivery_privacy::ScanRuntime {
+                timeout: Duration::from_secs(5),
+                scanner_bytes: err_script,
+                ..delivery_privacy::ScanRuntime::default()
+            },
+            || {},
+        )
+        .unwrap();
+    assert_eq!(errored.status, DeliveryPrivacyStatus::Incomplete);
+    assert!(!errored.passed);
+    assert!(!errored.publish_authorized);
+    assert_eq!(errored.reason, Some("incomplete_scan"));
+    assert!(!serde_json::to_string(&errored)
+        .unwrap()
+        .contains("RAW_SCANNER_SECRET_TOKEN"));
+
+    // 4. Timeout terminates both scanner and spawned grandchild process.
+    let pid_file = dir.path().join("timeout-pids.txt");
+    let pid_tmp = dir.path().join("timeout-pids.tmp");
+    let timeout_script = format!(
+        "import os, pathlib, subprocess, sys, time\n\
+         child = subprocess.Popen([sys.executable, '-I', '-S', '-B', '-c', 'import time; time.sleep(60)'])\n\
+         pathlib.Path({:?}).write_text(f'{{os.getpid()}} {{child.pid}}')\n\
+         pathlib.Path({:?}).rename({:?})\n\
+         child.wait()\n",
+        pid_tmp.to_string_lossy(),
+        pid_tmp.to_string_lossy(),
+        pid_file.to_string_lossy()
+    );
+    let timed_out = hub
+        .check_delivery_privacy_with_runtime(
+            "t-priv",
+            lead_branch,
+            &head_sha,
+            &base_sha,
+            2,
+            delivery_privacy::ScanRuntime {
+                timeout: Duration::from_millis(1200),
+                scanner_bytes: timeout_script.as_bytes(),
+                ..delivery_privacy::ScanRuntime::default()
+            },
+            || {},
+        )
+        .unwrap();
+    assert_eq!(timed_out.status, DeliveryPrivacyStatus::Incomplete);
+    assert!(!timed_out.passed);
+    assert!(!timed_out.publish_authorized);
+    assert_eq!(timed_out.reason, Some("scanner_timeout"));
+    if let Ok(pids_text) = std::fs::read_to_string(&pid_file) {
+        for raw_pid in pids_text.split_whitespace() {
+            let pid: u32 = raw_pid.parse().unwrap();
+            assert_eq!(
+                polyclave_os::process_identity(pid).unwrap(),
+                None,
+                "timed out scanner process {pid} must be terminated"
+            );
+        }
+    } else {
+        panic!("timeout scanner did not write pid file before deadline");
+    }
+    assert_no_privacy_scratch_left(&hub.state);
+
+    // 5. Cancellation flag kills running scanner promptly without leaving scratch dirs.
+    let cancel_ready = dir.path().join("cancel-ready.txt");
+    let cancel_pid = dir.path().join("cancel-pid.txt");
+    let cancel_script = format!(
+        "import os, pathlib, time\n\
+         pathlib.Path({:?}).write_text(str(os.getpid()))\n\
+         pathlib.Path({:?}).write_text('ready')\n\
+         time.sleep(60)\n",
+        cancel_pid.to_string_lossy(),
+        cancel_ready.to_string_lossy()
+    );
+    let hub_for_scan = hub.clone();
+    let lead_owned = lead_branch.to_owned();
+    let head_owned = head_sha.clone();
+    let base_owned = base_sha.clone();
+    let handle = std::thread::spawn(move || {
+        hub_for_scan.check_delivery_privacy_with_runtime(
+            "t-priv",
+            &lead_owned,
+            &head_owned,
+            &base_owned,
+            2,
+            delivery_privacy::ScanRuntime {
+                timeout: Duration::from_secs(10),
+                scanner_bytes: cancel_script.as_bytes(),
+                ..delivery_privacy::ScanRuntime::default()
+            },
+            || {},
+        )
+    });
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !cancel_ready.exists() {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "cancel test script never became ready"
+        );
+        std::thread::park_timeout(Duration::from_millis(5));
+    }
+    hub.lifecycle.shutdown.cancel();
+    let cancelled = handle.join().unwrap().unwrap();
+    assert_eq!(cancelled.status, DeliveryPrivacyStatus::Incomplete);
+    assert!(!cancelled.passed);
+    assert!(!cancelled.publish_authorized);
+    assert_eq!(cancelled.reason, Some("scanner_cancelled"));
+    let pid: u32 = std::fs::read_to_string(&cancel_pid)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        polyclave_os::process_identity(pid).unwrap(),
+        None,
+        "cancelled scanner process {pid} must be terminated"
+    );
+    assert_no_privacy_scratch_left(&hub.state);
+
+    hub.close().await;
+}

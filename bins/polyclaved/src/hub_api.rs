@@ -61,6 +61,7 @@ use tokio::{
 
 const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 
+mod delivery_privacy;
 mod host_grants;
 mod http;
 mod one_shot;
@@ -69,6 +70,9 @@ mod one_shot_tests;
 mod project_cleanup;
 mod squash;
 mod tools;
+pub use delivery_privacy::DeliveryPrivacyError;
+#[cfg(test)]
+use delivery_privacy::{bundled_scanner_version, DeliveryPrivacyStatus};
 pub use http::{mesh_router, router};
 #[cfg(test)]
 use tools::tool_list;

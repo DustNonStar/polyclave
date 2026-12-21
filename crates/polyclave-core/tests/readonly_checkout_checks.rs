@@ -368,3 +368,125 @@ fn privacy_scan_reports_known_dirty_fixture_with_unwritable_tmpdir() {
         "privacy-scan.sh and privacy_scan.py must report the same finding"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn privacy_scan_accepts_explicit_full_head_and_rejects_invalid_head_args() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let scratch = TempDir::new().expect("tempdir");
+    let unwritable_tmp = scratch.path().join("no-write-tmp");
+    fs::create_dir_all(&unwritable_tmp).expect("create unwritable tmp");
+    fs::set_permissions(&unwritable_tmp, fs::Permissions::from_mode(0o555))
+        .expect("chmod unwritable tmp");
+    let _guard = RestoreWritable(unwritable_tmp.clone());
+
+    let (repo, base, clean_head) =
+        init_privacy_fixture(scratch.path(), ("notes.txt", "clean branch change\n"));
+    git_ok(&repo, &["branch", "lead/clean", &clean_head]);
+
+    // Move HEAD to a separate dirty branch so HEAD != explicit head argument.
+    let leak_line = ["/", "Users", "/fixture/head-secret.txt\n"].concat();
+    git_ok(&repo, &["checkout", "-b", "lead/dirty", &base]);
+    fs::write(repo.join("leak.txt"), &leak_line).expect("write dirty file");
+    git_ok(&repo, &["add", "leak.txt"]);
+    git_ok(&repo, &["commit", "-m", "dirty"]);
+    let dirty_head = git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let root = repo_root();
+    let py_script = root.join("scripts/privacy_scan.py");
+    let py_bytes = fs::read(&py_script).expect("read privacy_scan.py");
+
+    // Clean explicit full head passes even while HEAD points to dirty commit.
+    let clean_out = Command::new("python3")
+        .args(["-I", "-S", "-B"])
+        .arg(&py_script)
+        .args([&base, &clean_head])
+        .current_dir(&repo)
+        .env("TMPDIR", &unwritable_tmp)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .expect("run privacy_scan.py with explicit clean head");
+    assert_eq!(clean_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&clean_out.stdout),
+        format!(
+            "privacy-scan: clean ({}..{})\n",
+            &base[..12],
+            &clean_head[..12]
+        )
+    );
+    assert!(clean_out.stderr.is_empty());
+
+    // Running from stdin matches file invocation identically.
+    let mut child = Command::new("python3")
+        .args(["-I", "-S", "-B", "-", &base, &dirty_head])
+        .current_dir(&repo)
+        .env("TMPDIR", &unwritable_tmp)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn privacy_scan.py from stdin");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(&py_bytes)
+        .expect("write script");
+    let dirty_out = child.wait_with_output().expect("wait for stdin scan");
+    assert_eq!(dirty_out.status.code(), Some(1));
+    assert!(dirty_out.stdout.is_empty());
+    let dirty_stderr = String::from_utf8_lossy(&dirty_out.stderr);
+    assert!(dirty_stderr.contains("private path or secret"));
+    assert!(!dirty_stderr.contains(leak_line.trim()));
+
+    // Default single-arg CLI still scans base..HEAD (currently dirty_head).
+    let cli_out = Command::new(root.join("scripts/privacy-scan.sh"))
+        .arg(&base)
+        .current_dir(&repo)
+        .env("TMPDIR", &unwritable_tmp)
+        .output()
+        .expect("run privacy-scan.sh single-arg");
+    assert_eq!(cli_out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&cli_out.stderr), dirty_stderr);
+
+    // Invalid second arguments (symbolic, short, uppercase, trailing newline, missing commit, extra arg) fail closed with exit 2.
+    let upper = clean_head.to_ascii_uppercase();
+    let newline_sha = format!("{clean_head}\n");
+    let missing_sha = "0".repeat(40);
+    for args in [
+        vec![base.as_str(), "HEAD"],
+        vec![base.as_str(), "lead/clean"],
+        vec![base.as_str(), &clean_head[..12]],
+        vec![base.as_str(), upper.as_str()],
+        vec![base.as_str(), newline_sha.as_str()],
+        vec![base.as_str(), missing_sha.as_str()],
+        vec![base.as_str(), clean_head.as_str(), clean_head.as_str()],
+    ] {
+        let out = Command::new("python3")
+            .args(["-I", "-S", "-B"])
+            .arg(&py_script)
+            .args(&args)
+            .current_dir(&repo)
+            .env("TMPDIR", &unwritable_tmp)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .output()
+            .expect("run privacy_scan.py invalid head");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for args {args:?}, stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("incomplete"));
+    }
+}

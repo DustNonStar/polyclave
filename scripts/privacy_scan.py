@@ -109,11 +109,20 @@ def scan_commit(commit, parents):
                     inspect(line[1:], location)
 
 
-def scan():
-    if len(sys.argv) > 2:
+def resolve_head(ref):
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ref):
         raise ValueError
-    base = resolve(sys.argv[1] if len(sys.argv) == 2 else "origin/main")
-    head = resolve("HEAD")
+    oid = resolve(ref)
+    if oid != ref:
+        raise ValueError
+    return oid
+
+
+def scan():
+    if len(sys.argv) > 3:
+        raise ValueError
+    base = resolve(sys.argv[1] if len(sys.argv) >= 2 else "origin/main")
+    head = resolve_head(sys.argv[2]) if len(sys.argv) == 3 else resolve("HEAD")
     if git("rev-parse", "--is-shallow-repository").strip() != b"false":
         print("privacy-scan: incomplete: full Git history required", file=sys.stderr)
         return 2
