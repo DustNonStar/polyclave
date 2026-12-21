@@ -433,6 +433,28 @@ pub(crate) fn lead_tool_list() -> Value {
                     "expected_epoch": { "type": "integer", "minimum": 1, "description": "Expected positive project control epoch." }
                 }
             }
+        },
+        {
+            "name": "push_branch",
+            "description": "Push a ticket-owned local lead/<job> candidate commit chain (expected_base_sha..expected_sha) bound to ticket_id and positive expected_epoch via the host's controlled native Git transport after re-running the trusted privacy scan and ownership/policy checks. Create-only: never force-pushes, updates existing branches, modifies main, or approves merge. Exact-SHA repeats reconcile or return already_published.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["ticket_id", "lead_branch", "expected_sha", "expected_base_sha", "expected_epoch"],
+                "additionalProperties": false,
+                "properties": {
+                    "ticket_id": { "type": "string", "description": "Active Ticket ID." },
+                    "lead_branch": { "type": "string", "description": "Short local lead/<job> branch name (no refs/heads/ prefix or refspec syntax)." },
+                    "expected_sha": { "type": "string", "description": "Expected 40-character lowercase hex candidate head commit SHA." },
+                    "expected_base_sha": { "type": "string", "description": "Expected 40-character lowercase hex baseline main commit SHA." },
+                    "expected_epoch": { "type": "integer", "minimum": 1, "description": "Expected positive project control epoch." }
+                }
+            }
         }
     ]);
     let arr = tools.as_array_mut().expect("tool array");
@@ -604,6 +626,7 @@ pub(crate) fn dispatch_tool_with_cancel(
         "set_control_mode" => tool_set_control_mode(config, args, cancel),
         "preview_delivery" => tool_preview_delivery(config, args, cancel),
         "run_privacy_scan" => tool_run_privacy_scan(config, args, cancel),
+        "push_branch" => tool_push_branch(config, args, cancel),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -747,6 +770,48 @@ fn tool_run_privacy_scan(
         &config.state_dir,
         "POST",
         &format!("/api/tickets/{ticket_id}/delivery-privacy"),
+        Some(&body),
+        Some(cancel),
+    )
+}
+
+fn tool_push_branch(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    require_allowed_args(
+        args,
+        "push_branch",
+        &[
+            "ticket_id",
+            "lead_branch",
+            "expected_sha",
+            "expected_base_sha",
+            "expected_epoch",
+        ],
+    )?;
+    let ticket_id = required_id(args, "ticket_id")?;
+    let lead_branch = required_str(args, "lead_branch")?;
+    polyclave_hub::pr_gate::candidate_push::validate_lead_branch(lead_branch)
+        .map_err(str::to_owned)?;
+    let expected_sha = required_lower_sha1(args, "expected_sha")?;
+    let expected_base_sha = required_lower_sha1(args, "expected_base_sha")?;
+    if expected_sha == expected_base_sha {
+        return Err("expected_sha must differ from expected_base_sha (empty range)".to_owned());
+    }
+    let expected_epoch = required_positive_i64(args, "expected_epoch")?;
+    let body = json!({
+        "lead_branch": lead_branch,
+        "expected_sha": expected_sha,
+        "expected_base_sha": expected_base_sha,
+        "expected_epoch": expected_epoch,
+    });
+    daemon_request_with_cancel(
+        config.port,
+        &config.state_dir,
+        "POST",
+        &format!("/api/tickets/{ticket_id}/delivery-push"),
         Some(&body),
         Some(cancel),
     )

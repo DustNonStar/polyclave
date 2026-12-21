@@ -74,6 +74,8 @@ mod tools;
 pub use delivery_privacy::DeliveryPrivacyError;
 #[cfg(test)]
 use delivery_privacy::{bundled_scanner_version, DeliveryPrivacyStatus};
+#[cfg(test)]
+pub(crate) use delivery_push::test_support as delivery_push_test_support;
 pub use delivery_push::CallerAuthority;
 pub use http::{mesh_router, router};
 #[cfg(test)]

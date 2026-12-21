@@ -1442,3 +1442,346 @@ impl Hub {
         .map_err(|_| DeliveryPushError::Internal)?
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::super::{run_clean_git, run_read_only_git};
+    use polyclave_hub::{
+        pr_gate::candidate_push::{
+            BeforeSendCheck, CandidatePushError, CandidatePushErrorKind, CandidatePushOutcome,
+            CandidatePushRequest, CandidatePushStatus, CandidatePusher, CandidateRemoteTips,
+        },
+        publish_origin::PublishTarget,
+        scm::BoxFuture,
+    };
+    use std::{
+        collections::HashMap,
+        path::{Path as FsPath, PathBuf},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+    };
+    use tokio::sync::Notify;
+
+    pub(crate) struct PreflightBarrier {
+        pub(crate) entered: Arc<Notify>,
+        pub(crate) release: Arc<Notify>,
+        armed: AtomicBool,
+    }
+
+    impl PreflightBarrier {
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                armed: AtomicBool::new(true),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct IsolatedBareRemotePusher {
+        remotes: Mutex<HashMap<String, PathBuf>>,
+        barriers: Mutex<HashMap<String, Arc<PreflightBarrier>>>,
+        pub(crate) ls_remote_calls: AtomicUsize,
+        pub(crate) push_calls: AtomicUsize,
+        pub(crate) before_send_calls: AtomicUsize,
+        pub(crate) active_calls: AtomicUsize,
+        pub(crate) max_active_calls: AtomicUsize,
+        pub(crate) lost_ack: AtomicBool,
+        pub(crate) forced_error: Mutex<Option<CandidatePushError>>,
+        pub(crate) forced_outcome: Mutex<Option<CandidatePushOutcome>>,
+    }
+
+    impl IsolatedBareRemotePusher {
+        pub(crate) fn register_remote(&self, slug: &str, bare_path: PathBuf) {
+            self.remotes
+                .lock()
+                .unwrap()
+                .insert(slug.to_ascii_lowercase(), bare_path);
+        }
+
+        pub(crate) fn set_barrier(&self, slug: &str, barrier: Arc<PreflightBarrier>) {
+            self.barriers
+                .lock()
+                .unwrap()
+                .insert(slug.to_ascii_lowercase(), barrier);
+        }
+
+        fn remote_path(&self, target: &PublishTarget) -> PathBuf {
+            self.remotes
+                .lock()
+                .unwrap()
+                .get(&target.repo_slug().to_ascii_lowercase())
+                .cloned()
+                .expect("test bare remote registered")
+        }
+
+        fn bump_active(&self) -> ActiveCallGuard<'_> {
+            let cur = self.active_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut max = self.max_active_calls.load(Ordering::SeqCst);
+            while cur > max {
+                match self.max_active_calls.compare_exchange_weak(
+                    max,
+                    cur,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(seen) => max = seen,
+                }
+            }
+            ActiveCallGuard(&self.active_calls)
+        }
+
+        fn read_tips_sync(
+            &self,
+            remote: &FsPath,
+            dest_ref: &str,
+        ) -> Result<CandidateRemoteTips, CandidatePushError> {
+            self.ls_remote_calls.fetch_add(1, Ordering::SeqCst);
+            let out = run_read_only_git(
+                remote,
+                &[
+                    "ls-remote",
+                    "--refs",
+                    "--",
+                    remote.to_str().unwrap(),
+                    "refs/heads/main",
+                    dest_ref,
+                ],
+            )
+            .map_err(|_| CandidatePushError {
+                kind: CandidatePushErrorKind::TransportUnavailable,
+                reason: "could not read remote refs",
+                push_attempted: false,
+                observed_tips: None,
+            })?;
+            if !out.status.success() {
+                return Err(CandidatePushError {
+                    kind: CandidatePushErrorKind::TransportUnavailable,
+                    reason: "could not read remote refs",
+                    push_attempted: false,
+                    observed_tips: None,
+                });
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut main_sha = None;
+            let mut candidate_sha = None;
+            for line in text.lines() {
+                if let Some((oid, name)) = line.split_once('\t') {
+                    if name == "refs/heads/main" {
+                        main_sha = Some(oid.to_owned());
+                    } else if name == dest_ref {
+                        candidate_sha = Some(oid.to_owned());
+                    }
+                }
+            }
+            Ok(CandidateRemoteTips {
+                main_sha,
+                candidate_sha,
+            })
+        }
+    }
+
+    struct ActiveCallGuard<'a>(&'a AtomicUsize);
+    impl Drop for ActiveCallGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl CandidatePusher for IsolatedBareRemotePusher {
+        fn read_remote_tips<'a>(
+            &'a self,
+            target: &'a PublishTarget,
+            _repo_path: &'a FsPath,
+            lead_branch: &'a str,
+        ) -> BoxFuture<'a, Result<CandidateRemoteTips, CandidatePushError>> {
+            let remote = self.remote_path(target);
+            let dest_ref = format!("refs/heads/{lead_branch}");
+            Box::pin(async move { self.read_tips_sync(&remote, &dest_ref) })
+        }
+
+        fn push_candidate<'a>(
+            &'a self,
+            req: CandidatePushRequest,
+        ) -> BoxFuture<'a, Result<CandidatePushOutcome, CandidatePushError>> {
+            self.push_candidate_guarded(req, Arc::new(|| Ok(())))
+        }
+
+        fn push_candidate_guarded<'a>(
+            &'a self,
+            req: CandidatePushRequest,
+            before_send: BeforeSendCheck,
+        ) -> BoxFuture<'a, Result<CandidatePushOutcome, CandidatePushError>> {
+            Box::pin(async move {
+                let _active = self.bump_active();
+                if let Some(err) = self.forced_error.lock().unwrap().take() {
+                    return Err(err);
+                }
+                if let Some(outcome) = self.forced_outcome.lock().unwrap().take() {
+                    return Ok(outcome);
+                }
+
+                let remote = self.remote_path(&req.target);
+                let dest_ref = format!("refs/heads/{}", req.lead_branch);
+                let preflight = self.read_tips_sync(&remote, &dest_ref)?;
+                match preflight.main_sha.as_deref() {
+                    None => {
+                        return Err(CandidatePushError {
+                            kind: CandidatePushErrorKind::BaselineMissing,
+                            reason: "remote main branch does not exist",
+                            push_attempted: false,
+                            observed_tips: Some(preflight),
+                        });
+                    }
+                    Some(m) if m != req.expected_base_sha => {
+                        return Err(CandidatePushError {
+                            kind: CandidatePushErrorKind::BaselineMismatch,
+                            reason: "remote main branch does not match expected baseline",
+                            push_attempted: false,
+                            observed_tips: Some(preflight),
+                        });
+                    }
+                    Some(_) => {}
+                }
+                if let Some(existing) = preflight.candidate_sha.as_deref() {
+                    if existing != req.expected_sha {
+                        return Err(CandidatePushError {
+                            kind: CandidatePushErrorKind::CandidateConflict,
+                            reason: "remote candidate branch already exists at a different commit",
+                            push_attempted: false,
+                            observed_tips: Some(preflight),
+                        });
+                    }
+                }
+
+                // Deterministic slow-preflight pause point (after ls-remote, before
+                // AlreadyPublished return or git push).
+                let barrier = self
+                    .barriers
+                    .lock()
+                    .unwrap()
+                    .get(&req.target.repo_slug().to_ascii_lowercase())
+                    .cloned();
+                if let Some(barrier) = barrier {
+                    if barrier.armed.swap(false, Ordering::SeqCst) {
+                        let wait_release = barrier.release.notified();
+                        barrier.entered.notify_waiters();
+                        wait_release.await;
+                    }
+                }
+
+                self.before_send_calls.fetch_add(1, Ordering::SeqCst);
+                before_send().map_err(|mut err| {
+                    err.push_attempted = false;
+                    err
+                })?;
+
+                if preflight.candidate_sha.as_deref() == Some(req.expected_sha.as_str()) {
+                    return Ok(CandidatePushOutcome {
+                        status: CandidatePushStatus::AlreadyPublished,
+                        repo_slug: req.target.repo_slug().to_owned(),
+                        lead_branch: req.lead_branch,
+                        candidate_ref: dest_ref,
+                        remote_main_sha: req.expected_base_sha,
+                        remote_candidate_sha: req.expected_sha,
+                        push_attempted: false,
+                    });
+                }
+
+                self.push_calls.fetch_add(1, Ordering::SeqCst);
+                let refspec = format!("{}:{dest_ref}", req.expected_sha);
+                let out = run_clean_git(
+                    &req.repo_path,
+                    &[
+                        "push",
+                        "--porcelain",
+                        "--no-follow-tags",
+                        "--recurse-submodules=no",
+                        "--",
+                        remote.to_str().unwrap(),
+                        &refspec,
+                    ],
+                )
+                .map_err(|_| CandidatePushError {
+                    kind: CandidatePushErrorKind::AmbiguousTransport,
+                    reason: "push command failed",
+                    push_attempted: true,
+                    observed_tips: None,
+                })?;
+                let lost_ack = self.lost_ack.swap(false, Ordering::SeqCst);
+                let observed = self.read_tips_sync(&remote, &dest_ref)?;
+                if observed.main_sha.as_deref() == Some(req.expected_base_sha.as_str())
+                    && observed.candidate_sha.as_deref() == Some(req.expected_sha.as_str())
+                {
+                    let status = if out.status.success() && !lost_ack {
+                        CandidatePushStatus::Pushed
+                    } else {
+                        CandidatePushStatus::Reconciled
+                    };
+                    return Ok(CandidatePushOutcome {
+                        status,
+                        repo_slug: req.target.repo_slug().to_owned(),
+                        lead_branch: req.lead_branch,
+                        candidate_ref: dest_ref,
+                        remote_main_sha: req.expected_base_sha,
+                        remote_candidate_sha: req.expected_sha,
+                        push_attempted: true,
+                    });
+                }
+                Err(CandidatePushError {
+                    kind: CandidatePushErrorKind::PostPushMismatch,
+                    reason: "remote read-back did not confirm pushed candidate",
+                    push_attempted: true,
+                    observed_tips: Some(observed),
+                })
+            })
+        }
+    }
+
+    pub(crate) fn init_bare_remote(
+        base_dir: &FsPath,
+        name: &str,
+        repo: &FsPath,
+        base_sha: &str,
+    ) -> PathBuf {
+        let bare = base_dir.join(name);
+        std::fs::create_dir_all(&bare).unwrap();
+        let init = run_clean_git(&bare, &["init", "--bare", "--initial-branch=main"]).unwrap();
+        assert!(
+            init.status.success(),
+            "git init --bare failed in {}: {}",
+            bare.display(),
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let push = run_clean_git(
+            repo,
+            &[
+                "push",
+                bare.to_str().unwrap(),
+                &format!("{base_sha}:refs/heads/main"),
+            ],
+        )
+        .unwrap();
+        assert!(
+            push.status.success(),
+            "git push main to bare remote failed: {}",
+            String::from_utf8_lossy(&push.stderr)
+        );
+        bare
+    }
+
+    pub(crate) fn remote_tip(bare: &FsPath, full_ref: &str) -> Option<String> {
+        let out = run_read_only_git(bare, &["show-ref", "--verify", full_ref]).unwrap();
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .map(str::to_owned)
+    }
+}
