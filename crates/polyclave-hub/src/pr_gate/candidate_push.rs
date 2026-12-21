@@ -41,6 +41,44 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 256 * 1024;
 
 const MAX_LEAD_BRANCH_BYTES: usize = 200;
 const SCRATCH_DIR_ATTEMPTS: usize = 16;
+const PRE_PUSH_EXPECTED_REF_ENV: &str = "POLYCLAVE_CANDIDATE_EXPECTED_REF";
+const PRE_PUSH_EXPECTED_OID_ENV: &str = "POLYCLAVE_CANDIDATE_EXPECTED_OID";
+const PRE_PUSH_MARKER_ENV: &str = "POLYCLAVE_CANDIDATE_HOOK_MARKER";
+// Constant POSIX sh hook (builtins only, LF endings, no interpolated input).
+// Allows only a single exact create-only update to the expected lead ref with
+// an all-zero advertised remote old OID; fails closed on every anomaly.
+const CREATE_ONLY_PRE_PUSH_HOOK: &str = "\
+#!/bin/sh
+set -eu
+zero_oid='0000000000000000000000000000000000000000'
+expected_ref=\"${POLYCLAVE_CANDIDATE_EXPECTED_REF:-}\"
+expected_oid=\"${POLYCLAVE_CANDIDATE_EXPECTED_OID:-}\"
+marker=\"${POLYCLAVE_CANDIDATE_HOOK_MARKER:-}\"
+[ -n \"$expected_ref\" ] || exit 1
+[ \"${#expected_oid}\" -eq 40 ] || exit 1
+[ \"$expected_oid\" != \"$zero_oid\" ] || exit 1
+case \"$expected_oid\" in
+  *[!0-9a-f]*) exit 1 ;;
+esac
+case \"$expected_ref\" in
+  refs/heads/lead/?*) ;;
+  *) exit 1 ;;
+esac
+[ -n \"$marker\" ] || exit 1
+expected_line=\"$expected_oid $expected_oid $expected_ref $zero_oid\"
+count=0
+line=''
+while IFS= read -r line; do
+  [ \"$line\" = \"$expected_line\" ] || exit 1
+  count=$((count + 1))
+  [ \"$count\" -eq 1 ] || exit 1
+done
+[ -z \"$line\" ] || exit 1
+[ \"$count\" -eq 1 ] || exit 1
+[ ! -e \"$marker\" ] || exit 1
+echo allow > \"$marker\" || exit 1
+exit 0
+";
 
 static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -463,6 +501,7 @@ impl CandidateGitPusher {
             ));
         }
 
+        let (marker_path, marker_arg) = scratch.next_hook_marker()?;
         let push_result = run_native_push(
             &git_exe,
             &git_dir,
@@ -473,6 +512,8 @@ impl CandidateGitPusher {
             &url,
             &req.expected_sha,
             &dest_ref,
+            &marker_path,
+            &marker_arg,
             self.timeout,
             self.max_output_bytes,
         );
@@ -564,7 +605,8 @@ impl CandidatePusher for CandidateGitPusher {
 
 struct ScratchDir {
     root: PathBuf,
-    empty_hooks: PathBuf,
+    empty_hooks_arg: String,
+    push_hooks_arg: String,
     home: PathBuf,
     tmp: PathBuf,
     bare: PathBuf,
@@ -592,17 +634,25 @@ impl ScratchDir {
                 Err(_) => break,
             }
         }
-        let Some(root) = root else {
+        let Some(raw_root) = root else {
             return Err(CandidatePushError::preflight(
                 CandidatePushErrorKind::TransportUnavailable,
                 "could not create private scratch directory",
             ));
         };
+        let root = canonical_real_path(&raw_root).map_err(|_| {
+            let _ = fs::remove_dir_all(&raw_root);
+            CandidatePushError::preflight(
+                CandidatePushErrorKind::TransportUnavailable,
+                "could not canonicalize private scratch directory",
+            )
+        })?;
         let empty_hooks = root.join("empty-hooks");
+        let push_hooks = root.join("push-hooks");
         let home = root.join("home");
         let tmp = root.join("tmp");
         let bare = root.join("bare");
-        for dir in [&empty_hooks, &home, &tmp, &bare] {
+        for dir in [&empty_hooks, &push_hooks, &home, &tmp, &bare] {
             if create_private_dir(dir).is_err() {
                 let _ = fs::remove_dir_all(&root);
                 return Err(CandidatePushError::preflight(
@@ -611,9 +661,31 @@ impl ScratchDir {
                 ));
             }
         }
+        let empty_hooks_arg = match git_path_arg(&empty_hooks) {
+            Ok(arg) => arg,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&root);
+                return Err(err);
+            }
+        };
+        let push_hooks_arg = match git_path_arg(&push_hooks) {
+            Ok(arg) => arg,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&root);
+                return Err(err);
+            }
+        };
+        if write_pre_push_hook(&push_hooks.join("pre-push")).is_err() {
+            let _ = fs::remove_dir_all(&root);
+            return Err(CandidatePushError::preflight(
+                CandidatePushErrorKind::TransportUnavailable,
+                "could not install private create-only pre-push hook",
+            ));
+        }
         Ok(Self {
             root,
-            empty_hooks,
+            empty_hooks_arg,
+            push_hooks_arg,
             home,
             tmp,
             bare,
@@ -632,6 +704,70 @@ impl ScratchDir {
         })?;
         Ok(dir)
     }
+
+    fn next_hook_marker(&self) -> std::result::Result<(PathBuf, String), CandidatePushError> {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let path = self.root.join(format!("pre-push-allowed-{n}"));
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(CandidatePushError::preflight(
+                    CandidatePushErrorKind::TransportUnavailable,
+                    "private hook marker path already exists",
+                ));
+            }
+        }
+        let arg = git_path_arg(&path)?;
+        Ok((path, arg))
+    }
+}
+
+fn git_path_arg(path: &Path) -> std::result::Result<String, CandidatePushError> {
+    if !path.is_absolute() {
+        return Err(CandidatePushError::preflight(
+            CandidatePushErrorKind::TransportUnavailable,
+            "private scratch path must be absolute",
+        ));
+    }
+    let raw = path.to_str().ok_or_else(|| {
+        CandidatePushError::preflight(
+            CandidatePushErrorKind::TransportUnavailable,
+            "private scratch path is not valid UTF-8",
+        )
+    })?;
+    normalize_git_path_str(raw)
+}
+
+fn normalize_git_path_str(raw: &str) -> std::result::Result<String, CandidatePushError> {
+    if raw.is_empty() || raw.contains(['\n', '\r', '\0']) {
+        return Err(CandidatePushError::preflight(
+            CandidatePushErrorKind::TransportUnavailable,
+            "private scratch path cannot be passed safely",
+        ));
+    }
+    Ok(raw.replace('\\', "/"))
+}
+
+#[cfg(unix)]
+fn write_pre_push_hook(path: &Path) -> io::Result<()> {
+    use std::{
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(path)?;
+    file.write_all(CREATE_ONLY_PRE_PUSH_HOOK.as_bytes())?;
+    // Apply 0o700 on the open fd so a restrictive umask cannot drop +x.
+    file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    file.sync_all()
+}
+
+#[cfg(not(unix))]
+fn write_pre_push_hook(path: &Path) -> io::Result<()> {
+    polyclave_os::write_private_file(path, CREATE_ONLY_PRE_PUSH_HOOK.as_bytes())
 }
 
 impl Drop for ScratchDir {
@@ -721,6 +857,7 @@ fn build_sanitized_git(
     git_dir: &Path,
     cwd_repo: &Path,
     scratch: &ScratchDir,
+    hooks_dir: &str,
     remote_auth: Option<(&str, &SecretToken)>,
 ) -> Command {
     let mut cmd = clean_git(git_exe, cwd_repo);
@@ -755,10 +892,7 @@ fn build_sanitized_git(
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
-        .args([
-            "-c",
-            &format!("core.hooksPath={}", scratch.empty_hooks.display()),
-        ])
+        .args(["-c", &format!("core.hooksPath={hooks_dir}")])
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -884,7 +1018,14 @@ fn prepare_isolated_bare_repo(
     scratch: &ScratchDir,
     pusher: &CandidateGitPusher,
 ) -> std::result::Result<PathBuf, CandidatePushError> {
-    let mut cmd = build_sanitized_git(git_exe, git_dir, repo_canon, scratch, None);
+    let mut cmd = build_sanitized_git(
+        git_exe,
+        git_dir,
+        repo_canon,
+        scratch,
+        &scratch.empty_hooks_arg,
+        None,
+    );
     cmd.args(["rev-parse", "--git-common-dir"]);
     let out = run_git_bounded(cmd, scratch, pusher.timeout, pusher.max_output_bytes)?;
     if !out.status.success() {
@@ -982,7 +1123,14 @@ fn check_ref_format(
     full_ref: &str,
     pusher: &CandidateGitPusher,
 ) -> std::result::Result<(), CandidatePushError> {
-    let mut cmd = build_sanitized_git(git_exe, git_dir, bare, scratch, None);
+    let mut cmd = build_sanitized_git(
+        git_exe,
+        git_dir,
+        bare,
+        scratch,
+        &scratch.empty_hooks_arg,
+        None,
+    );
     cmd.args(["check-ref-format", full_ref]);
     let out = run_git_bounded(cmd, scratch, pusher.timeout, pusher.max_output_bytes)?;
     if !out.status.success() {
@@ -1007,7 +1155,14 @@ fn verify_local_commit_and_ancestry(
         (base_sha, "expected baseline commit does not exist locally"),
         (head_sha, "expected candidate commit does not exist locally"),
     ] {
-        let mut cmd = build_sanitized_git(git_exe, git_dir, bare, scratch, None);
+        let mut cmd = build_sanitized_git(
+            git_exe,
+            git_dir,
+            bare,
+            scratch,
+            &scratch.empty_hooks_arg,
+            None,
+        );
         cmd.args(["cat-file", "-t", oid]);
         let out = run_git_bounded(cmd, scratch, pusher.timeout, pusher.max_output_bytes)?;
         if !out.status.success() || out.stdout.trim_ascii() != b"commit" {
@@ -1017,7 +1172,14 @@ fn verify_local_commit_and_ancestry(
             ));
         }
     }
-    let mut cmd = build_sanitized_git(git_exe, git_dir, bare, scratch, None);
+    let mut cmd = build_sanitized_git(
+        git_exe,
+        git_dir,
+        bare,
+        scratch,
+        &scratch.empty_hooks_arg,
+        None,
+    );
     cmd.args(["merge-base", "--is-ancestor", base_sha, head_sha]);
     let out = run_git_bounded(cmd, scratch, pusher.timeout, pusher.max_output_bytes)?;
     match out.status.code() {
@@ -1046,7 +1208,14 @@ fn read_remote_tips_in_bare(
     timeout: Duration,
     max_output_bytes: u64,
 ) -> std::result::Result<CandidateRemoteTips, CandidatePushError> {
-    let mut cmd = build_sanitized_git(git_exe, git_dir, bare, scratch, Some((protocol, token)));
+    let mut cmd = build_sanitized_git(
+        git_exe,
+        git_dir,
+        bare,
+        scratch,
+        &scratch.empty_hooks_arg,
+        Some((protocol, token)),
+    );
     cmd.args(["ls-remote", "--refs", "--", url, REMOTE_MAIN_REF, dest_ref]);
     let out = run_git_bounded(cmd, scratch, timeout, max_output_bytes)?;
     if !out.status.success() {
@@ -1111,12 +1280,32 @@ fn parse_ls_remote_tips(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HookConfirmation {
+    Allowed,
+    NotAllowed,
+}
+
 enum PushAttempt {
     Exited {
         success: bool,
         porcelain: PorcelainOutcome,
+        hook: HookConfirmation,
     },
     Failed,
+}
+
+fn read_hook_confirmation(marker_path: &Path) -> HookConfirmation {
+    let is_regular_file = fs::symlink_metadata(marker_path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false);
+    if !is_regular_file {
+        return HookConfirmation::NotAllowed;
+    }
+    match fs::read(marker_path) {
+        Ok(bytes) if bytes.trim_ascii() == b"allow" => HookConfirmation::Allowed,
+        _ => HookConfirmation::NotAllowed,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1130,25 +1319,40 @@ fn run_native_push(
     url: &str,
     expected_sha: &str,
     dest_ref: &str,
+    marker_path: &Path,
+    marker_arg: &str,
     timeout: Duration,
     max_output_bytes: u64,
 ) -> PushAttempt {
-    let mut cmd = build_sanitized_git(git_exe, git_dir, bare, scratch, Some((protocol, token)));
+    let mut cmd = build_sanitized_git(
+        git_exe,
+        git_dir,
+        bare,
+        scratch,
+        &scratch.push_hooks_arg,
+        Some((protocol, token)),
+    );
+    cmd.env(PRE_PUSH_EXPECTED_REF_ENV, dest_ref)
+        .env(PRE_PUSH_EXPECTED_OID_ENV, expected_sha)
+        .env(PRE_PUSH_MARKER_ENV, marker_arg);
     let refspec = format!("{expected_sha}:{dest_ref}");
     cmd.args([
         "push",
         "--porcelain",
-        "--no-verify",
         "--no-follow-tags",
         "--recurse-submodules=no",
         "--",
         url,
         &refspec,
     ]);
-    match run_git_bounded(cmd, scratch, timeout, max_output_bytes) {
+    let res = run_git_bounded(cmd, scratch, timeout, max_output_bytes);
+    let hook = read_hook_confirmation(marker_path);
+    let _ = fs::remove_file(marker_path);
+    match res {
         Ok(out) => PushAttempt::Exited {
             success: out.status.success(),
             porcelain: parse_push_porcelain(&out.stdout, expected_sha, dest_ref),
+            hook,
         },
         Err(_) => PushAttempt::Failed,
     }
@@ -1174,6 +1378,35 @@ fn classify_post_push(
         ));
     }
 
+    if matches!(
+        push_attempt,
+        PushAttempt::Exited {
+            porcelain: PorcelainOutcome::FastForward,
+            ..
+        }
+    ) {
+        return Err(CandidatePushError::after_push(
+            CandidatePushErrorKind::ProtocolError,
+            "push reported a fast-forward update instead of create-only",
+            Some(observed),
+        ));
+    }
+
+    if matches!(
+        push_attempt,
+        PushAttempt::Exited {
+            porcelain: PorcelainOutcome::NewBranch,
+            hook: HookConfirmation::NotAllowed,
+            ..
+        }
+    ) {
+        return Err(CandidatePushError::after_push(
+            CandidatePushErrorKind::ProtocolError,
+            "create-only pre-push hook did not confirm execution",
+            Some(observed),
+        ));
+    }
+
     if observed.main_sha.as_deref() == Some(req.expected_base_sha.as_str())
         && observed.candidate_sha.as_deref() == Some(req.expected_sha.as_str())
     {
@@ -1181,6 +1414,7 @@ fn classify_post_push(
             PushAttempt::Exited {
                 success: true,
                 porcelain: PorcelainOutcome::NewBranch,
+                hook: HookConfirmation::Allowed,
             } => CandidatePushStatus::Pushed,
             _ => CandidatePushStatus::Reconciled,
         };
@@ -1229,6 +1463,7 @@ fn classify_post_push(
         PushAttempt::Exited {
             success: false,
             porcelain: PorcelainOutcome::Rejected,
+            ..
         } => Err(CandidatePushError::after_push(
             CandidatePushErrorKind::PushRejected,
             "remote rejected candidate push",
@@ -1828,6 +2063,7 @@ mod tests {
                     "[--force]",
                     "[-f]",
                     "[--force-with-lease",
+                    "[--no-verify]",
                     "[--tags]",
                     "[--follow-tags]",
                     "[origin]",
@@ -1837,7 +2073,6 @@ mod tests {
                 }
                 for required in [
                     "[--porcelain]",
-                    "[--no-verify]",
                     "[--no-follow-tags]",
                     "[--recurse-submodules=no]",
                     "[--]",
@@ -1845,6 +2080,25 @@ mod tests {
                 ] {
                     assert!(call.contains(required), "missing {required} in {call}");
                 }
+                let hooks_prefix = "[core.hooksPath=";
+                let hooks_start = call
+                    .find(hooks_prefix)
+                    .unwrap_or_else(|| panic!("missing core.hooksPath in {call}"))
+                    + hooks_prefix.len();
+                let hooks_rest = &call[hooks_start..];
+                let hooks_end = hooks_rest
+                    .find(']')
+                    .unwrap_or_else(|| panic!("unterminated core.hooksPath in {call}"));
+                let hooks_path = Path::new(&hooks_rest[..hooks_end]);
+                assert!(hooks_path.is_absolute(), "non-absolute hooksPath: {call}");
+                assert!(
+                    !hooks_path.starts_with(&fix.repo),
+                    "hooksPath must not point inside source repo: {call}"
+                );
+                assert!(
+                    !hooks_path.starts_with(&hook_dir),
+                    "hooksPath must not point at project hooks: {call}"
+                );
             }
         }
         assert!(saw_push, "{argv}");
@@ -2160,7 +2414,7 @@ mod tests {
             })
         );
 
-        // Case G: ancestor created between preflight and push fast-forwards under non-force push -> Reconciled (not Pushed).
+        // Case G: ancestor created between preflight and push must NOT be fast-forwarded -> CandidateConflict, remote stays at c1.
         let fix_g = setup_fixture();
         let wrapper_ff_race = fix_g._dir.path().join("git-ff-race");
         write_exec(
@@ -2176,14 +2430,111 @@ mod tests {
         let pusher_g = CandidateGitPusher::with_local_base(&fix_g.github)
             .with_git_binary(wrapper_ff_race)
             .with_token(SENTINEL_TOKEN);
-        let ff_outcome = pusher_g
+        let ff_err = pusher_g
             .push_candidate(req(&fix_g, "lead/job", &fix_g.c2_sha, &fix_g.base_sha))
             .await
+            .unwrap_err();
+        assert_eq!(ff_err.kind, CandidatePushErrorKind::CandidateConflict);
+        assert!(ff_err.push_attempted);
+        assert_eq!(
+            ff_err.observed_tips,
+            Some(CandidateRemoteTips {
+                main_sha: Some(fix_g.base_sha.clone()),
+                candidate_sha: Some(fix_g.c1_sha.clone()),
+            })
+        );
+        assert_eq!(
+            git_ok(&fix_g.remote, &["rev-parse", "refs/heads/lead/job"]),
+            fix_g.c1_sha
+        );
+        assert_eq!(
+            remote_refs(&fix_g.remote),
+            vec![
+                ("refs/heads/lead/job".to_owned(), fix_g.c1_sha.clone()),
+                ("refs/heads/main".to_owned(), fix_g.base_sha.clone()),
+            ]
+        );
+
+        // Case I: same SHA created between preflight and push still recovers as Reconciled without rewriting.
+        let fix_i = setup_fixture();
+        let argv_i = fix_i._dir.path().join("argv-same-sha.log");
+        let wrapper_same_sha = fix_i._dir.path().join("git-same-sha-race");
+        write_exec(
+            &wrapper_same_sha,
+            &format!(
+                "#!/bin/sh\nprintf 'ARGV:' >> '{argv}'\nfor a in \"$@\"; do printf ' [%s]' \"$a\" >> '{argv}'; done\nprintf '\\n' >> '{argv}'\nfor a in \"$@\"; do\n  if [ \"$a\" = push ]; then\n    '{git}' -C '{repo}' push '{remote}' '{same}:refs/heads/lead/job' >/dev/null 2>&1\n    break\n  fi\ndone\n'{git}' \"$@\"\n",
+                argv = argv_i.display(),
+                git = real_git().display(),
+                repo = fix_i.repo.display(),
+                remote = fix_i.remote.display(),
+                same = fix_i.c2_sha,
+            ),
+        );
+        let pusher_i = CandidateGitPusher::with_local_base(&fix_i.github)
+            .with_git_binary(wrapper_same_sha)
+            .with_token(SENTINEL_TOKEN);
+        let same_outcome = pusher_i
+            .push_candidate(req(&fix_i, "lead/job", &fix_i.c2_sha, &fix_i.base_sha))
+            .await
             .unwrap();
-        assert_eq!(ff_outcome.status, CandidatePushStatus::Reconciled);
-        assert!(ff_outcome.push_attempted);
-        assert_eq!(ff_outcome.remote_main_sha, fix_g.base_sha);
-        assert_eq!(ff_outcome.remote_candidate_sha, fix_g.c2_sha);
+        assert_eq!(same_outcome.status, CandidatePushStatus::Reconciled);
+        assert!(same_outcome.push_attempted);
+        assert_eq!(same_outcome.remote_main_sha, fix_i.base_sha);
+        assert_eq!(same_outcome.remote_candidate_sha, fix_i.c2_sha);
+        assert_eq!(
+            git_ok(&fix_i.remote, &["rev-parse", "refs/heads/lead/job"]),
+            fix_i.c2_sha
+        );
+        let pushes_i = count_subcommand(&argv_i, "push");
+        let repeat_i = pusher_i
+            .push_candidate(req(&fix_i, "lead/job", &fix_i.c2_sha, &fix_i.base_sha))
+            .await
+            .unwrap();
+        assert_eq!(repeat_i.status, CandidatePushStatus::AlreadyPublished);
+        assert!(!repeat_i.push_attempted);
+        assert_eq!(count_subcommand(&argv_i, "push"), pushes_i);
+
+        // Case J: ancestor created after pre-push advertisement (before receive-pack ref lock)
+        // is rejected by receive-pack compare-and-swap -> CandidateConflict, remote stays at c1.
+        let fix_j = setup_fixture();
+        // Seed c1 objects into the disposable bare remote on a separate fixture ref.
+        git_ok(
+            &fix_j.repo,
+            &[
+                "push",
+                fix_j.remote.to_str().unwrap(),
+                &format!("{}:refs/heads/fixture-seed", fix_j.c1_sha),
+            ],
+        );
+        fs::create_dir_all(fix_j.remote.join("hooks")).unwrap();
+        write_exec(
+            &fix_j.remote.join("hooks/pre-receive"),
+            &format!(
+                "#!/bin/sh\nunset GIT_QUARANTINE_PATH\n'{git}' -C '{remote}' update-ref refs/heads/lead/job '{ancestor}' 0000000000000000000000000000000000000000\nexit 0\n",
+                git = real_git().display(),
+                remote = fix_j.remote.display(),
+                ancestor = fix_j.c1_sha,
+            ),
+        );
+        let pusher_j =
+            CandidateGitPusher::with_local_base(&fix_j.github).with_token(SENTINEL_TOKEN);
+        let cas_err = pusher_j
+            .push_candidate(req(&fix_j, "lead/job", &fix_j.c2_sha, &fix_j.base_sha))
+            .await
+            .unwrap_err();
+        assert_eq!(cas_err.kind, CandidatePushErrorKind::CandidateConflict);
+        assert!(cas_err.push_attempted);
+        assert_eq!(
+            cas_err.observed_tips,
+            Some(CandidateRemoteTips {
+                main_sha: Some(fix_j.base_sha.clone()),
+                candidate_sha: Some(fix_j.c1_sha.clone()),
+            })
+        );
+        assert_eq!(
+            git_ok(&fix_j.remote, &["rev-parse", "refs/heads/lead/job"]),
+            fix_j.c1_sha
+        );
 
         // Case H: missing remote fails preflight with push_attempted=false and no token leak.
         let err = pusher_d
@@ -2324,5 +2675,199 @@ mod tests {
                 "{bad_out:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_only_pre_push_hook_fails_closed_and_detects_bypass() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        assert!(!CREATE_ONLY_PRE_PUSH_HOOK.contains('\r'));
+        assert_eq!(
+            normalize_git_path_str(r"C:\Temp\space dir\push-hooks").unwrap(),
+            "C:/Temp/space dir/push-hooks"
+        );
+        assert!(git_path_arg(Path::new("relative/hooks")).is_err());
+        for bad in ["", "/tmp/bad\npath", "/tmp/bad\rpath", "/tmp/bad\0path"] {
+            assert!(normalize_git_path_str(bad).is_err(), "{bad:?}");
+        }
+
+        let scratch = ScratchDir::create().unwrap();
+        let hook_path = scratch.root.join("push-hooks/pre-push");
+        assert!(hook_path.is_absolute());
+        assert_eq!(
+            fs::read(&hook_path).unwrap(),
+            CREATE_ONLY_PRE_PUSH_HOOK.as_bytes()
+        );
+        assert_eq!(
+            fs::metadata(&hook_path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let zero = "0".repeat(40);
+        let oid = "a".repeat(40);
+        let old_oid = "b".repeat(40);
+        let dest = "refs/heads/lead/job";
+        let empty_bin = scratch.root.join("empty-bin");
+        create_private_dir(&empty_bin).unwrap();
+
+        let run_hook = |ref_env: Option<&str>,
+                        oid_env: Option<&str>,
+                        marker_path: Option<&Path>,
+                        stdin_data: &str| {
+            let mut cmd = Command::new(&hook_path);
+            cmd.env_clear()
+                .env("PATH", &empty_bin)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(v) = ref_env {
+                cmd.env(PRE_PUSH_EXPECTED_REF_ENV, v);
+            }
+            if let Some(v) = oid_env {
+                cmd.env(PRE_PUSH_EXPECTED_OID_ENV, v);
+            }
+            if let Some(p) = marker_path {
+                cmd.env(PRE_PUSH_MARKER_ENV, p);
+            }
+            let mut child = cmd.spawn().expect("spawn pre-push hook");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(stdin_data.as_bytes())
+                .unwrap();
+            child.wait().expect("wait pre-push hook")
+        };
+
+        // Valid single create-only line with empty PATH succeeds and writes marker.
+        let valid_marker = scratch.root.join("valid-marker");
+        let valid_line = format!("{oid} {oid} {dest} {zero}\n");
+        assert!(run_hook(Some(dest), Some(&oid), Some(&valid_marker), &valid_line).success());
+        assert_eq!(
+            read_hook_confirmation(&valid_marker),
+            HookConfirmation::Allowed
+        );
+        // Pre-existing marker fails closed.
+        assert!(!run_hook(Some(dest), Some(&oid), Some(&valid_marker), &valid_line).success());
+
+        // Non-zero old OID, wrong ref/oid, extra/missing/CRLF/unterminated lines all fail closed.
+        for bad_stdin in [
+            String::new(),
+            format!("{oid} {oid} {dest} {old_oid}\n"),
+            format!("{oid} {oid} {dest} {oid}\n"),
+            format!("{oid} {oid} refs/heads/main {zero}\n"),
+            format!("{oid} {oid} refs/heads/lead/other {zero}\n"),
+            format!("{old_oid} {oid} {dest} {zero}\n"),
+            format!("{oid} {old_oid} {dest} {zero}\n"),
+            format!("{oid} {oid} {dest} {zero}"),
+            format!("{oid} {oid} {dest} {zero}\r\n"),
+            format!("{oid} {oid} {dest} {zero} \n"),
+            format!("{valid_line}{valid_line}"),
+            format!("{valid_line}extra\n"),
+        ] {
+            let marker = scratch.root.join("bad-stdin-marker");
+            assert!(
+                !run_hook(Some(dest), Some(&oid), Some(&marker), &bad_stdin).success(),
+                "expected hook rejection for {bad_stdin:?}"
+            );
+            assert!(
+                !marker.exists(),
+                "marker must not be written for {bad_stdin:?}"
+            );
+        }
+
+        // Missing or malformed env vars fail closed.
+        let bad_env_marker = scratch.root.join("bad-env-marker");
+        let upper_oid = "A".repeat(40);
+        for (r, o, m) in [
+            (None, Some(oid.as_str()), Some(bad_env_marker.as_path())),
+            (Some(dest), None, Some(bad_env_marker.as_path())),
+            (Some(dest), Some(oid.as_str()), None),
+            (
+                Some("refs/heads/main"),
+                Some(oid.as_str()),
+                Some(bad_env_marker.as_path()),
+            ),
+            (
+                Some("refs/heads/lead/"),
+                Some(oid.as_str()),
+                Some(bad_env_marker.as_path()),
+            ),
+            (
+                Some(dest),
+                Some(zero.as_str()),
+                Some(bad_env_marker.as_path()),
+            ),
+            (
+                Some(dest),
+                Some(upper_oid.as_str()),
+                Some(bad_env_marker.as_path()),
+            ),
+        ] {
+            assert!(
+                !run_hook(r, o, m, &valid_line).success(),
+                "expected hook rejection for env ({r:?}, {o:?})"
+            );
+            assert!(!bad_env_marker.exists());
+        }
+
+        // Simulated hook bypass (--no-verify injected by wrapper) fails closed on both new branch
+        // creation and fast-forward instead of reporting Pushed or Reconciled.
+        let fix = setup_fixture();
+        let wrapper_bypass = fix._dir.path().join("git-bypass");
+        write_exec(
+            &wrapper_bypass,
+            &format!(
+                "#!/bin/sh\nis_push=0\nfor a in \"$@\"; do\n  if [ \"$a\" = push ]; then is_push=1; break; fi\ndone\nif [ \"$is_push\" = 1 ]; then\n  count=$#\n  i=0\n  while [ $i -lt $count ]; do\n    arg=\"$1\"\n    shift\n    if [ \"$arg\" = push ]; then\n      set -- \"$@\" \"$arg\" --no-verify\n    else\n      set -- \"$@\" \"$arg\"\n    fi\n    i=$((i + 1))\n  done\nfi\nexec '{git}' \"$@\"\n",
+                git = real_git().display(),
+            ),
+        );
+        let bypass_pusher = CandidateGitPusher::with_local_base(&fix.github)
+            .with_git_binary(wrapper_bypass)
+            .with_token(SENTINEL_TOKEN);
+        let new_branch_err = bypass_pusher
+            .push_candidate(req(&fix, "lead/bypass-new", &fix.c2_sha, &fix.base_sha))
+            .await
+            .unwrap_err();
+        assert_eq!(new_branch_err.kind, CandidatePushErrorKind::ProtocolError);
+        assert!(new_branch_err.push_attempted);
+        assert_eq!(
+            new_branch_err.observed_tips,
+            Some(CandidateRemoteTips {
+                main_sha: Some(fix.base_sha.clone()),
+                candidate_sha: Some(fix.c2_sha.clone()),
+            })
+        );
+
+        let wrapper_ff_bypass = fix._dir.path().join("git-ff-bypass");
+        write_exec(
+            &wrapper_ff_bypass,
+            &format!(
+                "#!/bin/sh\nis_push=0\nfor a in \"$@\"; do\n  if [ \"$a\" = push ]; then is_push=1; break; fi\ndone\nif [ \"$is_push\" = 1 ]; then\n  '{git}' -C '{repo}' push '{remote}' '{ancestor}:refs/heads/lead/bypass-ff' >/dev/null 2>&1\n  count=$#\n  i=0\n  while [ $i -lt $count ]; do\n    arg=\"$1\"\n    shift\n    if [ \"$arg\" = push ]; then\n      set -- \"$@\" \"$arg\" --no-verify\n    else\n      set -- \"$@\" \"$arg\"\n    fi\n    i=$((i + 1))\n  done\nfi\nexec '{git}' \"$@\"\n",
+                git = real_git().display(),
+                repo = fix.repo.display(),
+                remote = fix.remote.display(),
+                ancestor = fix.c1_sha,
+            ),
+        );
+        let ff_bypass_pusher = CandidateGitPusher::with_local_base(&fix.github)
+            .with_git_binary(wrapper_ff_bypass)
+            .with_token(SENTINEL_TOKEN);
+        let ff_bypass_err = ff_bypass_pusher
+            .push_candidate(req(&fix, "lead/bypass-ff", &fix.c2_sha, &fix.base_sha))
+            .await
+            .unwrap_err();
+        assert_eq!(ff_bypass_err.kind, CandidatePushErrorKind::ProtocolError);
+        assert!(ff_bypass_err.push_attempted);
+        assert_eq!(
+            ff_bypass_err.observed_tips,
+            Some(CandidateRemoteTips {
+                main_sha: Some(fix.base_sha.clone()),
+                candidate_sha: Some(fix.c2_sha.clone()),
+            })
+        );
     }
 }
