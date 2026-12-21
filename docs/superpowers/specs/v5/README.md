@@ -16,11 +16,25 @@
 
 | 工作 | 先读 | 核心约束 |
 |---|---|---|
+| 自适应资源管理 | [D43 自适应资源管理](43-resource-management.md) | 均衡默认，进程与长期状态分离 |
+| 原生入口与用量 | [D44 原生入口与用量](44-native-events.md) | 指定模型可自动选入口，原生计量优先 |
+| 事件自动化与上下文 | [D45 事件自动化与上下文](45-hooks-and-context.md) | 规则与脚本分权，长结果按需展开 |
+| 探索分支与记事本 | [D46 探索分支与记事本](46-conversation-branches.md) | 结论与文档变更回传，记事本增量续接 |
+| 审查流水线 | [D47 宿主审查与项目规则](47-review-pipeline.md) | 必要阶段、风险增席、覆盖与反馈 |
+| 第六轮 · 2026-12-21 14:07-05:00 | [D53 关键行为契约、分级验证与按需插件](53-verification-levels.md) | I1–I3 先试点，验证与 LSP 共享管理、分开授权。待验 |
+| 第五轮 · 2026-12-21 13:55-05:00 | [D52 证据复用、上下文与开发效率](52-evidence-and-efficiency.md)、[D05 空闲压缩](05-context.md) | 原生优先、受控改进与项目偏好。待实施验证 |
+| 第四轮 · 2026-12-21 13:21-05:00 | [D50](50-durable-execution.md) 持久执行与阶段授权、[D51](51-mesh-standby.md) 可选 Mesh | 一份事件历史，按需唤醒，人工接管、自动回切。待实施验证 |
+| 多模型协作 | [D49 方案责任与交付成本](49-model-collaboration.md) | 前期交叉验证、实施咨询、异构验证、末期手动试验 |
+| 客户端与界面 | [D48 事件恢复与界面验收](48-client-events-and-ui.md) | 内部事件、引用与批准、设计交付与原生检查 |
+| 工作流模板与协作邮箱 | [D39 工作流模板与协作邮箱](39-workflows-and-mail.md) | Hub 自动选择，模板不得削弱验证，协作按工单授权 |
+| 交付恢复与 CI 返工 | [D40 交付恢复与 CI 返工](40-delivery-recovery.md) | 区分受理、成果与合入，外部结果未知先对账 |
+| 主控时间线与变更反馈 | [D41 主控时间线与变更反馈](41-timeline-and-feedback.md) | 跨设备恢复，批注绑定原版，阅读不唤醒模型 |
+| 项目工作区与地图 | [D42 项目工作区与地图](42-project-workspace.md) | 主控对话优先，单一项目导航，右侧按需展开 |
 | 代码智能与并行影响分析 | [38](38-code-intelligence.md)、[04](04-workspace.md)、[37](37-host-autonomous-scheduling.md) | 派发前分析，按 Attempt 隔离，代码关系仅作依赖与复审证据 |
 | 三种主控模式与统一交接 | [36](36-hub-control-modes.md)、[35](35-external-reviewer.md) | 长期支持内部/外部/混合主控；单主控互斥；10 项结构化交接包与无历史兜底 |
 | 宿主自动调度与确定性执行 | [37](37-host-autonomous-scheduling.md)、[07](07-scheduling.md) | 主控定计划，宿主按 DAG 与状态机确定性推进，不冗余唤醒；严守审批与预算边界 |
 | 外部规划与合并审查 | [35](35-external-reviewer.md)、[36](36-hub-control-modes.md) | 外部主控直接派单，优先补齐宿主检查、CI 与受控交付；本地通知加游标增量读取 |
-| 主控等待与唤醒 | [07](07-scheduling.md)、[19](19-budget.md)、[37](37-host-autonomous-scheduling.md) | 单项即时入账，同工单并行任务收齐后统一唤醒，需要介入时提前通知 |
+| 主控等待与唤醒 | [07](07-scheduling.md)、[19](19-budget.md)、[37](37-host-autonomous-scheduling.md) | 单项即时入账，同工单并行任务收齐后汇总，按需唤醒，需要介入时提前通知 |
 | Manager 功能验收 | [34](34-manager-acceptance.md)、[33](33-native-capabilities.md) | 对照设计操作真实软件，验收时默认完全访问，结束恢复普通权限 |
 | 工作流与验收 | [32](32-task-workflows.md)、[29](29-orchestration.md) | 按类型加载必要资源，核实问题归属与真实路径，按需盲评 |
 | 原生能力与蜂群 | [33](33-native-capabilities.md)、[07](07-scheduling.md)、[19](19-budget.md) | 分入口验证，区分外层 Run、内部任务和共享额度 |
@@ -32,6 +46,16 @@
 | 评估与排期 | [23](23-review-tradeoffs.md)、[27](27-ui-schedule.md)、[28](28-review-sampling.md) | 按风险和收益收敛，功能优先，额外抽检默认关闭 |
 
 ## 分篇与决定沿革
+
+2026-12-21 12:21-05:00 · 第三轮 · [D38 统一代码智能](38-code-intelligence.md) 采用按需安装与加载的语言插件、增量仓库地图、关键行为契约与风险驱动的临时组合验证。Agent、调度、审查和项目架构图共用授权代码事实。
+
+2026-12-21 11:49-05:00 · [D37 §9](37-host-autonomous-scheduling.md) 分开决策评分与生成草稿，均可关闭。Gemini Decision 2 为首个评估对象，不改变 D32 选型或自动授予外发、计费权限。
+
+2026-12-21 11:41-05:00 · 补充调研 34–48 · [D49](49-model-collaboration.md)。沿用 D32，M19 候选竞争和模型对照均需用户手动开启。
+
+2026-12-21 09:24-05:00 · 第二轮竞品对照 · [D43 自适应资源管理](43-resource-management.md) · [D44 原生入口与用量](44-native-events.md) · [D45 事件自动化与上下文](45-hooks-and-context.md) · [D46 探索分支与记事本](46-conversation-branches.md)。仅更新设计，代码地图留第三轮细化。
+
+2026-12-21 07:51-05:00 · 第一轮竞品对照 · [D39 工作流模板与协作邮箱](39-workflows-and-mail.md) · [D40 交付恢复与 CI 返工](40-delivery-recovery.md) · [D41 主控时间线与变更反馈](41-timeline-and-feedback.md) · [D42 项目工作区与地图](42-project-workspace.md)。宿主功能全部完成并验收后，用 OpenPencil 绘制具体 UI 并评审，再实现和实测新界面。
 
 2026-12-20 05:45（UTC−05:00） · [D38 代码智能服务与多 Agent 协同分析](38-code-intelligence.md) · Rust 起步，衔接 D37 §8 动态依赖。D37 §9 低成本辅助模型可选，语义查询不依赖该模型。
 
