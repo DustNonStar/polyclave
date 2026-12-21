@@ -62,6 +62,7 @@ use tokio::{
 const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 
 mod delivery_privacy;
+mod delivery_push;
 mod host_grants;
 mod http;
 mod one_shot;
@@ -73,6 +74,7 @@ mod tools;
 pub use delivery_privacy::DeliveryPrivacyError;
 #[cfg(test)]
 use delivery_privacy::{bundled_scanner_version, DeliveryPrivacyStatus};
+pub use delivery_push::CallerAuthority;
 pub use http::{mesh_router, router};
 #[cfg(test)]
 use tools::tool_list;
@@ -169,6 +171,7 @@ struct Lifecycle {
     evolution_sched: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     pr_gate_tasks: tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>,
     gate_offers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    delivery_push_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Lifecycle {
@@ -187,6 +190,29 @@ impl Lifecycle {
             && locks.get(id).is_some_and(|entry| Arc::ptr_eq(entry, lock))
         {
             locks.remove(id);
+        }
+    }
+
+    fn delivery_push_lock(&self, dest_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.delivery_push_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(dest_key.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn release_delivery_push_lock(&self, dest_key: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
+        let mut locks = self
+            .delivery_push_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(lock) == 2
+            && locks
+                .get(dest_key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, lock))
+        {
+            locks.remove(dest_key);
         }
     }
 }
@@ -1859,6 +1885,7 @@ struct Stage2Deps {
     scm: Mutex<Option<Arc<dyn ScmClient>>>,
     reviewer: Mutex<Arc<dyn ReviewerExecutor>>,
     pusher: Mutex<Arc<dyn MirrorPusher>>,
+    candidate_pusher: Mutex<Arc<dyn polyclave_hub::pr_gate::candidate_push::CandidatePusher>>,
     worker_revise: Mutex<Option<Arc<dyn WorkerReviseExecutor>>>,
     check_runner: Mutex<Option<Arc<dyn HostCheckRunner>>>,
     council_participants: Mutex<Option<Vec<CouncilParticipant>>>,
@@ -1867,6 +1894,8 @@ struct Stage2Deps {
     default_reviewers: Mutex<Option<Vec<ReviewerSpec>>>,
     #[cfg(test)]
     get_run_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    delivery_push_test_hooks: Mutex<Option<delivery_push::TestHooks>>,
 }
 
 impl Stage2Deps {
@@ -1875,6 +1904,9 @@ impl Stage2Deps {
             scm: Mutex::new(None),
             reviewer: Mutex::new(Arc::new(HostReviewerExecutor::new(store, state))),
             pusher: Mutex::new(Arc::new(GitMirrorPusher::default())),
+            candidate_pusher: Mutex::new(Arc::new(
+                polyclave_hub::pr_gate::candidate_push::CandidateGitPusher::default(),
+            )),
             worker_revise: Mutex::new(Some(Arc::new(HostWorkerReviseExecutor { runner }))),
             check_runner: Mutex::new(None),
             council_participants: Mutex::new(None),
@@ -1883,6 +1915,8 @@ impl Stage2Deps {
             default_reviewers: Mutex::new(None),
             #[cfg(test)]
             get_run_hook: Mutex::new(None),
+            #[cfg(test)]
+            delivery_push_test_hooks: Mutex::new(None),
         }
     }
 }
@@ -2478,6 +2512,17 @@ impl Hub {
     #[cfg(test)]
     pub(crate) fn set_pusher(&self, pusher: Arc<dyn MirrorPusher>) {
         *self.stage2.pusher.lock().unwrap() = pusher;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_candidate_pusher(
+        &self,
+        pusher: Arc<dyn polyclave_hub::pr_gate::candidate_push::CandidatePusher>,
+    ) {
+        *self.stage2.candidate_pusher.lock().unwrap() = pusher;
+    }
+    #[cfg(test)]
+    fn set_delivery_push_test_hooks(&self, hooks: Option<delivery_push::TestHooks>) {
+        *self.stage2.delivery_push_test_hooks.lock().unwrap() = hooks;
     }
     #[cfg(test)]
     pub(crate) fn set_check_runner(&self, runner: Arc<dyn HostCheckRunner>) {

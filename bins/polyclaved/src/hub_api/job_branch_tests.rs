@@ -6378,3 +6378,1779 @@ async fn delivery_privacy_enforces_missing_runtime_timeout_cleanup_overflow_and_
 
     hub.close().await;
 }
+
+mod delivery_push_tests {
+    use super::*;
+    use polyclave_hub::pr_gate::candidate_push::{
+        BeforeSendCheck, CandidatePushError, CandidatePushErrorKind, CandidatePushOutcome,
+        CandidatePushRequest, CandidatePushStatus, CandidatePusher, CandidateRemoteTips,
+    };
+    use polyclave_hub::publish_origin::PublishTarget;
+    use polyclave_store::OriginSnapshot;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct PreflightBarrier {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        armed: AtomicBool,
+    }
+
+    impl PreflightBarrier {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                armed: AtomicBool::new(true),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct IsolatedBareRemotePusher {
+        remotes: Mutex<HashMap<String, PathBuf>>,
+        barriers: Mutex<HashMap<String, Arc<PreflightBarrier>>>,
+        ls_remote_calls: AtomicUsize,
+        push_calls: AtomicUsize,
+        before_send_calls: AtomicUsize,
+        active_calls: AtomicUsize,
+        max_active_calls: AtomicUsize,
+        lost_ack: AtomicBool,
+        forced_error: Mutex<Option<CandidatePushError>>,
+        forced_outcome: Mutex<Option<CandidatePushOutcome>>,
+    }
+
+    impl IsolatedBareRemotePusher {
+        fn register_remote(&self, slug: &str, bare_path: PathBuf) {
+            self.remotes
+                .lock()
+                .unwrap()
+                .insert(slug.to_ascii_lowercase(), bare_path);
+        }
+
+        fn set_barrier(&self, slug: &str, barrier: Arc<PreflightBarrier>) {
+            self.barriers
+                .lock()
+                .unwrap()
+                .insert(slug.to_ascii_lowercase(), barrier);
+        }
+
+        fn remote_path(&self, target: &PublishTarget) -> PathBuf {
+            self.remotes
+                .lock()
+                .unwrap()
+                .get(&target.repo_slug().to_ascii_lowercase())
+                .cloned()
+                .expect("test bare remote registered")
+        }
+
+        fn bump_active(&self) -> ActiveCallGuard<'_> {
+            let cur = self.active_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut max = self.max_active_calls.load(Ordering::SeqCst);
+            while cur > max {
+                match self.max_active_calls.compare_exchange_weak(
+                    max,
+                    cur,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(seen) => max = seen,
+                }
+            }
+            ActiveCallGuard(&self.active_calls)
+        }
+
+        fn read_tips_sync(
+            &self,
+            remote: &FsPath,
+            dest_ref: &str,
+        ) -> Result<CandidateRemoteTips, CandidatePushError> {
+            self.ls_remote_calls.fetch_add(1, Ordering::SeqCst);
+            let out = run_read_only_git(
+                remote,
+                &[
+                    "ls-remote",
+                    "--refs",
+                    "--",
+                    remote.to_str().unwrap(),
+                    "refs/heads/main",
+                    dest_ref,
+                ],
+            )
+            .map_err(|_| CandidatePushError {
+                kind: CandidatePushErrorKind::TransportUnavailable,
+                reason: "could not read remote refs",
+                push_attempted: false,
+                observed_tips: None,
+            })?;
+            if !out.status.success() {
+                return Err(CandidatePushError {
+                    kind: CandidatePushErrorKind::TransportUnavailable,
+                    reason: "could not read remote refs",
+                    push_attempted: false,
+                    observed_tips: None,
+                });
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut main_sha = None;
+            let mut candidate_sha = None;
+            for line in text.lines() {
+                if let Some((oid, name)) = line.split_once('\t') {
+                    if name == "refs/heads/main" {
+                        main_sha = Some(oid.to_owned());
+                    } else if name == dest_ref {
+                        candidate_sha = Some(oid.to_owned());
+                    }
+                }
+            }
+            Ok(CandidateRemoteTips {
+                main_sha,
+                candidate_sha,
+            })
+        }
+    }
+
+    struct ActiveCallGuard<'a>(&'a AtomicUsize);
+    impl Drop for ActiveCallGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl CandidatePusher for IsolatedBareRemotePusher {
+        fn read_remote_tips<'a>(
+            &'a self,
+            target: &'a PublishTarget,
+            _repo_path: &'a FsPath,
+            lead_branch: &'a str,
+        ) -> BoxFuture<'a, Result<CandidateRemoteTips, CandidatePushError>> {
+            let remote = self.remote_path(target);
+            let dest_ref = format!("refs/heads/{lead_branch}");
+            Box::pin(async move { self.read_tips_sync(&remote, &dest_ref) })
+        }
+
+        fn push_candidate<'a>(
+            &'a self,
+            req: CandidatePushRequest,
+        ) -> BoxFuture<'a, Result<CandidatePushOutcome, CandidatePushError>> {
+            self.push_candidate_guarded(req, Arc::new(|| Ok(())))
+        }
+
+        fn push_candidate_guarded<'a>(
+            &'a self,
+            req: CandidatePushRequest,
+            before_send: BeforeSendCheck,
+        ) -> BoxFuture<'a, Result<CandidatePushOutcome, CandidatePushError>> {
+            Box::pin(async move {
+                let _active = self.bump_active();
+                if let Some(err) = self.forced_error.lock().unwrap().take() {
+                    return Err(err);
+                }
+                if let Some(outcome) = self.forced_outcome.lock().unwrap().take() {
+                    return Ok(outcome);
+                }
+
+                let remote = self.remote_path(&req.target);
+                let dest_ref = format!("refs/heads/{}", req.lead_branch);
+                let preflight = self.read_tips_sync(&remote, &dest_ref)?;
+                match preflight.main_sha.as_deref() {
+                    None => {
+                        return Err(CandidatePushError {
+                            kind: CandidatePushErrorKind::BaselineMissing,
+                            reason: "remote main branch does not exist",
+                            push_attempted: false,
+                            observed_tips: Some(preflight),
+                        });
+                    }
+                    Some(m) if m != req.expected_base_sha => {
+                        return Err(CandidatePushError {
+                            kind: CandidatePushErrorKind::BaselineMismatch,
+                            reason: "remote main branch does not match expected baseline",
+                            push_attempted: false,
+                            observed_tips: Some(preflight),
+                        });
+                    }
+                    Some(_) => {}
+                }
+                if let Some(existing) = preflight.candidate_sha.as_deref() {
+                    if existing != req.expected_sha {
+                        return Err(CandidatePushError {
+                            kind: CandidatePushErrorKind::CandidateConflict,
+                            reason: "remote candidate branch already exists at a different commit",
+                            push_attempted: false,
+                            observed_tips: Some(preflight),
+                        });
+                    }
+                }
+
+                // Deterministic slow-preflight pause point (after ls-remote, before
+                // AlreadyPublished return or git push).
+                let barrier = self
+                    .barriers
+                    .lock()
+                    .unwrap()
+                    .get(&req.target.repo_slug().to_ascii_lowercase())
+                    .cloned();
+                if let Some(barrier) = barrier {
+                    if barrier.armed.swap(false, Ordering::SeqCst) {
+                        let wait_release = barrier.release.notified();
+                        barrier.entered.notify_waiters();
+                        wait_release.await;
+                    }
+                }
+
+                self.before_send_calls.fetch_add(1, Ordering::SeqCst);
+                before_send().map_err(|mut err| {
+                    err.push_attempted = false;
+                    err
+                })?;
+
+                if preflight.candidate_sha.as_deref() == Some(req.expected_sha.as_str()) {
+                    return Ok(CandidatePushOutcome {
+                        status: CandidatePushStatus::AlreadyPublished,
+                        repo_slug: req.target.repo_slug().to_owned(),
+                        lead_branch: req.lead_branch,
+                        candidate_ref: dest_ref,
+                        remote_main_sha: req.expected_base_sha,
+                        remote_candidate_sha: req.expected_sha,
+                        push_attempted: false,
+                    });
+                }
+
+                self.push_calls.fetch_add(1, Ordering::SeqCst);
+                let refspec = format!("{}:{dest_ref}", req.expected_sha);
+                let out = run_clean_git(
+                    &req.repo_path,
+                    &[
+                        "push",
+                        "--porcelain",
+                        "--no-follow-tags",
+                        "--recurse-submodules=no",
+                        "--",
+                        remote.to_str().unwrap(),
+                        &refspec,
+                    ],
+                )
+                .map_err(|_| CandidatePushError {
+                    kind: CandidatePushErrorKind::AmbiguousTransport,
+                    reason: "push command failed",
+                    push_attempted: true,
+                    observed_tips: None,
+                })?;
+                let lost_ack = self.lost_ack.swap(false, Ordering::SeqCst);
+                let observed = self.read_tips_sync(&remote, &dest_ref)?;
+                if observed.main_sha.as_deref() == Some(req.expected_base_sha.as_str())
+                    && observed.candidate_sha.as_deref() == Some(req.expected_sha.as_str())
+                {
+                    let status = if out.status.success() && !lost_ack {
+                        CandidatePushStatus::Pushed
+                    } else {
+                        CandidatePushStatus::Reconciled
+                    };
+                    return Ok(CandidatePushOutcome {
+                        status,
+                        repo_slug: req.target.repo_slug().to_owned(),
+                        lead_branch: req.lead_branch,
+                        candidate_ref: dest_ref,
+                        remote_main_sha: req.expected_base_sha,
+                        remote_candidate_sha: req.expected_sha,
+                        push_attempted: true,
+                    });
+                }
+                Err(CandidatePushError {
+                    kind: CandidatePushErrorKind::PostPushMismatch,
+                    reason: "remote read-back did not confirm pushed candidate",
+                    push_attempted: true,
+                    observed_tips: Some(observed),
+                })
+            })
+        }
+    }
+
+    struct PushFixture {
+        repo: PathBuf,
+        bare_remote: PathBuf,
+        mirror: PathBuf,
+        base_sha: String,
+        c1_sha: String,
+        pusher: Arc<IsolatedBareRemotePusher>,
+    }
+
+    fn init_bare_remote(base_dir: &FsPath, name: &str, repo: &FsPath, base_sha: &str) -> PathBuf {
+        let bare = base_dir.join(name);
+        std::fs::create_dir_all(&bare).unwrap();
+        git_cmd(&bare, &["init", "--bare", "--initial-branch=main"]);
+        git_cmd(
+            repo,
+            &[
+                "push",
+                bare.to_str().unwrap(),
+                &format!("{base_sha}:refs/heads/main"),
+            ],
+        );
+        bare
+    }
+
+    struct PushFixtureSpec<'a> {
+        prefix: &'a str,
+        ticket_id: &'a str,
+        hub_session_id: &'a str,
+        lead_branch: &'a str,
+        slug: &'a str,
+        origin_url: Option<&'a str>,
+        files: &'a [(&'a str, &'a str)],
+    }
+
+    fn setup_named_push_fixture(
+        root: &FsPath,
+        hub: &Hub,
+        spec: PushFixtureSpec<'_>,
+        pusher: Arc<IsolatedBareRemotePusher>,
+    ) -> PushFixture {
+        let PushFixtureSpec {
+            prefix,
+            ticket_id,
+            hub_session_id,
+            lead_branch,
+            slug,
+            origin_url,
+            files,
+        } = spec;
+        let repo = root.join(format!("{prefix}-repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        git_cmd(&repo, &["config", "core.autocrlf", "false"]);
+        git_cmd(&repo, &["config", "core.eol", "lf"]);
+        git_cmd(&repo, &["config", "user.name", "Owner"]);
+        git_cmd(
+            &repo,
+            &["config", "user.email", "owner@users.noreply.github.com"],
+        );
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        git_cmd(&repo, &["add", "README.md"]);
+        git_cmd(&repo, &["commit", "-m", "base"]);
+        let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+        let mirrors_dir = root.join(format!("{prefix}-mirrors"));
+        std::fs::create_dir_all(&mirrors_dir).unwrap();
+        let mirrors = MirrorManager::new(&mirrors_dir).unwrap();
+        let run_id = match prefix {
+            "dp" => "rb2000001",
+            "no" => "rb2000002",
+            "dpa" => "rb2000003",
+            "dpb" => "rb2000004",
+            _ => "rb2000005",
+        }
+        .to_owned();
+        let run_git = mirrors.admit(&repo, &run_id, "main").unwrap();
+        let work = root.join(format!("{prefix}-work"));
+        git_cmd(
+            root,
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                repo.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git_cmd(&work, &["config", "core.autocrlf", "false"]);
+        git_cmd(&work, &["config", "core.eol", "lf"]);
+        git_cmd(&work, &["config", "user.name", "Worker"]);
+        git_cmd(
+            &work,
+            &["config", "user.email", "worker@users.noreply.github.com"],
+        );
+        for (rel, body) in files {
+            let target = work.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&target, body).unwrap();
+        }
+        git_cmd(&work, &["add", "-A"]);
+        git_cmd(
+            &work,
+            &[
+                "commit",
+                "-m",
+                "candidate change",
+                "--trailer",
+                &format!("Run-Id: {run_id}"),
+            ],
+        );
+        let c1_sha = git_cmd(&work, &["rev-parse", "HEAD"]);
+        git_cmd(
+            &work,
+            &[
+                "push",
+                run_git.mirror.to_str().unwrap(),
+                &format!("HEAD:refs/heads/agent/{run_id}/a1"),
+            ],
+        );
+        git_cmd(&repo, &["branch", lead_branch, &base_sha]);
+        git_cmd(
+            &repo,
+            &[
+                "fetch",
+                run_git.mirror.to_str().unwrap(),
+                &format!("refs/heads/agent/{run_id}/a1:refs/heads/{lead_branch}"),
+            ],
+        );
+
+        let bare_remote = init_bare_remote(root, &format!("{prefix}-remote.git"), &repo, &base_sha);
+        pusher.register_remote(slug, bare_remote.clone());
+        hub.set_candidate_pusher(pusher.clone());
+
+        let repo_canon = polyclave_os::canonical_real_path(&repo).unwrap();
+        let repo_str = repo_canon.to_str().unwrap().to_owned();
+        let mirror_str = run_git.mirror.to_str().unwrap().to_owned();
+        let base_db = base_sha.clone();
+        let c1_db = c1_sha.clone();
+        let lead_db = lead_branch.to_owned();
+        let ticket_db = ticket_id.to_owned();
+        let hub_db = hub_session_id.to_owned();
+        let worker_db = format!("w-{prefix}");
+        let req_db = format!("req-{prefix}");
+        let run_db = run_id.clone();
+        hub.store
+            .write(move |db| {
+                db.execute(
+                    "INSERT OR REPLACE INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES(?1,'Hub','hub',?2,'api','m1','now')",
+                    params![hub_db, repo_str],
+                )?;
+                db.execute(
+                    "INSERT OR REPLACE INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES(?1,'PushWorker','worker','codex',?2,'api','gpt-5','now')",
+                    params![worker_db, repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                     VALUES(?1,?2,?3,'Candidate Push','{\"goal\":\"push\",\"allowed_paths\":[\"**\"]}','explicit_user',4,1,'active','now','now')",
+                    params![ticket_db, hub_db, repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,observed_sha,result_sha,status,accepted_attempt_id,result_source,created_at,updated_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,'codex','gpt-5','push task',?7,'main',?8,?9,?9,'done',NULL,'agent','now','now')",
+                    params![run_db, ticket_db, hub_db, worker_db, req_db, repo_str, mirror_str, base_db, c1_db],
+                )?;
+                db.execute(
+                    "INSERT INTO attempts(run_id,attempt_no,branch,worktree_path,status,created_at,ended_at)
+                     VALUES(?1,1,?2,?3,'completed','now','now')",
+                    params![run_db, format!("agent/{run_db}/a1"), repo_str],
+                )?;
+                let attempt_id = db.last_insert_rowid();
+                db.execute(
+                    "UPDATE runs SET accepted_attempt_id=?1 WHERE id=?2",
+                    params![attempt_id, run_db],
+                )?;
+                db.execute(
+                    "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at,ended_at)
+                     VALUES(?1,?2,?3,'start','completed','authorized','host','boot',?4,'now','now')",
+                    params![worker_db, run_db, attempt_id, format!("tok-{run_db}")],
+                )?;
+                let turn_id = db.last_insert_rowid();
+                db.execute(
+                    "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                     VALUES(?1,?2,?3,1,?4,'now')",
+                    params![
+                        run_db,
+                        attempt_id,
+                        turn_id,
+                        format!("{{\"sha\":\"{c1_db}\",\"tests\":null,\"branch\":\"{lead_db}\"}}")
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        if let Some(url) = origin_url {
+            hub.store
+                .record_run_origin_snapshot(
+                    &run_id,
+                    OriginSnapshot {
+                        urls: vec![url.to_owned()],
+                        push_urls: Vec::new(),
+                    },
+                )
+                .unwrap();
+        }
+        hub.store
+            .set_project_control_state(
+                repo_canon.to_str().unwrap(),
+                polyclave_store::ControlMode::ExternalHub,
+                Some(1),
+                Some("external-lead"),
+            )
+            .unwrap();
+
+        PushFixture {
+            repo: repo_canon,
+            bare_remote,
+            mirror: run_git.mirror,
+            base_sha,
+            c1_sha,
+            pusher,
+        }
+    }
+
+    fn setup_push_fixture(
+        root: &FsPath,
+        hub: &Hub,
+        lead_branch: &str,
+        files: &[(&str, &str)],
+    ) -> PushFixture {
+        setup_named_push_fixture(
+            root,
+            hub,
+            PushFixtureSpec {
+                prefix: "dp",
+                ticket_id: "t-push",
+                hub_session_id: "hub",
+                lead_branch,
+                slug: "org/repo",
+                origin_url: Some("https://github.com/org/repo.git"),
+                files,
+            },
+            Arc::new(IsolatedBareRemotePusher::default()),
+        )
+    }
+
+    fn push_payload(lead_branch: &str, head_sha: &str, base_sha: &str, epoch: i64) -> Value {
+        json!({
+            "lead_branch": lead_branch,
+            "expected_sha": head_sha,
+            "expected_base_sha": base_sha,
+            "expected_epoch": epoch,
+        })
+    }
+
+    fn production_router(hub: &Hub) -> Router {
+        crate::routes::router(
+            crate::routes::App {
+                store: hub.store.clone(),
+                runs: hub.runs.clone(),
+                runner: hub.runner.clone(),
+                stream: hub.stream.clone(),
+                hub: Some(hub.clone()),
+            },
+            crate::auth::LocalAuth::with_store("owner".into(), 4310, Some(hub.store.clone())),
+        )
+    }
+
+    fn post_with_token(path: &str, token: &str, body: Value) -> Request<Body> {
+        Request::post(path)
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn remote_tip(bare: &FsPath, full_ref: &str) -> Option<String> {
+        let out = run_read_only_git(bare, &["show-ref", "--verify", full_ref]).unwrap();
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .map(str::to_owned)
+    }
+
+    async fn read_json(res: axum::response::Response) -> (StatusCode, String, Value) {
+        let status = res.status();
+        let raw = res.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let val = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("expected JSON response (status {status}): {e}: {text}"));
+        (status, text, val)
+    }
+
+    #[tokio::test]
+    async fn delivery_push_publishes_exact_candidate_confirms_remote_and_handles_repeat_and_reconcile(
+    ) {
+        let (dir, hub, _rx) = test_hub().await;
+        let lead_branch = "lead/push-ok";
+        let fix = setup_push_fixture(
+            dir.path(),
+            &hub,
+            lead_branch,
+            &[("src/ok.rs", "pub fn ok() -> i32 { 7 }\n")],
+        );
+        // Register matching project policy with DesignatedMerger (canonical casing).
+        hub.store
+            .set_repo_scm_setting(polyclave_proto::RepoScmSettingDto {
+                repo_slug: "Org/Repo".into(),
+                protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
+                merger_login: Some("reviewer".into()),
+                updated_at: String::new(),
+                merge_mode: None,
+                extra_sensitive_paths: Vec::new(),
+            })
+            .unwrap();
+        // Poison live .git/config origin with a secret and unrelated host; never consulted or leaked.
+        let origin_secret = "fixture-only-live-origin-secret-777";
+        git_cmd(
+            &fix.repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://user:{origin_secret}@example.invalid/evil/other.git"),
+            ],
+        );
+
+        let repo_refs_before = git_cmd(&fix.repo, &["for-each-ref"]);
+        let mirror_refs_before = git_cmd(&fix.mirror, &["for-each-ref"]);
+        let app = production_router(&hub);
+        let path = "/api/tickets/t-push/delivery-push";
+        let payload = push_payload(lead_branch, &fix.c1_sha, &fix.base_sha, 2);
+
+        // 1. First push creates exact remote candidate ref and never approves merge.
+        let (status, text, body) = read_json(
+            app.clone()
+                .oneshot(post_with_token(path, "owner", payload.clone()))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={text}");
+        assert!(!text.contains(origin_secret));
+        assert!(!text.contains(fix.repo.to_str().unwrap()));
+        assert!(!text.contains(fix.bare_remote.to_str().unwrap()));
+        assert!(!text.contains(hub.state.to_str().unwrap()));
+        assert_eq!(body["status"], "pushed");
+        assert_eq!(body["pushed"], true);
+        assert_eq!(body["push_attempted"], true);
+        assert_eq!(body["remote_confirmed"], true);
+        assert_eq!(body["publish_authorized"], false);
+        assert_eq!(body["merge_approved"], false);
+        assert_eq!(body["repo_slug"], "Org/Repo");
+        assert_eq!(body["source_branch"], lead_branch);
+        assert_eq!(body["source_sha"], fix.c1_sha);
+        assert_eq!(body["target_sha"], fix.base_sha);
+        assert_eq!(body["control_mode"], "external_hub");
+        assert_eq!(body["control_epoch"], 2);
+        assert_eq!(body["privacy"]["status"], "clean");
+        assert_eq!(body["privacy"]["passed"], true);
+        assert_eq!(
+            body["privacy"]["scanner_version"],
+            bundled_scanner_version()
+        );
+        assert_eq!(body["remote"]["repo_slug"], "Org/Repo");
+        assert_eq!(
+            body["remote"]["candidate_ref"],
+            format!("refs/heads/{lead_branch}")
+        );
+        assert_eq!(body["remote"]["main_sha"], fix.base_sha);
+        assert_eq!(body["remote"]["candidate_sha"], fix.c1_sha);
+        assert_eq!(
+            remote_tip(&fix.bare_remote, "refs/heads/main"),
+            Some(fix.base_sha.clone())
+        );
+        assert_eq!(
+            remote_tip(&fix.bare_remote, &format!("refs/heads/{lead_branch}")),
+            Some(fix.c1_sha.clone())
+        );
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fix.pusher.before_send_calls.load(Ordering::SeqCst), 1);
+        assert_no_privacy_scratch_left(&hub.state);
+
+        // 2. Repeat returns already_published without spawning another push.
+        let (status, text, body) = read_json(
+            app.clone()
+                .oneshot(post_with_token(path, "owner", payload))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={text}");
+        assert_eq!(body["status"], "already_published");
+        assert_eq!(body["pushed"], false);
+        assert_eq!(body["push_attempted"], false);
+        assert_eq!(body["remote_confirmed"], true);
+        assert_eq!(body["publish_authorized"], false);
+        assert_eq!(body["merge_approved"], false);
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Conflicting existing candidate ref (even fast-forwardable!) refuses without pushing.
+        let conflict_branch = "lead/push-conflict";
+        git_cmd(&fix.repo, &["branch", conflict_branch, &fix.c1_sha]);
+        git_cmd(
+            &fix.bare_remote,
+            &["branch", conflict_branch, &fix.base_sha],
+        );
+        let (status, text, body) = read_json(
+            app.clone()
+                .oneshot(post_with_token(
+                    path,
+                    "owner",
+                    push_payload(conflict_branch, &fix.c1_sha, &fix.base_sha, 2),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={text}");
+        assert_eq!(body["code"], "candidate_conflict");
+        assert_eq!(body["push_attempted"], false);
+        assert_eq!(body["remote_confirmed"], false);
+        assert_eq!(body["publish_authorized"], false);
+        assert_eq!(body["merge_approved"], false);
+        assert_eq!(
+            remote_tip(&fix.bare_remote, &format!("refs/heads/{conflict_branch}")),
+            Some(fix.base_sha.clone())
+        );
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Lost acknowledgement after real push reconciles cleanly via read-back.
+        let recon_branch = "lead/push-recon";
+        git_cmd(&fix.repo, &["branch", recon_branch, &fix.c1_sha]);
+        fix.pusher.lost_ack.store(true, Ordering::SeqCst);
+        let (status, text, body) = read_json(
+            app.oneshot(post_with_token(
+                path,
+                "owner",
+                push_payload(recon_branch, &fix.c1_sha, &fix.base_sha, 2),
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={text}");
+        assert_eq!(body["status"], "reconciled");
+        assert_eq!(body["pushed"], false);
+        assert_eq!(body["push_attempted"], true);
+        assert_eq!(body["remote_confirmed"], true);
+        assert_eq!(body["publish_authorized"], false);
+        assert_eq!(body["merge_approved"], false);
+        assert_eq!(
+            remote_tip(&fix.bare_remote, &format!("refs/heads/{recon_branch}")),
+            Some(fix.c1_sha.clone())
+        );
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 2);
+
+        // Local repo/mirror refs (except the extra test branches added explicitly) and pr_gates untouched.
+        assert_eq!(
+            git_cmd(&fix.repo, &["rev-parse", "refs/heads/main"]),
+            fix.base_sha
+        );
+        assert_eq!(
+            git_cmd(
+                &fix.repo,
+                &["rev-parse", &format!("refs/heads/{lead_branch}")]
+            ),
+            fix.c1_sha
+        );
+        assert_eq!(git_cmd(&fix.mirror, &["for-each-ref"]), mirror_refs_before);
+        assert!(repo_refs_before.contains("refs/heads/lead/push-ok"));
+        assert!(hub.store.list_pr_gates().unwrap().is_empty());
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn delivery_push_enforces_owner_auth_and_strict_json_without_side_effects() {
+        let (dir, hub, _rx) = test_hub().await;
+        let lead_branch = "lead/push-auth";
+        let fix = setup_push_fixture(
+            dir.path(),
+            &hub,
+            lead_branch,
+            &[("src/ok.rs", "pub fn ok() {}\n")],
+        );
+        let (_, local_cli_token) = hub.store.issue_local_cli_device_token("lead").unwrap();
+        let (_, owner_dev_secret) = hub
+            .store
+            .create_device_invite(
+                polyclave_proto::ClientKind::Cli,
+                "owner-cli".into(),
+                60,
+                polyclave_store::stage3::DeviceAccess::Owner,
+            )
+            .unwrap();
+        let (_, owner_dev_token) = hub
+            .store
+            .exchange_pairing_ticket(&owner_dev_secret, None)
+            .unwrap();
+        let (_, pair_secret) = hub
+            .store
+            .create_pairing_ticket(polyclave_proto::ClientKind::Cli, "remote-cli", 60)
+            .unwrap();
+        let (_, remote_legacy_token) = hub
+            .store
+            .exchange_pairing_ticket(&pair_secret, Some("peer".into()))
+            .unwrap();
+        let (_, reader_secret) = hub
+            .store
+            .create_device_invite(
+                polyclave_proto::ClientKind::Cli,
+                "reader".into(),
+                60,
+                polyclave_store::stage3::DeviceAccess::ReadOnly {
+                    project_ids: vec!["hub".into()],
+                },
+            )
+            .unwrap();
+        let (_, reader_token) = hub
+            .store
+            .exchange_pairing_ticket(&reader_secret, Some("reader-peer".into()))
+            .unwrap();
+
+        let app = production_router(&hub);
+        let path = "/api/tickets/t-push/delivery-push";
+        let valid_body = push_payload(lead_branch, &fix.c1_sha, &fix.base_sha, 2);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("host", "127.0.0.1:4310")
+                    .header("content-type", "application/json")
+                    .body(Body::from(valid_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        for (login, token) in [
+            ("peer", remote_legacy_token.as_str()),
+            ("reader-peer", reader_token.as_str()),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("host", "remote.example")
+                        .header("Tailscale-User-Login", login)
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(valid_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 0);
+
+        let bad_payloads = [
+            json!({}),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_epoch": 2 }),
+            json!({ "lead_branch": lead_branch, "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+            json!({ "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2, "repo_cwd": fix.repo.to_str().unwrap() }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2, "remote_url": "https://example.invalid/r.git" }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2, "url": "https://example.invalid/r.git" }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2, "credentials": "tok" }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2, "flags": ["--force"] }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2, "authorized": true }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2, "approved": true }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2, "skip_scan": true }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2, "scanner_path": "scripts/privacy_scan.py" }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 0 }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": -1 }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2.5 }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": "2" }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": null }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": true }),
+            json!({ "lead_branch": "main", "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+            json!({ "lead_branch": "refs/heads/lead/push-auth", "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+            json!({ "lead_branch": "lead/a..b", "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+            json!({ "lead_branch": "lead/a:b", "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+            json!({ "lead_branch": "lead/", "expected_sha": fix.c1_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+            json!({ "lead_branch": lead_branch, "expected_sha": &fix.c1_sha[..12], "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.c1_sha.to_ascii_uppercase(), "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+            json!({ "lead_branch": lead_branch, "expected_sha": fix.base_sha, "expected_base_sha": fix.base_sha, "expected_epoch": 2 }),
+        ];
+        for payload in bad_payloads {
+            let (status, text, _) = read_json(
+                app.clone()
+                    .oneshot(post_with_token(path, "owner", payload.clone()))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {payload}: {text}"
+            );
+        }
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            remote_tip(&fix.bare_remote, &format!("refs/heads/{lead_branch}")),
+            None
+        );
+
+        // LocalCli, paired Owner device, and owner bearer token are authorized.
+        for (idx, token) in [local_cli_token.as_str(), owner_dev_token.as_str(), "owner"]
+            .into_iter()
+            .enumerate()
+        {
+            let (status, text, body) = read_json(
+                app.clone()
+                    .oneshot(post_with_token(path, token, valid_body.clone()))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "token idx {idx}: {text}");
+            let expected_status = if idx == 0 {
+                "pushed"
+            } else {
+                "already_published"
+            };
+            assert_eq!(body["status"], expected_status);
+        }
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 1);
+        assert_no_privacy_scratch_left(&hub.state);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn delivery_push_denies_origin_policy_mismatch_wrong_ticket_and_scan_failure() {
+        // 1. Missing origin snapshot refuses even when live .git/config has valid GitHub origin.
+        let (dir, hub, _rx) = test_hub().await;
+        let lead_branch = "lead/push-no-origin";
+        let fix = setup_named_push_fixture(
+            dir.path(),
+            &hub,
+            PushFixtureSpec {
+                prefix: "no",
+                ticket_id: "t-no",
+                hub_session_id: "hub",
+                lead_branch,
+                slug: "org/repo",
+                origin_url: None,
+                files: &[("src/ok.rs", "pub fn ok() {}\n")],
+            },
+            Arc::new(IsolatedBareRemotePusher::default()),
+        );
+        git_cmd(
+            &fix.repo,
+            &["remote", "add", "origin", "https://github.com/org/repo.git"],
+        );
+        let app = production_router(&hub);
+        let (status, text, body) = read_json(
+            app.clone()
+                .oneshot(post_with_token(
+                    "/api/tickets/t-no/delivery-push",
+                    "owner",
+                    push_payload(lead_branch, &fix.c1_sha, &fix.base_sha, 2),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={text}");
+        assert_eq!(body["reason"], "origin_missing");
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 0);
+
+        // Missing ticket -> 404.
+        let (status, _, _) = read_json(
+            app.clone()
+                .oneshot(post_with_token(
+                    "/api/tickets/t-missing/delivery-push",
+                    "owner",
+                    push_payload(lead_branch, &fix.c1_sha, &fix.base_sha, 2),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        hub.close().await;
+
+        // 2. Ambiguous, untrusted, mismatched origins, mismatched pr_gate, LocalOnly, wrong ticket.
+        for (label, snapshot, expected_reason) in [
+            (
+                "several-urls",
+                OriginSnapshot {
+                    urls: vec![
+                        "https://github.com/org/repo.git".into(),
+                        "https://github.com/org/other.git".into(),
+                    ],
+                    push_urls: Vec::new(),
+                },
+                "origin_ambiguous",
+            ),
+            (
+                "separate-pushurl",
+                OriginSnapshot {
+                    urls: vec!["https://github.com/org/repo.git".into()],
+                    push_urls: vec!["https://github.com/org/evil.git".into()],
+                },
+                "origin_ambiguous",
+            ),
+            (
+                "non-github",
+                OriginSnapshot {
+                    urls: vec!["https://gitlab.example/org/repo.git".into()],
+                    push_urls: Vec::new(),
+                },
+                "origin_untrusted",
+            ),
+        ] {
+            let (d, h, _r) = test_hub().await;
+            let fx = setup_push_fixture(
+                d.path(),
+                &h,
+                "lead/push-bad-orig",
+                &[("a.rs", "fn a(){}\n")],
+            );
+            h.store
+                .write(|db| {
+                    db.execute("DELETE FROM run_publish_origins", [])?;
+                    Ok(())
+                })
+                .unwrap();
+            h.store
+                .record_run_origin_snapshot("rb2000001", snapshot)
+                .unwrap();
+            let a = production_router(&h);
+            let (st, tx, bd) = read_json(
+                a.oneshot(post_with_token(
+                    "/api/tickets/t-push/delivery-push",
+                    "owner",
+                    push_payload("lead/push-bad-orig", &fx.c1_sha, &fx.base_sha, 2),
+                ))
+                .await
+                .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{label}: {tx}");
+            assert_eq!(bd["reason"], expected_reason, "{label}: {tx}");
+            assert_eq!(fx.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(fx.pusher.push_calls.load(Ordering::SeqCst), 0);
+            h.close().await;
+        }
+
+        // Second run on ticket with conflicting GitHub origin -> origin_mismatch.
+        let (dir, hub, _rx) = test_hub().await;
+        let fix = setup_push_fixture(dir.path(), &hub, "lead/push-mm", &[("a.rs", "fn a(){}\n")]);
+        let repo_str = fix.repo.to_str().unwrap().to_owned();
+        let mirror_str = fix.mirror.to_str().unwrap().to_owned();
+        let base_db = fix.base_sha.clone();
+        hub.store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w-dp-2','PushWorker2','worker','codex',?1,'api','gpt-5','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                     VALUES('rb2000009','t-push','hub','w-dp-2','req-dp-2',?1,'codex','gpt-5','other',?2,'main',?3,'failed','now','now')",
+                    params![repo_str, mirror_str, base_db],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        hub.store
+            .record_run_origin_snapshot(
+                "rb2000009",
+                OriginSnapshot {
+                    urls: vec!["https://github.com/org/other.git".into()],
+                    push_urls: Vec::new(),
+                },
+            )
+            .unwrap();
+        let app = production_router(&hub);
+        let (status, text, body) = read_json(
+            app.clone()
+                .oneshot(post_with_token(
+                    "/api/tickets/t-push/delivery-push",
+                    "owner",
+                    push_payload("lead/push-mm", &fix.c1_sha, &fix.base_sha, 2),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={text}");
+        assert_eq!(body["reason"], "origin_mismatch");
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+        hub.store
+            .write(|db| {
+                db.execute(
+                    "DELETE FROM run_publish_origins WHERE run_id='rb2000009'",
+                    [],
+                )?;
+                db.execute("DELETE FROM runs WHERE id='rb2000009'", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Wrong ticket (t-other owns no commits in lead/push-mm) -> foreign_commit.
+        let repo_str = fix.repo.to_str().unwrap().to_owned();
+        hub.store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                     VALUES('t-other','hub',?1,'Wrong Ticket','{\"goal\":\"x\",\"allowed_paths\":[\"**\"]}','explicit_user',4,0,'active','now','now')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (status, text, body) = read_json(
+            app.clone()
+                .oneshot(post_with_token(
+                    "/api/tickets/t-other/delivery-push",
+                    "owner",
+                    push_payload("lead/push-mm", &fix.c1_sha, &fix.base_sha, 2),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={text}");
+        assert_eq!(body["reason"], "foreign_commit");
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+
+        // Mismatched pr_gate repo_slug -> destination_mismatch.
+        let gate = hub
+            .store
+            .create_job_branch_pr_gate(
+                polyclave_store::NewJobBranchPrGate {
+                    run_id: "rb2000001".into(),
+                    ticket_id: "t-push".into(),
+                    repo_slug: "org/other".into(),
+                    job_branch: "lead/push-mm".into(),
+                    base_branch: "main".into(),
+                    base_sha: fix.base_sha.clone(),
+                    head_sha: fix.c1_sha.clone(),
+                    touched_paths: vec!["a.rs".into()],
+                },
+                Some("daily_heterogeneous".into()),
+                Some(polyclave_proto::ScmPolicy::SingleAccount),
+                None,
+            )
+            .unwrap();
+        let (status, text, body) = read_json(
+            app.clone()
+                .oneshot(post_with_token(
+                    "/api/tickets/t-push/delivery-push",
+                    "owner",
+                    push_payload("lead/push-mm", &fix.c1_sha, &fix.base_sha, 2),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={text}");
+        assert_eq!(body["reason"], "destination_mismatch");
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+        let gate_id = gate.id.clone();
+        hub.store
+            .write(move |db| {
+                db.execute("DELETE FROM pr_gates WHERE id=?1", [&gate_id])?;
+                Ok(())
+            })
+            .unwrap();
+
+        // LocalOnly global review policy -> local_only_policy.
+        hub.store
+            .set_review_policy(
+                polyclave_proto::ReviewMode::Off,
+                Vec::new(),
+                2,
+                polyclave_proto::ScmPolicy::LocalOnly,
+            )
+            .unwrap();
+        let (status, text, body) = read_json(
+            app.clone()
+                .oneshot(post_with_token(
+                    "/api/tickets/t-push/delivery-push",
+                    "owner",
+                    push_payload("lead/push-mm", &fix.c1_sha, &fix.base_sha, 2),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={text}");
+        assert_eq!(body["reason"], "local_only_policy");
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+        hub.store
+            .set_review_policy(
+                polyclave_proto::ReviewMode::Off,
+                Vec::new(),
+                2,
+                polyclave_proto::ScmPolicy::SingleAccount,
+            )
+            .unwrap();
+
+        // Incomplete privacy scan (missing python runtime) -> privacy_incomplete, zero remote calls.
+        hub.set_delivery_push_test_hooks(Some(delivery_push::TestHooks {
+            python_program: Some(dir.path().join("no-such-python3")),
+            after_scan: None,
+        }));
+        let (status, text, body) = read_json(
+            app.oneshot(post_with_token(
+                "/api/tickets/t-push/delivery-push",
+                "owner",
+                push_payload("lead/push-mm", &fix.c1_sha, &fix.base_sha, 2),
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={text}");
+        assert_eq!(body["code"], "privacy_incomplete");
+        assert_eq!(body["privacy"]["status"], "incomplete");
+        assert_eq!(body["push_attempted"], false);
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 0);
+        hub.close().await;
+
+        // 3. Privacy findings refuse push without leaking matched bytes, paths, or OIDs.
+        let (dir, hub, _rx) = test_hub().await;
+        let leak_path = ["/", "Users", "/fixture/private-push-secret.txt"].concat();
+        let leak_email = ["push-leak", "@", "private.invalid"].concat();
+        let leak_body = format!("{leak_path}\n{leak_email}\n");
+        let fix = setup_push_fixture(
+            dir.path(),
+            &hub,
+            "lead/push-dirty",
+            &[("src/leak-file.txt", &leak_body)],
+        );
+        let app = production_router(&hub);
+        let (status, text, body) = read_json(
+            app.oneshot(post_with_token(
+                "/api/tickets/t-push/delivery-push",
+                "owner",
+                push_payload("lead/push-dirty", &fix.c1_sha, &fix.base_sha, 2),
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={text}");
+        assert_eq!(body["code"], "privacy_findings");
+        assert_eq!(body["privacy"]["status"], "findings");
+        assert_eq!(body["privacy"]["finding_count"], 2);
+        assert_eq!(body["push_attempted"], false);
+        assert_eq!(body["remote_confirmed"], false);
+        assert_eq!(body["publish_authorized"], false);
+        assert_eq!(body["merge_approved"], false);
+        for forbidden in [
+            leak_path.as_str(),
+            leak_email.as_str(),
+            "leak-file.txt",
+            fix.repo.to_str().unwrap(),
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden:?} in {text}");
+        }
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            remote_tip(&fix.bare_remote, "refs/heads/lead/push-dirty"),
+            None
+        );
+        assert_no_privacy_scratch_left(&hub.state);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn delivery_push_rechecks_stale_state_and_revoked_authority_after_scan_and_preflight() {
+        // Part A: mutations right after privacy scan completes (zero ls-remote, zero push).
+        for case in [
+            "pause",
+            "epoch",
+            "mode",
+            "close_ticket",
+            "move_ref",
+            "local_only",
+            "revoke_cli",
+        ] {
+            let (dir, hub, _rx) = test_hub().await;
+            let lead_branch = "lead/push-after-scan";
+            let fix =
+                setup_push_fixture(dir.path(), &hub, lead_branch, &[("ok.rs", "fn ok(){}\n")]);
+            let (cli_dev, cli_token) = hub.store.issue_local_cli_device_token("lead").unwrap();
+            let hub_cb = hub.clone();
+            let repo_cb = fix.repo.clone();
+            let base_cb = fix.base_sha.clone();
+            let dev_id = cli_dev.id.clone();
+            let case_name = case;
+            hub.set_delivery_push_test_hooks(Some(delivery_push::TestHooks {
+                python_program: None,
+                after_scan: Some(Arc::new(move || match case_name {
+                    "pause" => {
+                        hub_cb.store.set_pause(true, Some("paused".into())).unwrap();
+                    }
+                    "epoch" => {
+                        hub_cb
+                            .store
+                            .set_project_control_state(
+                                repo_cb.to_str().unwrap(),
+                                polyclave_store::ControlMode::ExternalHub,
+                                Some(2),
+                                Some("new-lead"),
+                            )
+                            .unwrap();
+                    }
+                    "mode" => {
+                        hub_cb
+                            .store
+                            .set_project_control_state(
+                                repo_cb.to_str().unwrap(),
+                                polyclave_store::ControlMode::InternalHub,
+                                Some(2),
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    "close_ticket" => {
+                        hub_cb
+                            .store
+                            .write(|db| {
+                                db.execute(
+                                    "UPDATE tickets SET status='done' WHERE id='t-push'",
+                                    [],
+                                )?;
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    "move_ref" => {
+                        git_cmd(
+                            &repo_cb,
+                            &["update-ref", "refs/heads/lead/push-after-scan", &base_cb],
+                        );
+                    }
+                    "local_only" => {
+                        hub_cb
+                            .store
+                            .set_review_policy(
+                                polyclave_proto::ReviewMode::Off,
+                                Vec::new(),
+                                2,
+                                polyclave_proto::ScmPolicy::LocalOnly,
+                            )
+                            .unwrap();
+                    }
+                    "revoke_cli" => {
+                        hub_cb.store.revoke_paired_device(&dev_id).unwrap();
+                    }
+                    _ => unreachable!(),
+                })),
+            }));
+            let app = production_router(&hub);
+            let (status, text, body) = read_json(
+                app.oneshot(post_with_token(
+                    "/api/tickets/t-push/delivery-push",
+                    &cli_token,
+                    push_payload(lead_branch, &fix.c1_sha, &fix.base_sha, 2),
+                ))
+                .await
+                .unwrap(),
+            )
+            .await;
+            let expected_status = if case == "revoke_cli" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::CONFLICT
+            };
+            assert_eq!(status, expected_status, "after_scan case={case}: {text}");
+            assert_eq!(body["push_attempted"], false, "case={case}");
+            assert_eq!(body["remote_confirmed"], false, "case={case}");
+            assert_eq!(
+                fix.pusher.ls_remote_calls.load(Ordering::SeqCst),
+                0,
+                "case={case}"
+            );
+            assert_eq!(
+                fix.pusher.push_calls.load(Ordering::SeqCst),
+                0,
+                "case={case}"
+            );
+            assert_eq!(
+                remote_tip(&fix.bare_remote, &format!("refs/heads/{lead_branch}")),
+                None,
+                "case={case}"
+            );
+            hub.close().await;
+        }
+
+        // Part B: mutations during slow ls-remote preflight (ls-remote=1, before_send=1, push=0).
+        for case in [
+            "revoke_cli",
+            "restrict_cli",
+            "pause",
+            "epoch",
+            "move_ref",
+            "close_ticket",
+            "mismatch_gate",
+            "revoke_already_published",
+        ] {
+            let (dir, hub, _rx) = test_hub().await;
+            let lead_branch = "lead/push-slow-preflight";
+            let fix =
+                setup_push_fixture(dir.path(), &hub, lead_branch, &[("ok.rs", "fn ok(){}\n")]);
+            if case == "revoke_already_published" {
+                git_cmd(
+                    &fix.repo,
+                    &[
+                        "push",
+                        fix.bare_remote.to_str().unwrap(),
+                        &format!("{}:refs/heads/{lead_branch}", fix.c1_sha),
+                    ],
+                );
+            }
+            let (cli_dev, cli_token) = hub.store.issue_local_cli_device_token("lead").unwrap();
+            let barrier = PreflightBarrier::new();
+            fix.pusher.set_barrier("org/repo", barrier.clone());
+            let app = production_router(&hub);
+            let payload = push_payload(lead_branch, &fix.c1_sha, &fix.base_sha, 2);
+            let entered = barrier.entered.notified();
+            let req_task = tokio::spawn(async move {
+                let res = app
+                    .oneshot(post_with_token(
+                        "/api/tickets/t-push/delivery-push",
+                        &cli_token,
+                        payload,
+                    ))
+                    .await
+                    .unwrap();
+                read_json(res).await
+            });
+            entered.await;
+
+            match case {
+                "revoke_cli" | "revoke_already_published" => {
+                    hub.store.revoke_paired_device(&cli_dev.id).unwrap();
+                }
+                "restrict_cli" => {
+                    hub.store
+                        .restrict_paired_device(&cli_dev.id, vec!["hub".into()])
+                        .unwrap();
+                }
+                "pause" => {
+                    hub.store.set_pause(true, Some("paused".into())).unwrap();
+                }
+                "epoch" => {
+                    hub.store
+                        .set_project_control_state(
+                            fix.repo.to_str().unwrap(),
+                            polyclave_store::ControlMode::ExternalHub,
+                            Some(2),
+                            Some("new-lead"),
+                        )
+                        .unwrap();
+                }
+                "move_ref" => {
+                    git_cmd(
+                        &fix.repo,
+                        &[
+                            "update-ref",
+                            &format!("refs/heads/{lead_branch}"),
+                            &fix.base_sha,
+                        ],
+                    );
+                }
+                "close_ticket" => {
+                    hub.store
+                        .write(|db| {
+                            db.execute("UPDATE tickets SET status='done' WHERE id='t-push'", [])?;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                "mismatch_gate" => {
+                    hub.store
+                        .create_job_branch_pr_gate(
+                            polyclave_store::NewJobBranchPrGate {
+                                run_id: "rb2000001".into(),
+                                ticket_id: "t-push".into(),
+                                repo_slug: "org/other".into(),
+                                job_branch: lead_branch.into(),
+                                base_branch: "main".into(),
+                                base_sha: fix.base_sha.clone(),
+                                head_sha: fix.c1_sha.clone(),
+                                touched_paths: vec!["ok.rs".into()],
+                            },
+                            Some("daily_heterogeneous".into()),
+                            Some(polyclave_proto::ScmPolicy::SingleAccount),
+                            None,
+                        )
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            barrier.release.notify_waiters();
+
+            let (status, text, body) = req_task.await.unwrap();
+            let expected_status = match case {
+                "revoke_cli" | "restrict_cli" | "revoke_already_published" => StatusCode::FORBIDDEN,
+                _ => StatusCode::CONFLICT,
+            };
+            assert_eq!(status, expected_status, "preflight case={case}: {text}");
+            assert_eq!(body["push_attempted"], false, "case={case}");
+            assert_eq!(body["remote_confirmed"], false, "case={case}");
+            assert_eq!(
+                fix.pusher.ls_remote_calls.load(Ordering::SeqCst),
+                1,
+                "case={case}"
+            );
+            assert_eq!(
+                fix.pusher.before_send_calls.load(Ordering::SeqCst),
+                1,
+                "case={case}"
+            );
+            assert_eq!(
+                fix.pusher.push_calls.load(Ordering::SeqCst),
+                0,
+                "case={case}"
+            );
+            if case != "revoke_already_published" {
+                assert_eq!(
+                    remote_tip(&fix.bare_remote, &format!("refs/heads/{lead_branch}")),
+                    None,
+                    "case={case}"
+                );
+            }
+            hub.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_push_serializes_competing_requests_per_destination() {
+        // 1. Same destination: second request waits until first finishes, sees already_published.
+        let (dir, hub, _rx) = test_hub().await;
+        let lead_branch = "lead/push-serial";
+        let fix = setup_push_fixture(dir.path(), &hub, lead_branch, &[("ok.rs", "fn ok(){}\n")]);
+        let barrier = PreflightBarrier::new();
+        fix.pusher.set_barrier("org/repo", barrier.clone());
+        let app = production_router(&hub);
+        let payload = push_payload(lead_branch, &fix.c1_sha, &fix.base_sha, 2);
+
+        let app1 = app.clone();
+        let p1 = payload.clone();
+        let entered = barrier.entered.notified();
+        let t1 = tokio::spawn(async move {
+            read_json(
+                app1.oneshot(post_with_token(
+                    "/api/tickets/t-push/delivery-push",
+                    "owner",
+                    p1,
+                ))
+                .await
+                .unwrap(),
+            )
+            .await
+        });
+        entered.await;
+
+        let app2 = app.clone();
+        let t2 = tokio::spawn(async move {
+            read_json(
+                app2.oneshot(post_with_token(
+                    "/api/tickets/t-push/delivery-push",
+                    "owner",
+                    payload,
+                ))
+                .await
+                .unwrap(),
+            )
+            .await
+        });
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fix.pusher.active_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fix.pusher.max_active_calls.load(Ordering::SeqCst), 1);
+
+        barrier.release.notify_waiters();
+        let (s1, tx1, b1) = t1.await.unwrap();
+        let (s2, tx2, b2) = t2.await.unwrap();
+        assert_eq!(s1, StatusCode::OK, "t1={tx1}");
+        assert_eq!(s2, StatusCode::OK, "t2={tx2}");
+        assert_eq!(b1["status"], "pushed");
+        assert_eq!(b2["status"], "already_published");
+        assert_eq!(fix.pusher.max_active_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fix.pusher.push_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fix.pusher.ls_remote_calls.load(Ordering::SeqCst), 3);
+        hub.close().await;
+
+        // 2. Different destinations: blocked push to org/repo-a does not block org/repo-b.
+        let (dir, hub, _rx) = test_hub().await;
+        let shared = Arc::new(IsolatedBareRemotePusher::default());
+        let fix_a = setup_named_push_fixture(
+            dir.path(),
+            &hub,
+            PushFixtureSpec {
+                prefix: "dpa",
+                ticket_id: "t-a",
+                hub_session_id: "hub-a",
+                lead_branch: "lead/push-a",
+                slug: "org/repo-a",
+                origin_url: Some("https://github.com/org/repo-a.git"),
+                files: &[("a.rs", "fn a(){}\n")],
+            },
+            shared.clone(),
+        );
+        let fix_b = setup_named_push_fixture(
+            dir.path(),
+            &hub,
+            PushFixtureSpec {
+                prefix: "dpb",
+                ticket_id: "t-b",
+                hub_session_id: "hub-b",
+                lead_branch: "lead/push-b",
+                slug: "org/repo-b",
+                origin_url: Some("https://github.com/org/repo-b.git"),
+                files: &[("b.rs", "fn b(){}\n")],
+            },
+            shared.clone(),
+        );
+        let barrier_a = PreflightBarrier::new();
+        shared.set_barrier("org/repo-a", barrier_a.clone());
+        let app = production_router(&hub);
+        let entered_a = barrier_a.entered.notified();
+        let app_a = app.clone();
+        let pay_a = push_payload("lead/push-a", &fix_a.c1_sha, &fix_a.base_sha, 2);
+        let task_a = tokio::spawn(async move {
+            read_json(
+                app_a
+                    .oneshot(post_with_token(
+                        "/api/tickets/t-a/delivery-push",
+                        "owner",
+                        pay_a,
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await
+        });
+        entered_a.await;
+
+        let (sb, txb, bb) = read_json(
+            app.oneshot(post_with_token(
+                "/api/tickets/t-b/delivery-push",
+                "owner",
+                push_payload("lead/push-b", &fix_b.c1_sha, &fix_b.base_sha, 2),
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            sb,
+            StatusCode::OK,
+            "repo-b must finish while repo-a waits: {txb}"
+        );
+        assert_eq!(bb["status"], "pushed");
+        assert_eq!(bb["repo_slug"], "org/repo-b");
+
+        barrier_a.release.notify_waiters();
+        let (sa, txa, ba) = task_a.await.unwrap();
+        assert_eq!(sa, StatusCode::OK, "repo-a={txa}");
+        assert_eq!(ba["status"], "pushed");
+        assert_eq!(ba["repo_slug"], "org/repo-a");
+        assert_eq!(shared.max_active_calls.load(Ordering::SeqCst), 2);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn delivery_push_sanitizes_transport_errors_and_rejects_mismatched_confirmation() {
+        let (dir, hub, _rx) = test_hub().await;
+        let lead_branch = "lead/push-sanitize";
+        let fix = setup_push_fixture(dir.path(), &hub, lead_branch, &[("ok.rs", "fn ok(){}\n")]);
+        let app = production_router(&hub);
+        let path = "/api/tickets/t-push/delivery-push";
+        let payload = push_payload(lead_branch, &fix.c1_sha, &fix.base_sha, 2);
+
+        let sentinel = "ghs_not_real_sentinel_value_42";
+        for (err, expected_status, expected_code, expected_attempted) in [
+            (
+                CandidatePushError {
+                    kind: CandidatePushErrorKind::AmbiguousTransport,
+                    reason: "push failed or timed out without confirmed remote state",
+                    push_attempted: true,
+                    observed_tips: Some(CandidateRemoteTips {
+                        main_sha: Some(format!("https://user:{sentinel}@example.invalid/r.git")),
+                        candidate_sha: Some(fix.c1_sha.clone()),
+                    }),
+                },
+                StatusCode::BAD_GATEWAY,
+                "ambiguous_transport",
+                true,
+            ),
+            (
+                CandidatePushError {
+                    kind: CandidatePushErrorKind::TimedOut,
+                    reason: "git command timed out",
+                    push_attempted: true,
+                    observed_tips: None,
+                },
+                StatusCode::GATEWAY_TIMEOUT,
+                "timed_out",
+                true,
+            ),
+            (
+                CandidatePushError {
+                    kind: CandidatePushErrorKind::CredentialUnavailable,
+                    reason: "publish credential is unavailable",
+                    push_attempted: false,
+                    observed_tips: None,
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+                "credential_unavailable",
+                false,
+            ),
+        ] {
+            *fix.pusher.forced_error.lock().unwrap() = Some(err);
+            let (status, text, body) = read_json(
+                app.clone()
+                    .oneshot(post_with_token(path, "owner", payload.clone()))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, expected_status, "body={text}");
+            assert_eq!(body["code"], expected_code);
+            assert_eq!(body["push_attempted"], expected_attempted);
+            assert_eq!(body["remote_confirmed"], false);
+            assert_eq!(body["publish_authorized"], false);
+            assert_eq!(body["merge_approved"], false);
+            assert!(!text.contains(sentinel), "leaked sentinel in {text}");
+            assert!(body.get("observed_main_sha").is_none());
+        }
+
+        // Mismatched transport confirmation fails closed with protocol_error.
+        *fix.pusher.forced_outcome.lock().unwrap() = Some(CandidatePushOutcome {
+            status: CandidatePushStatus::Pushed,
+            repo_slug: "org/other".into(),
+            lead_branch: lead_branch.into(),
+            candidate_ref: format!("refs/heads/{lead_branch}"),
+            remote_main_sha: fix.base_sha.clone(),
+            remote_candidate_sha: fix.c1_sha.clone(),
+            push_attempted: true,
+        });
+        let (status, text, body) = read_json(
+            app.oneshot(post_with_token(path, "owner", payload))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "body={text}");
+        assert_eq!(body["code"], "protocol_error");
+        assert_eq!(body["reason"], "protocol_mismatch");
+        assert_eq!(body["remote_confirmed"], false);
+        assert_eq!(body["publish_authorized"], false);
+        assert_eq!(body["merge_approved"], false);
+        hub.close().await;
+    }
+}

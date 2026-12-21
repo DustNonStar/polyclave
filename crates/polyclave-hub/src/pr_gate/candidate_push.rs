@@ -204,6 +204,12 @@ impl fmt::Display for CandidatePushError {
 
 impl std::error::Error for CandidatePushError {}
 
+/// Host callback invoked after remote preflight (`ls-remote`) validates baseline
+/// and candidate state, immediately before returning `AlreadyPublished` or
+/// spawning `git push`. Returning `Err` aborts with `push_attempted: false`.
+pub type BeforeSendCheck =
+    Arc<dyn Fn() -> std::result::Result<(), CandidatePushError> + Send + Sync>;
+
 /// Trait seam for host-level gating and isolated router tests.
 pub trait CandidatePusher: Send + Sync {
     fn read_remote_tips<'a>(
@@ -216,6 +222,12 @@ pub trait CandidatePusher: Send + Sync {
     fn push_candidate<'a>(
         &'a self,
         req: CandidatePushRequest,
+    ) -> BoxFuture<'a, std::result::Result<CandidatePushOutcome, CandidatePushError>>;
+
+    fn push_candidate_guarded<'a>(
+        &'a self,
+        req: CandidatePushRequest,
+        before_send: BeforeSendCheck,
     ) -> BoxFuture<'a, std::result::Result<CandidatePushOutcome, CandidatePushError>>;
 }
 
@@ -410,6 +422,18 @@ impl CandidateGitPusher {
         &self,
         req: &CandidatePushRequest,
     ) -> std::result::Result<CandidatePushOutcome, CandidatePushError> {
+        self.push_candidate_guarded_blocking(req, None)
+    }
+
+    /// Same as [`Self::push_candidate_blocking`], invoking `before_send` right
+    /// after remote preflight (`ls-remote`) confirms baseline and candidate
+    /// state, and strictly before returning `AlreadyPublished` or spawning
+    /// `git push`.
+    pub fn push_candidate_guarded_blocking(
+        &self,
+        req: &CandidatePushRequest,
+        before_send: Option<&dyn Fn() -> std::result::Result<(), CandidatePushError>>,
+    ) -> std::result::Result<CandidatePushOutcome, CandidatePushError> {
         let url = self.remote_url(&req.target)?;
         validate_lead_branch(&req.lead_branch).map_err(|msg| {
             CandidatePushError::preflight(CandidatePushErrorKind::InvalidInput, msg)
@@ -484,6 +508,12 @@ impl CandidateGitPusher {
 
         if let Some(remote_candidate) = preflight.candidate_sha.as_deref() {
             if remote_candidate == req.expected_sha {
+                if let Some(check) = before_send {
+                    check().map_err(|mut err| {
+                        err.push_attempted = false;
+                        err
+                    })?;
+                }
                 return Ok(CandidatePushOutcome {
                     status: CandidatePushStatus::AlreadyPublished,
                     repo_slug: req.target.repo_slug().to_owned(),
@@ -499,6 +529,13 @@ impl CandidateGitPusher {
                 "remote candidate branch already exists at a different commit",
                 preflight,
             ));
+        }
+
+        if let Some(check) = before_send {
+            check().map_err(|mut err| {
+                err.push_attempted = false;
+                err
+            })?;
         }
 
         let (marker_path, marker_arg) = scratch.next_hook_marker()?;
@@ -599,6 +636,27 @@ impl CandidatePusher for CandidateGitPusher {
                         None,
                     )
                 })?
+        })
+    }
+
+    fn push_candidate_guarded<'a>(
+        &'a self,
+        req: CandidatePushRequest,
+        before_send: BeforeSendCheck,
+    ) -> BoxFuture<'a, std::result::Result<CandidatePushOutcome, CandidatePushError>> {
+        let pusher = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                pusher.push_candidate_guarded_blocking(&req, Some(before_send.as_ref()))
+            })
+            .await
+            .map_err(|_| {
+                CandidatePushError::after_push(
+                    CandidatePushErrorKind::AmbiguousTransport,
+                    "candidate push task terminated unexpectedly",
+                    None,
+                )
+            })?
         })
     }
 }
@@ -2869,5 +2927,94 @@ mod tests {
                 candidate_sha: Some(fix.c2_sha.clone()),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn guarded_push_runs_before_send_after_preflight_and_aborts_without_push() {
+        use std::sync::atomic::AtomicBool;
+
+        let fix = setup_fixture();
+        let pusher = CandidateGitPusher::with_local_base(&fix.github).with_token(SENTINEL_TOKEN);
+        let tip_of = |remote: &Path, name: &str| {
+            remote_refs(remote)
+                .into_iter()
+                .find(|(r, _)| r == name)
+                .map(|(_, oid)| oid)
+        };
+
+        // Case A: before_send refuses after ls-remote preflight on a fresh branch.
+        let saw_check = Arc::new(AtomicBool::new(false));
+        let saw_check_cb = saw_check.clone();
+        let remote_for_cb = fix.remote.clone();
+        let err = pusher
+            .push_candidate_guarded(
+                req(&fix, "lead/guarded-abort", &fix.c2_sha, &fix.base_sha),
+                Arc::new(move || {
+                    saw_check_cb.store(true, Ordering::SeqCst);
+                    assert!(remote_refs(&remote_for_cb)
+                        .into_iter()
+                        .all(|(r, _)| r != "refs/heads/lead/guarded-abort"));
+                    Err(CandidatePushError::after_push(
+                        CandidatePushErrorKind::InvalidInput,
+                        "refused by host",
+                        None,
+                    ))
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(saw_check.load(Ordering::SeqCst));
+        assert_eq!(err.kind, CandidatePushErrorKind::InvalidInput);
+        assert!(
+            !err.push_attempted,
+            "before_send refusal must always report push_attempted=false"
+        );
+        assert_eq!(tip_of(&fix.remote, "refs/heads/lead/guarded-abort"), None);
+        assert_eq!(
+            tip_of(&fix.remote, REMOTE_MAIN_REF),
+            Some(fix.base_sha.clone())
+        );
+
+        // Case B: guarded push succeeds when before_send approves.
+        let approved = pusher
+            .push_candidate_guarded(
+                req(&fix, "lead/guarded-ok", &fix.c2_sha, &fix.base_sha),
+                Arc::new(|| Ok(())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approved.status, CandidatePushStatus::Pushed);
+        assert!(approved.push_attempted);
+        assert_eq!(
+            tip_of(&fix.remote, "refs/heads/lead/guarded-ok"),
+            Some(fix.c2_sha.clone())
+        );
+
+        // Case C: before_send refusal also blocks AlreadyPublished on repeat.
+        let repeat_err = pusher
+            .push_candidate_guarded(
+                req(&fix, "lead/guarded-ok", &fix.c2_sha, &fix.base_sha),
+                Arc::new(|| {
+                    Err(CandidatePushError::preflight(
+                        CandidatePushErrorKind::InvalidInput,
+                        "revoked during preflight",
+                    ))
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(repeat_err.kind, CandidatePushErrorKind::InvalidInput);
+        assert!(!repeat_err.push_attempted);
+
+        // Case D: repeat succeeds as AlreadyPublished once before_send approves.
+        let repeat_ok = pusher
+            .push_candidate_guarded(
+                req(&fix, "lead/guarded-ok", &fix.c2_sha, &fix.base_sha),
+                Arc::new(|| Ok(())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeat_ok.status, CandidatePushStatus::AlreadyPublished);
+        assert!(!repeat_ok.push_attempted);
     }
 }
