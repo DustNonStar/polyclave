@@ -23,6 +23,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod ci_status;
+
 struct BodyReadHookGuard;
 
 #[test]
@@ -1254,7 +1256,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
 fn lead_tool_list_sets_mcp_annotations() {
     let tools = crate::lead_mcp_tools::lead_tool_list();
     let arr = tools.as_array().expect("lead_tool_list must return array");
-    assert_eq!(arr.len(), 26);
+    assert_eq!(arr.len(), 27);
     for name in [
         "register_project",
         "list_projects",
@@ -1269,6 +1271,7 @@ fn lead_tool_list_sets_mcp_annotations() {
         "preview_delivery",
         "run_privacy_scan",
         "push_branch",
+        "get_ci_status",
     ] {
         assert_eq!(
             arr.iter().filter(|tool| tool["name"] == name).count(),
@@ -1287,6 +1290,7 @@ fn lead_tool_list_sets_mcp_annotations() {
         "get_control_mode",
         "preview_delivery",
         "run_privacy_scan",
+        "get_ci_status",
     ];
     let orchestration = [
         "create_ticket",
@@ -1344,7 +1348,15 @@ fn lead_tool_list_sets_mcp_annotations() {
         );
         assert_eq!(
             ann.get("openWorldHint").and_then(Value::as_bool),
-            Some(["open_pr_gate", "approve_pr_gate", "push_branch"].contains(&name)),
+            Some(
+                [
+                    "open_pr_gate",
+                    "approve_pr_gate",
+                    "push_branch",
+                    "get_ci_status"
+                ]
+                .contains(&name)
+            ),
             "{name}"
         );
         if read_only.contains(&name) {

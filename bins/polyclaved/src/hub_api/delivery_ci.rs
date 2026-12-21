@@ -544,52 +544,138 @@ fn redact_url_spans(input: &str) -> String {
     out
 }
 
-fn redact_token_like_words(input: &str) -> String {
+const TOKEN_PREFIXES: &[&str] = &[
+    concat!("github", "_", "pat", "_"),
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+];
+
+fn is_token_tail_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_bearer_prev_ok(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+}
+
+fn is_bearer_token_stop(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '\\' | ')' | ']' | '}' | '>' | ',' | ';' | '`'
+        )
+}
+
+fn redact_bearer_values(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut prev_bearer = false;
-    for chunk in input.split_inclusive(char::is_whitespace) {
-        let ws_start = chunk.find(char::is_whitespace).unwrap_or(chunk.len());
-        let (word, ws) = chunk.split_at(ws_start);
-        if prev_bearer && !word.is_empty() {
-            out.push_str("[redacted-token]");
-            prev_bearer = false;
-            out.push_str(ws);
-            continue;
-        }
-        let trimmed = word.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.'
-            )
-        });
-        if trimmed.eq_ignore_ascii_case("bearer") {
-            prev_bearer = true;
-            out.push_str(word);
-            out.push_str(ws);
-            continue;
-        }
-        let mut replaced = false;
-        for prefix in [
-            concat!("github", "_", "pat", "_"),
-            "ghp_",
-            "gho_",
-            "ghs_",
-            "ghu_",
-        ] {
-            if let Some(tail) = trimmed.strip_prefix(prefix) {
-                if tail.len() >= 8 && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    out.push_str("[redacted-token]");
-                    replaced = true;
+    let mut i = 0usize;
+    while i < input.len() {
+        let rest = &input[i..];
+        let prev = out.chars().next_back();
+        if is_bearer_prev_ok(prev)
+            && rest.len() >= 6
+            && rest.as_bytes()[..6].eq_ignore_ascii_case(b"bearer")
+        {
+            let mut j = i + 6;
+            // Allow an optional closing quote right after "bearer" only when
+            // followed by ':' or '=' (e.g., `{"bearer": "secret"}`).
+            let mut quote_then_sep = false;
+            if let Some(q @ ('"' | '\'')) = input[j..].chars().next() {
+                let after_q = input[j + q.len_utf8()..].trim_start();
+                if after_q.starts_with(':') || after_q.starts_with('=') {
+                    quote_then_sep = true;
+                    j += q.len_utf8();
+                }
+            }
+            let sep_start = j;
+            let mut saw_ws = false;
+            let mut saw_kv = false;
+            let mut k = j;
+            while k < input.len() {
+                let ch = input[k..].chars().next().expect("valid char boundary");
+                if ch.is_whitespace() {
+                    saw_ws = true;
+                    k += ch.len_utf8();
+                } else if !saw_kv && matches!(ch, ':' | '=') {
+                    saw_kv = true;
+                    k += ch.len_utf8();
+                } else {
                     break;
                 }
             }
+            if (saw_ws || saw_kv) && (!quote_then_sep || saw_kv) && k < input.len() {
+                let mut tok_start = k;
+                let mut open_quote: Option<char> = None;
+                if let Some(q @ ('"' | '\'')) = input[tok_start..].chars().next() {
+                    open_quote = Some(q);
+                    tok_start += q.len_utf8();
+                }
+                let tok_end = match open_quote {
+                    Some(q) => input[tok_start..]
+                        .find(|c: char| c == q || c.is_whitespace())
+                        .map_or(input.len(), |off| tok_start + off),
+                    None => input[tok_start..]
+                        .find(is_bearer_token_stop)
+                        .map_or(input.len(), |off| tok_start + off),
+                };
+                if tok_end > tok_start {
+                    out.push_str(&input[i..sep_start]);
+                    out.push_str(&input[sep_start..tok_start]);
+                    let token = &input[tok_start..tok_end];
+                    if token == "[redacted-token]" || token == "[redacted-url]" {
+                        out.push_str(token);
+                    } else {
+                        out.push_str("[redacted-token]");
+                    }
+                    i = tok_end;
+                    continue;
+                }
+            }
         }
-        if !replaced {
-            out.push_str(word);
-        }
-        out.push_str(ws);
+        let ch = rest.chars().next().expect("valid char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
+}
+
+fn redact_token_prefixes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let mut matched = false;
+        if prev_ok {
+            for prefix in TOKEN_PREFIXES {
+                if bytes[i..].starts_with(prefix.as_bytes()) {
+                    let tail_start = i + prefix.len();
+                    let mut tail_end = tail_start;
+                    while tail_end < bytes.len() && is_token_tail_byte(bytes[tail_end]) {
+                        tail_end += 1;
+                    }
+                    if tail_end - tail_start >= 8 {
+                        out.push_str("[redacted-token]");
+                        i = tail_end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = input[i..].chars().next().expect("valid char boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn redact_token_like_words(input: &str) -> String {
+    redact_token_prefixes(&redact_bearer_values(input))
 }
 
 fn sanitize_text(raw: &str, max_bytes: usize, repo_cwd: &str) -> String {
