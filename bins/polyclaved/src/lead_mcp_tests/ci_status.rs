@@ -1188,20 +1188,42 @@ async fn get_ci_status_real_router_isolated_e2e_and_no_leaks() {
     );
     assert_eq!(ext["result"]["isError"], false, "{ext}");
 
-    // 2. ReadOnly and Legacy tokens denied with 403 and 0 SCM calls.
-    for (id, tok) in [(3, reader_token.as_str()), (4, legacy_token.as_str())] {
-        std::fs::write(&auth_file, format!("{tok}\n")).unwrap();
-        let denied = parse_http_error_json(
-            &call(
-                id,
-                "get_ci_status",
-                ci_args("t-dp", lead_branch, &c2_sha, &base_sha, 2),
-            ),
-            403,
-        );
-        assert_eq!(denied["ci_satisfied"], false);
-        assert_eq!(denied["merge_approved"], false);
-    }
+    // 2a. ReadOnly token is rejected by auth::require middleware before the router with an empty HTTP 403 and 0 SCM calls.
+    std::fs::write(&auth_file, format!("{reader_token}\n")).unwrap();
+    let readonly_denied = call(
+        3,
+        "get_ci_status",
+        ci_args("t-dp", lead_branch, &c2_sha, &base_sha, 2),
+    );
+    assert_eq!(
+        readonly_denied["result"]["isError"], true,
+        "{readonly_denied}"
+    );
+    assert_eq!(
+        readonly_denied["result"]["content"][0]["text"].as_str(),
+        Some("HTTP 403: "),
+        "expected empty HTTP 403 from auth middleware, got: {readonly_denied}"
+    );
+    assert_eq!(scm.call_count(), 0);
+
+    // 2b. Legacy token passes middleware but is denied by the delivery_ci handler with structured HTTP 403 and 0 SCM calls.
+    std::fs::write(&auth_file, format!("{legacy_token}\n")).unwrap();
+    let legacy_denied = parse_http_error_json(
+        &call(
+            4,
+            "get_ci_status",
+            ci_args("t-dp", lead_branch, &c2_sha, &base_sha, 2),
+        ),
+        403,
+    );
+    assert_eq!(legacy_denied["code"], "forbidden");
+    assert_eq!(legacy_denied["reason"], "forbidden");
+    assert_eq!(legacy_denied["message"], "Owner token required");
+    assert_eq!(legacy_denied["verdict"], "incomplete");
+    assert_eq!(legacy_denied["ci_satisfied"], false);
+    assert_eq!(legacy_denied["read_complete"], false);
+    assert_eq!(legacy_denied["publish_authorized"], false);
+    assert_eq!(legacy_denied["merge_approved"], false);
     assert_eq!(scm.call_count(), 0);
 
     // 3. LocalCli and Owner succeed with exact bounded evidence, 1 SCM call per read, no mutations.
