@@ -411,6 +411,28 @@ pub(crate) fn lead_tool_list() -> Value {
                     "expected_sha": { "type": "string", "description": "Expected 40-character lowercase hex candidate commit SHA." }
                 }
             }
+        },
+        {
+            "name": "run_privacy_scan",
+            "description": "Run the host's trusted read-only privacy scan against an exact local lead/<job> candidate range (expected_base_sha..expected_sha) bound to ticket_id and positive expected_epoch, distinguishing clean, findings, incomplete, and stale (409) without returning paths or matched bytes, modifying refs, contacting remotes, or authorizing push or publication.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["ticket_id", "lead_branch", "expected_sha", "expected_base_sha", "expected_epoch"],
+                "additionalProperties": false,
+                "properties": {
+                    "ticket_id": { "type": "string", "description": "Active Ticket ID." },
+                    "lead_branch": { "type": "string", "description": "Short local lead/<job> branch name (no refs/heads/ prefix or refspec syntax)." },
+                    "expected_sha": { "type": "string", "description": "Expected 40-character lowercase hex candidate head commit SHA." },
+                    "expected_base_sha": { "type": "string", "description": "Expected 40-character lowercase hex baseline main commit SHA." },
+                    "expected_epoch": { "type": "integer", "minimum": 1, "description": "Expected positive project control epoch." }
+                }
+            }
         }
     ]);
     let arr = tools.as_array_mut().expect("tool array");
@@ -581,6 +603,7 @@ pub(crate) fn dispatch_tool_with_cancel(
         "get_control_mode" => tool_get_control_mode(config, args, cancel),
         "set_control_mode" => tool_set_control_mode(config, args, cancel),
         "preview_delivery" => tool_preview_delivery(config, args, cancel),
+        "run_privacy_scan" => tool_run_privacy_scan(config, args, cancel),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -637,13 +660,10 @@ fn tool_set_control_mode(
     )?;
     let repo_cwd = required_str(args, "repo_cwd")?.trim();
     let control_mode = required_enum(args, "control_mode", ALLOWED_CONTROL_MODES)?;
-    let expected_epoch = match args.get("expected_epoch") {
-        None => None,
-        Some(v) => Some(
-            v.as_i64()
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| "expected_epoch must be a positive integer".to_owned())?,
-        ),
+    let expected_epoch = if args.get("expected_epoch").is_some() {
+        Some(required_positive_i64(args, "expected_epoch")?)
+    } else {
+        None
     };
     let controller_label = optional_non_empty_str(args, "controller_label")?.map(str::trim);
     let mut body = json!({
@@ -679,14 +699,7 @@ fn tool_preview_delivery(
     let ticket_id = required_id(args, "ticket_id")?;
     let lead_branch = required_str(args, "lead_branch")?;
     validate_short_lead_branch(lead_branch)?;
-    let expected_sha = required_str(args, "expected_sha")?;
-    if expected_sha.len() != 40
-        || !expected_sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("expected_sha must be a 40-character lowercase hex commit SHA".to_owned());
-    }
+    let expected_sha = required_lower_sha1(args, "expected_sha")?;
     let body = json!({
         "lead_branch": lead_branch,
         "expected_sha": expected_sha,
@@ -699,6 +712,65 @@ fn tool_preview_delivery(
         Some(&body),
         Some(cancel),
     )
+}
+
+fn tool_run_privacy_scan(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    require_allowed_args(
+        args,
+        "run_privacy_scan",
+        &[
+            "ticket_id",
+            "lead_branch",
+            "expected_sha",
+            "expected_base_sha",
+            "expected_epoch",
+        ],
+    )?;
+    let ticket_id = required_id(args, "ticket_id")?;
+    let lead_branch = required_str(args, "lead_branch")?;
+    validate_short_lead_branch(lead_branch)?;
+    let expected_sha = required_lower_sha1(args, "expected_sha")?;
+    let expected_base_sha = required_lower_sha1(args, "expected_base_sha")?;
+    let expected_epoch = required_positive_i64(args, "expected_epoch")?;
+    let body = json!({
+        "lead_branch": lead_branch,
+        "expected_sha": expected_sha,
+        "expected_base_sha": expected_base_sha,
+        "expected_epoch": expected_epoch,
+    });
+    daemon_request_with_cancel(
+        config.port,
+        &config.state_dir,
+        "POST",
+        &format!("/api/tickets/{ticket_id}/delivery-privacy"),
+        Some(&body),
+        Some(cancel),
+    )
+}
+
+fn required_lower_sha1<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    let sha = required_str(args, key)?;
+    if sha.len() != 40
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(format!(
+            "{key} must be a 40-character lowercase hex commit SHA"
+        ));
+    }
+    Ok(sha)
+}
+
+fn required_positive_i64(args: &Value, key: &str) -> Result<i64, String> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("{key} must be a positive integer"))
 }
 
 fn validate_short_lead_branch(branch: &str) -> Result<(), String> {

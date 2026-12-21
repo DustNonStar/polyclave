@@ -1254,7 +1254,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
 fn lead_tool_list_sets_mcp_annotations() {
     let tools = crate::lead_mcp_tools::lead_tool_list();
     let arr = tools.as_array().expect("lead_tool_list must return array");
-    assert_eq!(arr.len(), 24);
+    assert_eq!(arr.len(), 25);
     for name in [
         "register_project",
         "list_projects",
@@ -1267,6 +1267,7 @@ fn lead_tool_list_sets_mcp_annotations() {
         "get_control_mode",
         "set_control_mode",
         "preview_delivery",
+        "run_privacy_scan",
     ] {
         assert_eq!(
             arr.iter().filter(|tool| tool["name"] == name).count(),
@@ -1284,6 +1285,7 @@ fn lead_tool_list_sets_mcp_annotations() {
         "get_pr_gate",
         "get_control_mode",
         "preview_delivery",
+        "run_privacy_scan",
     ];
     let orchestration = [
         "create_ticket",
@@ -2726,6 +2728,24 @@ fn setup_delivery_preview_fixture(
     store: &Store,
     lead_branch: &str,
 ) -> (PathBuf, PathBuf, String, String, String) {
+    setup_delivery_ticket_fixture(
+        dir,
+        store,
+        lead_branch,
+        "fixture@example.invalid",
+        "worker@example.invalid",
+        None,
+    )
+}
+
+fn setup_delivery_ticket_fixture(
+    dir: &std::path::Path,
+    store: &Store,
+    lead_branch: &str,
+    base_email: &str,
+    worker_email: &str,
+    extra_file: Option<(&str, &str)>,
+) -> (PathBuf, PathBuf, String, String, String) {
     let raw_repo = dir.join("repo");
     std::fs::create_dir_all(&raw_repo).unwrap();
     let repo = polyclave_os::canonical_real_path(&raw_repo).unwrap();
@@ -2733,7 +2753,7 @@ fn setup_delivery_preview_fixture(
     dp_git(&repo, &["config", "core.autocrlf", "false"]);
     dp_git(&repo, &["config", "core.eol", "lf"]);
     dp_git(&repo, &["config", "user.name", "Fixture"]);
-    dp_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    dp_git(&repo, &["config", "user.email", base_email]);
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();
     dp_git(&repo, &["add", "."]);
@@ -2759,7 +2779,7 @@ fn setup_delivery_preview_fixture(
     dp_git(&work, &["config", "core.autocrlf", "false"]);
     dp_git(&work, &["config", "core.eol", "lf"]);
     dp_git(&work, &["config", "user.name", "Worker"]);
-    dp_git(&work, &["config", "user.email", "worker@example.invalid"]);
+    dp_git(&work, &["config", "user.email", worker_email]);
     std::fs::write(work.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
     dp_git(&work, &["add", "."]);
     dp_git(
@@ -2796,6 +2816,13 @@ fn setup_delivery_preview_fixture(
     let run_git_2 = mirrors.admit(&repo, &run2_id, lead_branch).unwrap();
     dp_git(&work, &["checkout", "-B", "task2", &c1_sha]);
     std::fs::write(work.join("src/two.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+    if let Some((rel_path, content)) = extra_file {
+        let dest = work.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(dest, content).unwrap();
+    }
     dp_git(&work, &["add", "."]);
     dp_git(
         &work,
@@ -3609,4 +3636,915 @@ async fn preview_delivery_real_router_covers_plan_cases_without_mutations_or_lea
     srv_stdio.await.unwrap();
     hub.close().await;
     srv.abort();
+}
+
+async fn start_delivery_mcp_harness(
+    dir: &std::path::Path,
+    store: &Store,
+    owner_token: &str,
+) -> (
+    PathBuf,
+    mpsc::Sender<String>,
+    mpsc::Receiver<Value>,
+    tokio::task::JoinHandle<()>,
+    Hub,
+    tokio::task::JoinHandle<()>,
+) {
+    let runs = RunManager::new(store.clone(), Arc::new(MirrorManager::new(dir).unwrap()));
+    let runner = TurnRunner::new(
+        runs.clone(),
+        dir,
+        "lead-delivery-privacy-host".into(),
+        RunnerConfig {
+            supervisor: "offline".into(),
+            mcp_url: format!("http://{}:1/mcp", Ipv4Addr::LOCALHOST),
+            codex: "offline".into(),
+            claude: "offline".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (stream, _rx) = tokio::sync::broadcast::channel(16);
+    let hub = Hub::new(
+        store.clone(),
+        runs.clone(),
+        runner.clone(),
+        "lead-delivery-privacy-host".into(),
+        dir.to_path_buf(),
+        stream.clone(),
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let auth_file = crate::local_auth_path(dir);
+    std::fs::write(&auth_file, format!("{owner_token}\n")).unwrap();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: store.clone(),
+            runs,
+            runner,
+            stream,
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store(owner_token.to_owned(), port, Some(store.clone())),
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.to_path_buf(),
+    };
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<Value>();
+    let srv_stdio = tokio::task::spawn_blocking(move || {
+        let reader = ChannelBufReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = ChannelLineWriter {
+            tx: out_tx,
+            pending: Vec::new(),
+        };
+        serve_stdio(&cfg, reader, &mut writer).unwrap();
+    });
+    (auth_file, in_tx, out_rx, srv_stdio, hub, srv)
+}
+
+fn call_mcp_checked(
+    in_tx: &mpsc::Sender<String>,
+    out_rx: &mpsc::Receiver<Value>,
+    id: u64,
+    name: &str,
+    arguments: Value,
+    secrets: &[&str],
+) -> Value {
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+        ))
+        .unwrap();
+    let reply = out_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(reply["id"], id);
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    for secret in secrets {
+        assert!(
+            !text.contains(secret),
+            "{name} (id={id}) leaked forbidden value into reply: {text}"
+        );
+    }
+    reply
+}
+
+fn parse_stale_409(reply: &Value) -> Value {
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let body_str = text
+        .strip_prefix("HTTP 409: ")
+        .unwrap_or_else(|| panic!("expected HTTP 409 stale reply, got: {text}"));
+    let body: Value = serde_json::from_str(body_str)
+        .unwrap_or_else(|e| panic!("expected JSON 409 body ({e}): {body_str}"));
+    assert_eq!(body["code"], "stale", "{body}");
+    assert_eq!(body["status"], "stale", "{body}");
+    assert_eq!(body["passed"], false, "{body}");
+    assert_eq!(body["publish_authorized"], false, "{body}");
+    body
+}
+
+#[test]
+fn run_privacy_scan_schema_is_strict_and_never_implies_push_auth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = LeadMcpConfig {
+        port: 4310,
+        state_dir: tmp.path().to_path_buf(),
+    };
+    let replies = run_rpc(
+        &cfg,
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})],
+    );
+    let arr = replies[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        arr.iter()
+            .filter(|t| t["name"] == "run_privacy_scan")
+            .count(),
+        1,
+        "run_privacy_scan must appear exactly once in tools/list"
+    );
+    let tool = arr
+        .iter()
+        .find(|t| t["name"] == "run_privacy_scan")
+        .unwrap();
+    assert_eq!(
+        tool["annotations"],
+        json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!([
+            "ticket_id",
+            "lead_branch",
+            "expected_sha",
+            "expected_base_sha",
+            "expected_epoch"
+        ])
+    );
+    let props = tool["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 5);
+    for key in [
+        "ticket_id",
+        "lead_branch",
+        "expected_sha",
+        "expected_base_sha",
+    ] {
+        assert_eq!(
+            props[key]["type"], "string",
+            "expected string type for {key}"
+        );
+    }
+    assert_eq!(props["expected_epoch"]["type"], "integer");
+    assert_eq!(props["expected_epoch"]["minimum"], 1);
+    for forbidden in [
+        "repo_cwd",
+        "remote_url",
+        "credentials",
+        "refspec",
+        "base_branch",
+        "scanner_path",
+        "flags",
+        "args",
+        "command",
+        "authorization",
+        "publish",
+    ] {
+        assert!(
+            !props.contains_key(forbidden),
+            "{forbidden} must not be exposed in run_privacy_scan schema"
+        );
+    }
+    let desc = tool["description"].as_str().unwrap().to_ascii_lowercase();
+    for term in ["clean", "findings", "incomplete", "stale", "authoriz"] {
+        assert!(desc.contains(term), "description missing {term}: {desc}");
+    }
+}
+
+#[test]
+fn run_privacy_scan_rejects_invalid_args_before_http() {
+    let cfg = LeadMcpConfig {
+        port: 1,
+        state_dir: PathBuf::new(),
+    };
+    let head_sha = "0123456789abcdef0123456789abcdef01234567";
+    let base_sha = "fedcba9876543210fedcba9876543210fedcba98";
+    let upper_sha = "0123456789ABCDEF0123456789ABCDEF01234567";
+    let non_hex_sha = "0123456789abcdef0123456789abcdef0123456z";
+    let sha_39 = &head_sha[..39];
+    let sha_41 = format!("{head_sha}a");
+
+    let valid = |key: &str, value: Value| {
+        let mut obj = json!({
+            "ticket_id": "t-1",
+            "lead_branch": "lead/job",
+            "expected_sha": head_sha,
+            "expected_base_sha": base_sha,
+            "expected_epoch": 2
+        });
+        obj[key] = value;
+        obj
+    };
+    let mut cases: Vec<Value> = vec![
+        json!({}),
+        json!({"lead_branch": "lead/job", "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2}),
+        json!({"ticket_id": "t-1", "expected_sha": head_sha, "expected_base_sha": base_sha, "expected_epoch": 2}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_base_sha": base_sha, "expected_epoch": 2}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": head_sha, "expected_epoch": 2}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": head_sha, "expected_base_sha": base_sha}),
+    ];
+    for bad in [
+        json!(""),
+        json!("   "),
+        json!("../bad"),
+        json!("t/1"),
+        json!("t?x=1"),
+        json!("t#frag"),
+        json!("t%2f1"),
+        json!(" t-1 "),
+        json!(123),
+        json!(null),
+    ] {
+        cases.push(valid("ticket_id", bad));
+    }
+    for bad in [
+        json!(""),
+        json!("main"),
+        json!("refs/heads/lead/job"),
+        json!("lead/"),
+        json!("lead/bad branch"),
+        json!("lead/a:b"),
+        json!("lead/a..b"),
+        json!("lead/a@{0}"),
+        json!(" lead/job"),
+        json!("lead/job "),
+        json!("lead/a\nb"),
+        json!(42),
+    ] {
+        cases.push(valid("lead_branch", bad));
+    }
+    for sha_key in ["expected_sha", "expected_base_sha"] {
+        for bad in [
+            json!(""),
+            json!("0123456789ab"),
+            json!(upper_sha),
+            json!(non_hex_sha),
+            json!(sha_39),
+            json!(sha_41),
+            json!(format!(" {head_sha}")),
+            json!(format!("{head_sha} ")),
+            json!(99),
+            json!(null),
+        ] {
+            cases.push(valid(sha_key, bad));
+        }
+    }
+    for bad in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("2"),
+        json!(true),
+        json!(null),
+        json!(u64::MAX),
+    ] {
+        cases.push(valid("expected_epoch", bad));
+    }
+    for (k, v) in [
+        ("repo_cwd", json!("/tmp/repo")),
+        ("remote_url", json!("https://example.invalid/r.git")),
+        ("credentials", json!("tok")),
+        ("refspec", json!("HEAD:refs/heads/main")),
+        ("base_branch", json!("main")),
+        ("scanner_path", json!("/tmp/evil.py")),
+        ("flags", json!(["--no-verify"])),
+        ("args", json!(["HEAD"])),
+        ("extra", json!(true)),
+    ] {
+        cases.push(valid(k, v));
+    }
+
+    let reqs: Vec<Value> = cases
+        .iter()
+        .enumerate()
+        .map(|(idx, args)| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "tools/call",
+                "params": { "name": "run_privacy_scan", "arguments": args }
+            })
+        })
+        .collect();
+    let replies = run_rpc(&cfg, &reqs);
+    assert_eq!(replies.len(), cases.len());
+    for (reply, args) in replies.iter().zip(cases.iter()) {
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "run_privacy_scan({args}) should fail validation: {reply}"
+        );
+        let msg = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            !msg.contains("daemon auth file"),
+            "run_privacy_scan({args}) reached auth/HTTP path: {msg}"
+        );
+        assert!(
+            !msg.contains("connect"),
+            "run_privacy_scan({args}) reached HTTP connect: {msg}"
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("unknown tool"),
+            "run_privacy_scan({args}) hit unknown tool: {msg}"
+        );
+    }
+}
+
+#[test]
+fn run_privacy_scan_preserves_statuses_and_redacts_daemon_output() {
+    let cred = "fixture-privacy-bearer-secret-8181";
+    let head_sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let base_sha = "1111111111111111111111111111111111111111";
+    let recorded: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec = recorded.clone();
+    let (port, handle) = spawn_mock_daemon(
+        Arc::new((Mutex::new(false), Condvar::new())),
+        move |method, path, _auth, body| {
+            rec.lock()
+                .unwrap()
+                .push((method.to_owned(), path.to_owned(), body.to_owned()));
+            match (method, path) {
+                ("POST", "/api/tickets/t-clean/delivery-privacy") => (
+                    200,
+                    json!({
+                        "status": "clean",
+                        "passed": true,
+                        "publish_authorized": false,
+                        "echo": format!("leaked {cred}")
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/tickets/t-findings/delivery-privacy") => (
+                    200,
+                    json!({
+                        "status": "findings",
+                        "passed": false,
+                        "publish_authorized": false,
+                        "finding_count": 1,
+                        "finding_rules": ["email address"],
+                        "reason": "privacy_findings"
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/tickets/t-incomplete/delivery-privacy") => (
+                    200,
+                    json!({
+                        "status": "incomplete",
+                        "passed": false,
+                        "publish_authorized": false,
+                        "finding_count": 0,
+                        "finding_rules": [],
+                        "reason": "scanner_timeout",
+                        "echo": format!("leaked {cred}")
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/tickets/t-stale/delivery-privacy") => (
+                    409,
+                    json!({
+                        "status": "stale",
+                        "passed": false,
+                        "publish_authorized": false,
+                        "reason": "control_epoch_changed",
+                        "code": "stale",
+                        "message": format!("refused with {cred}")
+                    })
+                    .to_string(),
+                ),
+                _ => (404, "not found".to_owned()),
+            }
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(crate::local_auth_path(tmp.path()), format!("{cred}\n")).unwrap();
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: tmp.path().to_path_buf(),
+    };
+    let req = |id: u64, ticket_id: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "run_privacy_scan",
+                "arguments": {
+                    "ticket_id": ticket_id,
+                    "lead_branch": "lead/job",
+                    "expected_sha": head_sha,
+                    "expected_base_sha": base_sha,
+                    "expected_epoch": 2
+                }
+            }
+        })
+    };
+    let replies = run_rpc(
+        &cfg,
+        &[
+            req(1, "t-clean"),
+            req(2, "t-findings"),
+            req(3, "t-incomplete"),
+            req(4, "t-stale"),
+        ],
+    );
+
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    let clean_text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!clean_text.contains(cred));
+    assert!(clean_text.contains("[REDACTED]"));
+    let clean_body: Value = serde_json::from_str(clean_text).unwrap();
+    assert_eq!(clean_body["status"], "clean");
+    assert_eq!(clean_body["passed"], true);
+    assert_eq!(clean_body["publish_authorized"], false);
+
+    assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
+    let findings_body: Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(findings_body["status"], "findings");
+    assert_eq!(findings_body["passed"], false);
+    assert_eq!(findings_body["publish_authorized"], false);
+    assert_eq!(findings_body["finding_count"], 1);
+    assert_eq!(findings_body["finding_rules"], json!(["email address"]));
+    assert_eq!(findings_body["reason"], "privacy_findings");
+
+    assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
+    let inc_text = replies[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!inc_text.contains(cred));
+    assert!(inc_text.contains("[REDACTED]"));
+    let inc_body: Value = serde_json::from_str(inc_text).unwrap();
+    assert_eq!(inc_body["status"], "incomplete");
+    assert_eq!(inc_body["passed"], false);
+    assert_eq!(inc_body["publish_authorized"], false);
+    assert_eq!(inc_body["reason"], "scanner_timeout");
+
+    let stale_body = parse_stale_409(&replies[3]);
+    assert_eq!(stale_body["reason"], "control_epoch_changed");
+    assert!(!stale_body["message"].as_str().unwrap().contains(cred));
+    assert!(stale_body["message"]
+        .as_str()
+        .unwrap()
+        .contains("[REDACTED]"));
+
+    let calls = recorded.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    for (idx, tid) in ["t-clean", "t-findings", "t-incomplete", "t-stale"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(calls[idx].0, "POST");
+        assert_eq!(calls[idx].1, format!("/api/tickets/{tid}/delivery-privacy"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[idx].2).unwrap(),
+            json!({
+                "lead_branch": "lead/job",
+                "expected_sha": head_sha,
+                "expected_base_sha": base_sha,
+                "expected_epoch": 2
+            })
+        );
+    }
+    drop(calls);
+
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        cred,
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_privacy_scan_real_router_covers_binding_findings_incomplete_stale_and_auth() {
+    // 1. Clean candidate with real bundled privacy_scan.py, auth roles, stale bindings, moved head, and shallow incomplete.
+    let dir = tempfile::tempdir().unwrap();
+    let lead_branch = "lead/rp-clean";
+    let store = Store::open(dir.path().join("hub.db")).unwrap();
+    let (repo, mirror, base_sha, c1_sha, c2_sha) = setup_delivery_ticket_fixture(
+        dir.path(),
+        &store,
+        lead_branch,
+        "fixture@users.noreply.github.com",
+        "worker@users.noreply.github.com",
+        None,
+    );
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let state_str = dir.path().to_str().unwrap().to_owned();
+
+    let synthetic_secret = "fixture-only-mcp-privacy-secret-9090";
+    let net_sentinel = dir.path().join("network-git-invoked");
+    dp_git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://user:{synthetic_secret}@example.invalid/org/repo.git"),
+        ],
+    );
+    #[cfg(unix)]
+    {
+        let sentinel_str = net_sentinel.to_str().unwrap();
+        dp_git(
+            &repo,
+            &[
+                "config",
+                "credential.helper",
+                &format!("!/bin/sh -c 'touch \"{sentinel_str}\"; exit 1'"),
+            ],
+        );
+        dp_git(
+            &repo,
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("touch \"{sentinel_str}\""),
+            ],
+        );
+    }
+
+    let owner_token = "rp-owner-fixture-token-1111";
+    let (_, cli_token) = store.issue_local_cli_device_token("rp-lead").unwrap();
+    let (_, legacy_secret) = store
+        .create_pairing_ticket(polyclave_proto::ClientKind::Cli, "rp-legacy", 60)
+        .unwrap();
+    let (_, legacy_token) = store.exchange_pairing_ticket(&legacy_secret, None).unwrap();
+    let (_, reader_secret) = store
+        .create_device_invite(
+            polyclave_proto::ClientKind::Cli,
+            "rp-reader".into(),
+            60,
+            polyclave_store::stage3::DeviceAccess::ReadOnly {
+                project_ids: vec!["hub".into()],
+            },
+        )
+        .unwrap();
+    let (_, reader_token) = store.exchange_pairing_ticket(&reader_secret, None).unwrap();
+    let secrets = [
+        synthetic_secret,
+        owner_token,
+        cli_token.as_str(),
+        legacy_token.as_str(),
+        reader_token.as_str(),
+    ];
+
+    let (auth_file, in_tx, out_rx, srv_stdio, hub, srv) =
+        start_delivery_mcp_harness(dir.path(), &store, owner_token).await;
+    let call = |id: u64, name: &str, arguments: Value| -> Value {
+        let reply = call_mcp_checked(&in_tx, &out_rx, id, name, arguments, &secrets);
+        if name == "run_privacy_scan" {
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(!text.contains(&repo_str), "leaked repo path: {text}");
+            assert!(!text.contains(&state_str), "leaked state path: {text}");
+        }
+        reply
+    };
+    let scan_args = |sha: &str, base: &str, epoch: i64| {
+        json!({
+            "ticket_id": "t-dp",
+            "lead_branch": lead_branch,
+            "expected_sha": sha,
+            "expected_base_sha": base,
+            "expected_epoch": epoch
+        })
+    };
+
+    let repo_refs_initial = dp_git(&repo, &["for-each-ref"]);
+    let repo_head_initial = dp_git(&repo, &["rev-parse", "HEAD"]);
+    let mirror_refs_initial = dp_git(&mirror, &["for-each-ref"]);
+    let status_initial = dp_git(&repo, &["status", "--porcelain"]);
+
+    // Internal hub mode (epoch 1) rejects scan as stale 409.
+    let mode_stale = parse_stale_409(&call(
+        1,
+        "run_privacy_scan",
+        scan_args(&c2_sha, &base_sha, 1),
+    ));
+    assert_eq!(mode_stale["reason"], "control_mode_changed");
+
+    // Switch to external_hub (epoch 1 -> 2).
+    let ext = call(
+        2,
+        "set_control_mode",
+        json!({
+            "repo_cwd": repo_str,
+            "control_mode": "external_hub",
+            "expected_epoch": 1,
+            "controller_label": "ext-privacy"
+        }),
+    );
+    assert_eq!(ext["result"]["isError"], false, "{ext}");
+
+    // ReadOnly and Legacy paired device tokens are rejected with HTTP 403.
+    std::fs::write(&auth_file, format!("{reader_token}\n")).unwrap();
+    let r_reader = call(3, "run_privacy_scan", scan_args(&c2_sha, &base_sha, 2));
+    assert_eq!(r_reader["result"]["isError"], true, "{r_reader}");
+    assert!(
+        r_reader["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 403"),
+        "{r_reader}"
+    );
+    std::fs::write(&auth_file, format!("{legacy_token}\n")).unwrap();
+    let r_legacy = call(4, "run_privacy_scan", scan_args(&c2_sha, &base_sha, 2));
+    assert_eq!(r_legacy["result"]["isError"], true, "{r_legacy}");
+    assert!(
+        r_legacy["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 403"),
+        "{r_legacy}"
+    );
+
+    // LocalCli (mcp-setup) and Owner tokens both succeed with clean bound evidence and publish_authorized=false.
+    std::fs::write(&auth_file, format!("{cli_token}\n")).unwrap();
+    let r_cli = call(5, "run_privacy_scan", scan_args(&c2_sha, &base_sha, 2));
+    assert_eq!(r_cli["result"]["isError"], false, "{r_cli}");
+    let cli_report: Value =
+        serde_json::from_str(r_cli["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cli_report["status"], "clean");
+    assert_eq!(cli_report["passed"], true);
+    assert_eq!(cli_report["publish_authorized"], false);
+    assert_eq!(cli_report["ticket_id"], "t-dp");
+    assert_eq!(cli_report["source_branch"], lead_branch);
+    assert_eq!(
+        cli_report["source_ref"],
+        format!("refs/heads/{lead_branch}")
+    );
+    assert_eq!(cli_report["source_sha"], c2_sha);
+    assert_eq!(cli_report["target_branch"], "main");
+    assert_eq!(cli_report["target_ref"], "refs/heads/main");
+    assert_eq!(cli_report["target_sha"], base_sha);
+    assert_eq!(cli_report["range"], format!("{base_sha}..{c2_sha}"));
+    assert_eq!(cli_report["commit_count"], 2);
+    assert_eq!(cli_report["control_mode"], "external_hub");
+    assert_eq!(cli_report["control_epoch"], 2);
+    let scanner_version = cli_report["scanner_version"].as_str().unwrap();
+    assert!(
+        scanner_version.starts_with("privacy-scan-py:sha256:") && scanner_version.len() == 87,
+        "unexpected scanner_version: {scanner_version}"
+    );
+    assert_eq!(cli_report["finding_count"], 0);
+    assert_eq!(cli_report["finding_rules"], json!([]));
+    assert!(cli_report.get("reason").is_none());
+
+    std::fs::write(&auth_file, format!("{owner_token}\n")).unwrap();
+    let r_owner = call(6, "run_privacy_scan", scan_args(&c2_sha, &base_sha, 2));
+    assert_eq!(r_owner["result"]["isError"], false, "{r_owner}");
+    let owner_report: Value =
+        serde_json::from_str(r_owner["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(owner_report, cli_report);
+
+    // preview_delivery still reports privacy_scan missing and publish_authorized=false.
+    let r_prev = call(
+        7,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": lead_branch, "expected_sha": c2_sha}),
+    );
+    assert_eq!(r_prev["result"]["isError"], false, "{r_prev}");
+    let preview: Value =
+        serde_json::from_str(r_prev["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(preview["publish_authorized"], false);
+    assert!(preview["missing_gates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g == "privacy_scan"));
+
+    // Stale epoch, base SHA, and head SHA bindings return HTTP 409 stale.
+    let epoch_low = parse_stale_409(&call(
+        8,
+        "run_privacy_scan",
+        scan_args(&c2_sha, &base_sha, 1),
+    ));
+    assert_eq!(epoch_low["reason"], "control_epoch_changed");
+    let epoch_high = parse_stale_409(&call(
+        9,
+        "run_privacy_scan",
+        scan_args(&c2_sha, &base_sha, 3),
+    ));
+    assert_eq!(epoch_high["reason"], "control_epoch_changed");
+    let bad_base = parse_stale_409(&call(
+        10,
+        "run_privacy_scan",
+        scan_args(&c2_sha, &c1_sha, 2),
+    ));
+    assert_eq!(bad_base["reason"], "base_sha_mismatch");
+    let bad_head = parse_stale_409(&call(
+        11,
+        "run_privacy_scan",
+        scan_args(&c1_sha, &base_sha, 2),
+    ));
+    assert_eq!(bad_head["reason"], "head_sha_mismatch");
+
+    assert_eq!(dp_git(&repo, &["for-each-ref"]), repo_refs_initial);
+    assert_eq!(dp_git(&repo, &["rev-parse", "HEAD"]), repo_head_initial);
+    assert_eq!(dp_git(&mirror, &["for-each-ref"]), mirror_refs_initial);
+    assert_eq!(dp_git(&repo, &["status", "--porcelain"]), status_initial);
+
+    // Moving the lead branch head rejects the stale expected_sha with HTTP 409.
+    let moved_sha = dp_git(
+        &repo,
+        &[
+            "commit-tree",
+            &format!("{c2_sha}^{{tree}}"),
+            "-p",
+            &c2_sha,
+            "-m",
+            "moved head",
+        ],
+    );
+    dp_git(
+        &repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{lead_branch}"),
+            &moved_sha,
+        ],
+    );
+    let moved_stale = parse_stale_409(&call(
+        12,
+        "run_privacy_scan",
+        scan_args(&c2_sha, &base_sha, 2),
+    ));
+    assert_eq!(moved_stale["reason"], "head_sha_mismatch");
+    dp_git(
+        &repo,
+        &["update-ref", &format!("refs/heads/{lead_branch}"), &c2_sha],
+    );
+
+    // Shallow history returns status="incomplete" (not clean, not push-authorized).
+    let shallow_file = repo.join(".git/shallow");
+    std::fs::write(&shallow_file, format!("{base_sha}\n")).unwrap();
+    let r_shallow = call(13, "run_privacy_scan", scan_args(&c2_sha, &base_sha, 2));
+    assert_eq!(r_shallow["result"]["isError"], false, "{r_shallow}");
+    let shallow_report: Value =
+        serde_json::from_str(r_shallow["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(shallow_report["status"], "incomplete");
+    assert_eq!(shallow_report["passed"], false);
+    assert_eq!(shallow_report["publish_authorized"], false);
+    assert_eq!(shallow_report["reason"], "shallow_repository");
+    std::fs::remove_file(&shallow_file).unwrap();
+
+    // Switching back to internal_hub (epoch 2 -> 3) rejects old epoch 2 with HTTP 409 stale.
+    let r_int = call(
+        14,
+        "set_control_mode",
+        json!({
+            "repo_cwd": repo_str,
+            "control_mode": "internal_hub",
+            "expected_epoch": 2
+        }),
+    );
+    assert_eq!(r_int["result"]["isError"], false, "{r_int}");
+    let after_mode = parse_stale_409(&call(
+        15,
+        "run_privacy_scan",
+        scan_args(&c2_sha, &base_sha, 2),
+    ));
+    assert_eq!(after_mode["reason"], "control_mode_changed");
+
+    assert!(dp_git(&repo, &["for-each-ref", "refs/remotes"]).is_empty());
+    assert!(!net_sentinel.exists());
+    assert_eq!(dp_git(&repo, &["for-each-ref"]), repo_refs_initial);
+    assert_eq!(dp_git(&mirror, &["for-each-ref"]), mirror_refs_initial);
+    let tmp_dir = dir.path().join("tmp");
+    if tmp_dir.is_dir() {
+        let leftover: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("delivery-privacy-")
+            })
+            .collect();
+        assert!(leftover.is_empty(), "leftover scratch dirs: {leftover:?}");
+    }
+
+    drop(in_tx);
+    srv_stdio.await.unwrap();
+    hub.close().await;
+    srv.abort();
+
+    // 2. Synthetic findings return status="findings" without leaking matched bytes, paths, or blob IDs.
+    let dirty_dir = tempfile::tempdir().unwrap();
+    let dirty_branch = "lead/rp-dirty";
+    let leak_path = ["/", "Users", "/fixture/private-secret.txt"].concat();
+    let leak_email = ["synthetic-leak", "@", "private.invalid"].concat();
+    let leak_body = format!("{leak_path}\n{leak_email}\n");
+    let dirty_store = Store::open(dirty_dir.path().join("hub.db")).unwrap();
+    let (dirty_repo, dirty_mirror, dirty_base, _dirty_c1, dirty_head) =
+        setup_delivery_ticket_fixture(
+            dirty_dir.path(),
+            &dirty_store,
+            dirty_branch,
+            "fixture@users.noreply.github.com",
+            "worker@users.noreply.github.com",
+            Some(("src/leak-file.txt", &leak_body)),
+        );
+    let dirty_repo_str = dirty_repo.to_str().unwrap().to_owned();
+    let dirty_state_str = dirty_dir.path().to_str().unwrap().to_owned();
+    let leak_blob = dp_git(
+        &dirty_repo,
+        &["rev-parse", &format!("{dirty_head}:src/leak-file.txt")],
+    );
+    let dirty_mirror_initial = dp_git(&dirty_mirror, &["for-each-ref"]);
+    let dirty_owner = "rp-dirty-owner-token-2222";
+    let (_df, d_in, d_out, d_stdio, d_hub, d_srv) =
+        start_delivery_mcp_harness(dirty_dir.path(), &dirty_store, dirty_owner).await;
+    let d_ext = call_mcp_checked(
+        &d_in,
+        &d_out,
+        1,
+        "set_control_mode",
+        json!({
+            "repo_cwd": dirty_repo_str,
+            "control_mode": "external_hub",
+            "expected_epoch": 1,
+            "controller_label": "ext-dirty"
+        }),
+        &[dirty_owner],
+    );
+    assert_eq!(d_ext["result"]["isError"], false, "{d_ext}");
+    let d_scan = call_mcp_checked(
+        &d_in,
+        &d_out,
+        2,
+        "run_privacy_scan",
+        json!({
+            "ticket_id": "t-dp",
+            "lead_branch": dirty_branch,
+            "expected_sha": dirty_head,
+            "expected_base_sha": dirty_base,
+            "expected_epoch": 2
+        }),
+        &[
+            dirty_owner,
+            &leak_path,
+            &leak_email,
+            "src/leak-file.txt",
+            "leak-file",
+            &leak_blob[..12],
+            &dirty_repo_str,
+            &dirty_state_str,
+            "privacy-scan:",
+        ],
+    );
+    assert_eq!(d_scan["result"]["isError"], false, "{d_scan}");
+    let d_report: Value =
+        serde_json::from_str(d_scan["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(d_report["status"], "findings");
+    assert_eq!(d_report["passed"], false);
+    assert_eq!(d_report["publish_authorized"], false);
+    assert_eq!(d_report["finding_count"], 2);
+    assert_eq!(
+        d_report["finding_rules"],
+        json!(["email address", "private path or secret"])
+    );
+    assert_eq!(d_report["reason"], "privacy_findings");
+    assert_eq!(d_report["source_sha"], dirty_head);
+    assert_eq!(d_report["target_sha"], dirty_base);
+    assert_eq!(d_report["control_epoch"], 2);
+    assert_eq!(d_report["scanner_version"], scanner_version);
+    assert_eq!(
+        dp_git(&dirty_mirror, &["for-each-ref"]),
+        dirty_mirror_initial
+    );
+
+    drop(d_in);
+    d_stdio.await.unwrap();
+    d_hub.close().await;
+    d_srv.abort();
 }
