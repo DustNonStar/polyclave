@@ -282,6 +282,9 @@ async fn spawn_fixture(
 async fn invalid_requests_are_rejected_before_any_http_call() {
     let (client, state, task) = spawn_fixture(|req, _| base_route_reply(req)).await;
     let valid = default_request();
+    let lowercase_base_sha = "0123456789abcdef0123456789abcdef01234567";
+    let uppercase_base_sha = lowercase_base_sha.to_ascii_uppercase();
+    assert_ne!(uppercase_base_sha, lowercase_base_sha);
     let bad_requests = vec![
         CandidateCiRequest {
             repo_slug: "bad owner/repo".into(),
@@ -328,7 +331,7 @@ async fn invalid_requests_are_rejected_before_any_http_call() {
             ..valid.clone()
         },
         CandidateCiRequest {
-            expected_base_sha: Some(BASE_SHA.to_ascii_uppercase()),
+            expected_base_sha: Some(uppercase_base_sha),
             ..valid
         },
     ];
