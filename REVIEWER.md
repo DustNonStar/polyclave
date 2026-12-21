@@ -1,21 +1,31 @@
-# Merge reviewer and planner · Codex · 2026-12-20
+# Merge reviewer and planner · Codex → Claude · 2026-12-21
 
-Codex resumed sole control by user request. Use NEXT.md for the current job, cadence and model routing. Gemini App may resume after a deliberate handover. Confirm control mode before dispatch. Retain evidence for unsettled work.
+## Current handoff · paused by user
 
-## Read and reconcile
+Claude is the designated successor. Read this section, AGENTS.md, NEXT.md, the current state and latest verdict in HANDOFF.md, PLAN-ISSUES.md and docs/lessons/reviewer.md. The user will discuss research separately. Wait for explicit resumption before opening a Ticket, dispatching a Run or starting a timer. Keep Gemini App on standby. Do not restart the inherited daemon or launch vendors outside Runs.
 
-1. Read [AGENTS.md](AGENTS.md), [NEXT.md](NEXT.md), then the current state and last verdict in [HANDOFF.md](HANDOFF.md). Check unresolved items in [PLAN-ISSUES.md](PLAN-ISSUES.md), [reviewer notes](docs/lessons/reviewer.md) and [lessons 46–58](docs/LESSONS.md).
-2. Verify the local checkout and current main. Use the records below to avoid mistaking old active Tickets for running work. An old branch or an old budget is not a job request.
-3. The local Hub is `s51f53f46`. Message 3057 delivered M02-5, 3058 paused new work and 3059 acknowledged it. Ticket `t3b07c3fc` used 3/4 Runs. Candidate `c444b48` includes the report after code `4909d35`. Use the final verdict in HANDOFF.md for CI and settlement. Do not repeat either operation on takeover.
+### Control and recovery
+
+- Local Hub s51f53f46. At last observation the project was external_hub, control_epoch 2, primary_controller_label Codex. This handoff is documentation only. On resumption verify the actual controller, confirm no other scheduler is dispatching, then use the D36 control transition with the observed epoch and verify Claude ownership before dispatch. Never impersonate the previous controller.
+- Use git status -sb, git log -6 --oneline, git worktree list and the local MCP list_sessions and list_tickets. Check exact code SHA on macOS, Windows and privacy separately from documentation commits. Do not resume historical active tickets by title.
+- Read-only fallback for recent work and active Runs on the Mac:
 
 ```sh
-git status -sb
-git log -5 --oneline
-git worktree list
-sqlite3 -readonly "$HOME/Library/Application Support/polyclave/polyclave.sqlite" "SELECT id,source,substr(text,1,300) FROM messages WHERE session_id='s51f53f46' AND id>3059 ORDER BY id LIMIT 20; SELECT id,status,runs_used,max_runs FROM tickets WHERE id='t3b07c3fc'; SELECT id,status FROM runs WHERE status='running';"
+sqlite3 -readonly "$HOME/Library/Application Support/polyclave/polyclave.sqlite" "SELECT control_mode,control_epoch,primary_controller_label FROM project_control_state; SELECT id,status,runs_used,max_runs FROM tickets ORDER BY created_at DESC LIMIT 6; SELECT id,status,model,result_sha FROM runs WHERE ticket_id='tc744c718' OR status IN ('pending','running');"
 ```
 
-If local access is unavailable, state the exact missing capability. Do not substitute another service or infer success. The previous reviewer instructions are archived in Git at `886b9c8:REVIEWER.md`. Their historical dispatch, restart, model and budget instructions are superseded.
+### Delivery state and remaining scope
+
+- D36 minimal ownership and cancellation shipped at 0e8f968. The inherited local service on port 4310 runs the D36 build. Do not assume the newer MCP tools are live. Check the connected schema before use. Deployment and live authentication tests remain separate decisions.
+- D35 delivery preview 93999ac, trusted scan f01f223, create-only Git push 9232b31 and candidate CI evidence dd3a7aaf are merged and settled. Ticket tc744c718 is closed at c0e08461 (5/5 Runs). Its plan is docs/superpowers/plans/2026-12-21-d35-ci-status.md. HANDOFF.md records the accepted SHA, checks and settlement. Review evidence stays in the local Run ledger.
+- Remaining D35 proposals include ticket-bound get_ci_failure with separate log permissions, isolated host checks, merge/settlement and cleanup, deferred Hub messaging and external-client acceptance. Consult design 35 §5–6 and the latest user direction before planning. No follow-up job is authorized by this document.
+- When resumed use the roster in NEXT.md. AGY Worker gemini-helium-xhigh and independent AGY Reviewer claude-sonnet-5-5-medium with review_only=true, no separate effort. If quota is exhausted report it and wait for the user. Do not switch accounts. Keep branch flow, original commits, trusted privacy scans, evidence and attribution per AGENTS.md.
+
+### Handoff checks
+
+- Zero pending or running Runs at handoff. No outstanding review report for tc744c718. No follow-up dispatch. The project pause is an instruction to controllers. No global pause switch or controller change was issued.
+- Codex was authorized to decide CI reruns. This authority does not transfer automatically. Check current authorization before any remote write. Candidate run 50769451959 passed on attempt 2. If the fake MiniMax PID failure recurs, see HANDOFF.md before treating it as a code regression or rerunning.
+- The isolated worktrees are removed. Temporary evidence under /private/tmp/polyclave-hc/ includes d35-c0e0846.log and gate-d35-c0e0846.test. Use scripts/lead/gate.sh from the main checkout to reproduce on a fresh label. Keep other worktrees and any unrelated historical tickets untouched.
 
 ## M02 evidence and remaining work
 
@@ -27,7 +37,7 @@ If local access is unavailable, state the exact missing capability. Do not subst
 | 4 · Worker and Reviewer | cde558f, active Run scope and role catalogs | Only the Polyclave host endpoint |
 | 5 · ACP | c444b48, pre-prompt refusal and session consistency | Omitted IDs on dedicated pipes remain compatible. Permission requests cover only mediated actions |
 
-All five listed slices are merged and settled. M02 remains incomplete. No live vendor acceptance or deployment should be inferred from CI. The inherited daemon was not restarted by Astra. Review [open evidence gaps](docs/handoff/open-follow-ups-2026-12-20.md) before relying on an installed version.
+All five listed slices are merged and settled. M02 remains incomplete. No live vendor acceptance or deployment should be inferred from CI. The user authorized the D36 service upgrade separately. Review [open evidence gaps](docs/handoff/open-follow-ups-2026-12-20.md) before relying on an installed version.
 
 Gemini App scheduled read-only MCP access was demonstrated. Its network approval prompts and divergent Git histories motivate host delivery. Preserve native commits and never reconstruct them through a file API.
 

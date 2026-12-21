@@ -119,17 +119,20 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 - m02-one-shot — Codex and Claude one-shot isolation
 | D35 trusted candidate privacy gate | 2026-12-20 | [Privacy gate](docs/handoff/d35-push-privacy-2026-12-20.md) |
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
+| D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 
 ## Current state (2026-12-21)
 
-Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. D35 delivery preview merged at 93999ac. Ticket t94f02e28 settled and closed. Trusted privacy gate f01f223 is merged and settled. Native candidate push merged at 9232b31. CI evidence merged at dd3a7aaf. Next is ticket-bound CI status. The running daemon remains on D36. Historical cloud reviews remain paused.
+Development is paused by user request. Claude is the intended successor. Read [REVIEWER.md](REVIEWER.md) before resumption. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. D35 delivery preview merged at 93999ac. Ticket t94f02e28 settled and closed. Trusted privacy gate f01f223 is merged and settled. Native candidate push merged at 9232b31. CI evidence merged at dd3a7aaf. Ticket-bound CI status merged at c0e08461. No new job was started. The running daemon remains on D36. Historical cloud reviews remain paused.
 
 ## Recent jobs
 
-## D35 read-only candidate CI evidence
+## D35 ticket-bound CI status
 
-AGY Helium xhigh delivered 93e68827 (SCM evidence) and 0918c12b (policy). Host early check found a digits-only uppercase base SHA fixture. dd3a7aaf supplies letters and retains the assertion that invalid requests make zero HTTP calls. No existing main tests changed.
+AGY Helium xhigh delivered 6b47f683 (r5593a8a7, authenticated ticket endpoint), 049d0f2f (r1d4fe3de, get_ci_status and redaction) and c0e08461 (r5f9ceeef, denial fixtures). The MCP annotation test retains the 26 previous tools and adds the 27th. Both platforms in 50765914807 and the host reproduced the incorrect JSON expectation. The corrected test distinguishes an empty middleware 403 for ReadOnly from the structured Legacy denial and checks zero SCM reads after each. No production authorization change in the correction.
 
 ### Merge review verdict — Codex, 2026-12-21
 
-APPROVE WITH NITS. AGY Claude Sonnet 5.5 Medium r23e28562 found no blocker. Host gate d35-dd3a7aa passed format, Clippy, 1432 Rust tests including sandbox-blocked loopback cases, generated protocol, TypeScript, build and 46 browser checks. No UI changes. Native CI 50753679760 and privacy 50753679789 passed. Verified fast-forward and all three results by ancestry, closed te4bf5511 at 4/4 and cleaned up merged refs and worktrees. GitHub responses above 2 MiB per page fail closed. This library slice used synthetic HTTP and does not yet expose a daemon endpoint or certify live provider compatibility.
+APPROVE WITH NITS. AGY Claude Sonnet 5.5 Medium r9d031507 and incremental rdc8da3d9. Host targeted tests 4/4. Isolated gate d35-c0e0846 passed format, Clippy, 1442 Rust tests including loopback, generated protocol, TypeScript, build and 46 browser checks. No UI changes. Candidate c0e084613c235eb921c38ddec7856541b21aac09 passed Windows and macOS in [50769451959](https://github.com/DustNonStar/polyclave/actions/runs/50769451959) attempt 2 and [privacy 50769452565](https://github.com/DustNonStar/polyclave/actions/runs/50769452565). First macOS job 156668233809 failed reading parent.pid after the fake MiniMax timeout at acp_bridge.rs:2620, then five shared-lock failures. The unchanged SHA passed on retry. Timing is suspected, not confirmed. No adapter changes or follow-up ticket.
+
+Privacy scan clean. Fast-forward verified on origin/main. Three results verified by ancestry, tc744c718 closed done at 5/5. Removed the job branch, three merged Run branches and three isolated worktrees. No active Runs. Synthetic SCM and loopback evidence only. No deployment, live vendor acceptance, automatic approval or controller transfer. A full reason list can lose a detail when a tip mismatch is appended, while still reporting incomplete. Do not infer live MCP availability from the source tool count.
