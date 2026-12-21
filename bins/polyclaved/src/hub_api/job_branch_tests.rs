@@ -4236,3 +4236,691 @@ async fn lead_merge_settlement_squash_refuses_broken_chains_empty_delta_and_zero
 
     hub.close().await;
 }
+
+#[tokio::test]
+async fn delivery_preview_returns_read_only_ticket_owned_plan_without_ref_mutations() {
+    let (dir, hub, _rx) = test_hub().await;
+    let lead_branch = "lead/preview-ok";
+    let (repo, _run1_id, _run2_id, base_sha, c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, lead_branch);
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirror = hub.runs.git.mirror_path(&repo);
+    assert!(mirror.is_dir(), "fixture mirror must exist");
+
+    // Configure a synthetic credential-bearing origin URL; preview must never read or leak it.
+    let synthetic_secret = "fixture-only-preview-secret-value";
+    git_cmd(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://user:{synthetic_secret}@example.invalid/org/repo.git"),
+        ],
+    );
+
+    hub.store
+        .set_project_control_state(
+            &repo_str,
+            polyclave_store::ControlMode::ExternalHub,
+            Some(1),
+            Some("external-lead"),
+        )
+        .unwrap();
+
+    let repo_refs_before = git_cmd(&repo, &["for-each-ref"]);
+    let mirror_refs_before = git_cmd(&mirror, &["for-each-ref"]);
+    let gates_before = hub.store.list_pr_gates().unwrap();
+
+    let app = daemon_router(&hub);
+    let res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-b2/delivery-preview",
+            json!({ "lead_branch": lead_branch, "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let raw = res.into_body().collect().await.unwrap().to_bytes();
+    let raw_text = String::from_utf8_lossy(&raw);
+    assert!(!raw_text.contains(synthetic_secret));
+    assert!(!raw_text.contains(&repo_str));
+
+    let body: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(body["ticket_id"], "t-b2");
+    assert_eq!(body["ticket_status"], "active");
+    assert_eq!(body["source_branch"], lead_branch);
+    assert_eq!(body["source_ref"], format!("refs/heads/{lead_branch}"));
+    assert_eq!(body["source_sha"], c2_sha);
+    assert_eq!(body["target_branch"], "main");
+    assert_eq!(body["target_ref"], "refs/heads/main");
+    assert_eq!(body["target_sha"], base_sha);
+    assert_eq!(body["control_mode"], "external_hub");
+    assert_eq!(body["control_epoch"], 2);
+    assert_eq!(body["range"], format!("{base_sha}..{c2_sha}"));
+    assert_eq!(body["commit_shas"], json!([c1_sha, c2_sha]));
+    assert_eq!(body["commit_count"], 2);
+    assert_eq!(body["remote_state"], "unknown");
+    assert_eq!(body["publish_authorized"], false);
+    assert_eq!(
+        body["missing_gates"],
+        json!([
+            "independent_review",
+            "host_checks",
+            "privacy_scan",
+            "remote_verification",
+            "ci_status",
+            "approval"
+        ])
+    );
+
+    // Paused host is surfaced in missing_gates while keeping preview read-only.
+    hub.store
+        .set_pause(true, Some("maintenance".to_owned()))
+        .unwrap();
+    let paused_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-b2/delivery-preview",
+            json!({ "lead_branch": lead_branch, "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(paused_res.status(), StatusCode::OK);
+    let paused_body: Value =
+        serde_json::from_slice(&paused_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(paused_body["publish_authorized"], false);
+    assert_eq!(paused_body["remote_state"], "unknown");
+    assert!(paused_body["missing_gates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g == "daemon_paused"));
+    hub.store.set_pause(false, None).unwrap();
+
+    // Matching approved + host-checked gate clears only those local gates; remote/privacy/CI remain missing.
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: "rb0000002".into(),
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: lead_branch.into(),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                head_sha: c2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Reviewing)
+        .unwrap();
+    hub.store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: Vendor::Claude,
+                reviewer_model: "claude-sonnet-4-6".into(),
+                reviewed_sha: c2_sha.clone(),
+                verdict: ReviewVerdict::Approve,
+                comments: "## Callers\nNone.\n\n## Safety constraints\nSafe.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    // A skipped check must NOT clear `host_checks`.
+    hub.store
+        .record_pr_gate_check(
+            &gate.id,
+            polyclave_store::NewPrGateCheck {
+                checked_sha: c2_sha.clone(),
+                command: "cargo test --locked".into(),
+                exit_status: 0,
+                output: "skipped".into(),
+                passed: true,
+                skipped: true,
+            },
+        )
+        .unwrap();
+    let skipped_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-b2/delivery-preview",
+            json!({ "lead_branch": lead_branch, "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(skipped_res.status(), StatusCode::OK);
+    let skipped_body: Value =
+        serde_json::from_slice(&skipped_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(skipped_body["missing_gates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g == "host_checks"));
+
+    hub.store
+        .record_pr_gate_check(
+            &gate.id,
+            polyclave_store::NewPrGateCheck {
+                checked_sha: c2_sha.clone(),
+                command: "cargo test --locked".into(),
+                exit_status: 0,
+                output: "ok".into(),
+                passed: true,
+                skipped: false,
+            },
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Approved)
+        .unwrap();
+    hub.store.await_human_approval(&gate.id, &c2_sha).unwrap();
+    // Simulate a recorded approval without mutating refs/heads/main.
+    let gate_id_for_approve = gate.id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE pr_gates SET status='approved', approved_at='2026-12-20T00:00:00Z' WHERE id=?1",
+                [&gate_id_for_approve],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let checked_res = app
+        .oneshot(authed_post(
+            "/api/tickets/t-b2/delivery-preview",
+            json!({ "lead_branch": lead_branch, "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(checked_res.status(), StatusCode::OK);
+    let checked_body: Value =
+        serde_json::from_slice(&checked_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(checked_body["publish_authorized"], false);
+    assert_eq!(checked_body["remote_state"], "unknown");
+    assert_eq!(
+        checked_body["missing_gates"],
+        json!(["privacy_scan", "remote_verification", "ci_status"])
+    );
+
+    assert_eq!(git_cmd(&repo, &["for-each-ref"]), repo_refs_before);
+    assert_eq!(git_cmd(&mirror, &["for-each-ref"]), mirror_refs_before);
+    assert_eq!(gates_before.len(), 0);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn delivery_preview_enforces_owner_auth_and_strict_json_without_side_effects() {
+    let (dir, hub, _rx) = test_hub().await;
+    let lead_branch = "lead/preview-auth";
+    let (repo, _run1_id, _run2_id, _base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, lead_branch);
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirror = hub.runs.git.mirror_path(&repo);
+    hub.store
+        .set_project_control_state(
+            &repo_str,
+            polyclave_store::ControlMode::ExternalHub,
+            Some(1),
+            Some("external-lead"),
+        )
+        .unwrap();
+    let repo_refs_before = git_cmd(&repo, &["for-each-ref"]);
+    let mirror_refs_before = git_cmd(&mirror, &["for-each-ref"]);
+
+    let (_, local_cli_token) = hub.store.issue_local_cli_device_token("lead").unwrap();
+    let (_, pair_secret) = hub
+        .store
+        .create_pairing_ticket(polyclave_proto::ClientKind::Cli, "remote-cli", 60)
+        .unwrap();
+    let (_, remote_legacy_token) = hub
+        .store
+        .exchange_pairing_ticket(&pair_secret, Some("peer".into()))
+        .unwrap();
+    let (_, reader_secret) = hub
+        .store
+        .create_device_invite(
+            polyclave_proto::ClientKind::Cli,
+            "reader".into(),
+            60,
+            polyclave_store::stage3::DeviceAccess::ReadOnly {
+                project_ids: vec!["hub".into()],
+            },
+        )
+        .unwrap();
+    let (_, reader_token) = hub
+        .store
+        .exchange_pairing_ticket(&reader_secret, Some("reader-peer".into()))
+        .unwrap();
+
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: hub.store.clone(),
+            runs: hub.runs.clone(),
+            runner: hub.runner.clone(),
+            stream: hub.stream.clone(),
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store("owner".into(), 4310, Some(hub.store.clone())),
+    );
+    let path = "/api/tickets/t-b2/delivery-preview";
+    let valid_body = json!({ "lead_branch": lead_branch, "expected_sha": c2_sha });
+
+    // Unauthenticated -> 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("host", "127.0.0.1:4310")
+                .header("content-type", "application/json")
+                .body(Body::from(valid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Paired remote legacy device -> 403
+    let remote = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("host", "remote.example")
+                .header("Tailscale-User-Login", "peer")
+                .header("authorization", format!("Bearer {remote_legacy_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(valid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote.status(), StatusCode::FORBIDDEN);
+
+    // Restricted ReadOnly device -> 403
+    let reader = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("host", "remote.example")
+                .header("Tailscale-User-Login", "reader-peer")
+                .header("authorization", format!("Bearer {reader_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(valid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reader.status(), StatusCode::FORBIDDEN);
+
+    // LocalCli token -> 200
+    let cli = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", format!("Bearer {local_cli_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(valid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cli.status(), StatusCode::OK);
+
+    // Owner token with strict JSON validation rejections -> 400
+    let bad_payloads = [
+        json!({}),
+        json!({ "lead_branch": lead_branch }),
+        json!({ "expected_sha": c2_sha }),
+        json!({ "lead_branch": lead_branch, "expected_sha": c2_sha, "repo_cwd": repo_str }),
+        json!({ "lead_branch": lead_branch, "expected_sha": c2_sha, "remote_url": "https://example.invalid/r.git" }),
+        json!({ "lead_branch": lead_branch, "expected_sha": c2_sha, "credentials": "tok" }),
+        json!({ "lead_branch": lead_branch, "expected_sha": c2_sha, "refspec": "HEAD:refs/heads/main" }),
+        json!({ "lead_branch": lead_branch, "expected_sha": c2_sha, "base_branch": "main" }),
+        json!({ "lead_branch": "main", "expected_sha": c2_sha }),
+        json!({ "lead_branch": "refs/heads/lead/preview-auth", "expected_sha": c2_sha }),
+        json!({ "lead_branch": "agent/r1/a1", "expected_sha": c2_sha }),
+        json!({ "lead_branch": "lead/", "expected_sha": c2_sha }),
+        json!({ "lead_branch": "lead/bad branch", "expected_sha": c2_sha }),
+        json!({ "lead_branch": "lead/a:b", "expected_sha": c2_sha }),
+        json!({ "lead_branch": "lead/a..b", "expected_sha": c2_sha }),
+        json!({ "lead_branch": " lead/preview-auth", "expected_sha": c2_sha }),
+        json!({ "lead_branch": "lead/preview-auth ", "expected_sha": c2_sha }),
+        json!({ "lead_branch": lead_branch, "expected_sha": &c2_sha[..12] }),
+        json!({ "lead_branch": lead_branch, "expected_sha": c2_sha.to_ascii_uppercase() }),
+        json!({ "lead_branch": lead_branch, "expected_sha": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" }),
+        json!({ "lead_branch": lead_branch, "expected_sha": format!(" {c2_sha}") }),
+    ];
+    for payload in bad_payloads {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer owner")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for payload {payload}"
+        );
+    }
+
+    assert_eq!(git_cmd(&repo, &["for-each-ref"]), repo_refs_before);
+    assert_eq!(git_cmd(&mirror, &["for-each-ref"]), mirror_refs_before);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn delivery_preview_refuses_invalid_state_refs_moved_head_and_foreign_commits() {
+    let (dir, hub, _rx) = test_hub().await;
+    let lead_branch = "lead/preview-refuse";
+    let (repo, _run1_id, _run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, lead_branch);
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirror = hub.runs.git.mirror_path(&repo);
+    let app = daemon_router(&hub);
+    let preview = |app: Router, ticket: String, branch: String, sha: String| async move {
+        let res = app
+            .oneshot(authed_post(
+                &format!("/api/tickets/{ticket}/delivery-preview"),
+                json!({ "lead_branch": branch, "expected_sha": sha }),
+            ))
+            .await
+            .unwrap();
+        let status = res.status();
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        (status, body)
+    };
+
+    // Missing ticket -> 404
+    let (status, _) = preview(
+        app.clone(),
+        "no-such-ticket".into(),
+        lead_branch.into(),
+        c2_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Default internal_hub control mode -> 409
+    let (status, body) = preview(
+        app.clone(),
+        "t-b2".into(),
+        lead_branch.into(),
+        c2_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("external_hub")));
+
+    // Switch to external_hub mode.
+    hub.store
+        .set_project_control_state(
+            &repo_str,
+            polyclave_store::ControlMode::ExternalHub,
+            Some(1),
+            Some("external-lead"),
+        )
+        .unwrap();
+
+    // Missing lead ref -> 409
+    let (status, _) = preview(
+        app.clone(),
+        "t-b2".into(),
+        "lead/missing".into(),
+        c2_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Moved head (expected_sha != tip) -> 409
+    let (status, _) = preview(
+        app.clone(),
+        "t-b2".into(),
+        lead_branch.into(),
+        base_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Empty range (lead branch == main) -> 409
+    git_cmd(&repo, &["branch", "lead/empty", &base_sha]);
+    let (status, _) = preview(
+        app.clone(),
+        "t-b2".into(),
+        "lead/empty".into(),
+        base_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Symbolic lead ref -> 409
+    git_cmd(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/heads/lead/sym",
+            &format!("refs/heads/{lead_branch}"),
+        ],
+    );
+    let (status, body) = preview(
+        app.clone(),
+        "t-b2".into(),
+        "lead/sym".into(),
+        c2_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("symbolic")));
+
+    // Non-active ticket -> 409
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE tickets SET status='done' WHERE id='t-b2'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, _) = preview(
+        app.clone(),
+        "t-b2".into(),
+        lead_branch.into(),
+        c2_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE tickets SET status='active' WHERE id='t-b2'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Non-main ticket baseline -> 409
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE runs SET base_branch='release' WHERE id='rb0000001'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, body) = preview(
+        app.clone(),
+        "t-b2".into(),
+        lead_branch.into(),
+        c2_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("release")));
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE runs SET base_branch='main' WHERE id='rb0000001'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Unrelated hand commit on lead branch -> 409 naming the foreign commit.
+    let work_foreign = dir.path().join("work-preview-foreign");
+    git_cmd(
+        dir.path(),
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            repo.to_str().unwrap(),
+            work_foreign.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&work_foreign, &["config", "user.name", "Other"]);
+    git_cmd(
+        &work_foreign,
+        &["config", "user.email", "other@example.invalid"],
+    );
+    git_cmd(&work_foreign, &["checkout", lead_branch]);
+    std::fs::write(work_foreign.join("src/foreign.rs"), "pub fn foreign() {}\n").unwrap();
+    git_cmd(&work_foreign, &["add", "."]);
+    git_cmd(&work_foreign, &["commit", "-m", "foreign commit"]);
+    let foreign_sha = git_cmd(&work_foreign, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work_foreign,
+        &[
+            "push",
+            repo.to_str().unwrap(),
+            &format!("HEAD:refs/heads/{lead_branch}"),
+        ],
+    );
+    let mirror_refs_before_foreign = git_cmd(&mirror, &["for-each-ref"]);
+    let (status, body) = preview(
+        app.clone(),
+        "t-b2".into(),
+        lead_branch.into(),
+        foreign_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(&foreign_sha)),
+        "expected foreign commit {foreign_sha} in {body:?}"
+    );
+    assert_eq!(
+        git_cmd(&mirror, &["for-each-ref"]),
+        mirror_refs_before_foreign
+    );
+
+    // Diverged main (base not ancestor of lead branch) -> 409
+    git_cmd(
+        &repo,
+        &["update-ref", &format!("refs/heads/{lead_branch}"), &c2_sha],
+    );
+    git_cmd(&work_foreign, &["checkout", "main"]);
+    std::fs::write(
+        work_foreign.join("src/main_ahead.rs"),
+        "pub fn ahead() {}\n",
+    )
+    .unwrap();
+    git_cmd(&work_foreign, &["add", "."]);
+    git_cmd(&work_foreign, &["commit", "-m", "main moved ahead"]);
+    let ahead_sha = git_cmd(&work_foreign, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work_foreign,
+        &["push", repo.to_str().unwrap(), "HEAD:refs/heads/main-ahead"],
+    );
+    git_cmd(&repo, &["update-ref", "refs/heads/main", &ahead_sha]);
+    let (status, _) = preview(
+        app.clone(),
+        "t-b2".into(),
+        lead_branch.into(),
+        c2_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Symbolic main ref -> 409
+    git_cmd(&repo, &["branch", "release", &base_sha]);
+    git_cmd(
+        &repo,
+        &["update-ref", "--no-deref", "-d", "refs/heads/main"],
+    );
+    git_cmd(
+        &repo,
+        &["symbolic-ref", "refs/heads/main", "refs/heads/release"],
+    );
+    let (status, body) = preview(
+        app.clone(),
+        "t-b2".into(),
+        lead_branch.into(),
+        c2_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("symbolic")));
+
+    // Missing main ref -> 409
+    git_cmd(
+        &repo,
+        &["update-ref", "--no-deref", "-d", "refs/heads/main"],
+    );
+    let (status, _) = preview(
+        app.clone(),
+        "t-b2".into(),
+        lead_branch.into(),
+        c2_sha.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Symlinked loose lead ref -> 409 (Unix)
+    #[cfg(unix)]
+    {
+        git_cmd(&repo, &["update-ref", "refs/heads/main", &base_sha]);
+        let sym_path = repo.join(".git/refs/heads/lead/fslink");
+        std::os::unix::fs::symlink(
+            repo.join(format!(".git/refs/heads/{lead_branch}")),
+            &sym_path,
+        )
+        .unwrap();
+        let (status, body) = preview(app, "t-b2".into(), "lead/fslink".into(), c2_sha).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("symlink")));
+    }
+
+    hub.close().await;
+}

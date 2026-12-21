@@ -533,6 +533,219 @@ fn run_clean_git(repo: &FsPath, args: &[&str]) -> Result<std::process::Output, S
         .map_err(|err| format!("could not run git in `{}`: {err}", repo.display()))
 }
 
+fn run_read_only_git(repo: &FsPath, args: &[&str]) -> Result<std::process::Output, String> {
+    let git = polyclave_os::resolve_cli_binary(FsPath::new("git"))
+        .map_err(|_| "git was not found on PATH".to_owned())?;
+    let mut cmd = std::process::Command::new(git);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|_| "could not run git for delivery preview".to_owned())
+}
+
+fn is_strict_lower_sha1(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_short_lead_branch_syntax(branch: &str) -> Result<(), &'static str> {
+    if branch.is_empty() || branch != branch.trim() {
+        return Err("lead_branch must be a non-empty short lead/<job> branch name");
+    }
+    if branch.starts_with("refs/") {
+        return Err("lead_branch must be a short lead/<job> name without refs/heads/");
+    }
+    let Some(suffix) = branch.strip_prefix("lead/") else {
+        return Err("lead_branch must start with lead/");
+    };
+    if suffix.is_empty() || branch.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("lead_branch must have lead/<job> form");
+    }
+    if branch.contains(':') || branch.contains("..") || branch.contains("@{") {
+        return Err("lead_branch must not contain refspec or revision syntax");
+    }
+    Ok(())
+}
+
+fn ensure_no_ref_symlink(repo: &FsPath, full_ref: &str) -> Result<(), String> {
+    let out = run_read_only_git(repo, &["rev-parse", "--git-common-dir"])?;
+    if !out.status.success() {
+        return Err("could not inspect git metadata directory".to_owned());
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let common_dir = if FsPath::new(&raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        repo.join(raw)
+    };
+    let mut cursor = common_dir;
+    for part in full_ref.split('/') {
+        cursor.push(part);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("ref {full_ref} must not traverse a symlink"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => {
+                return Err(format!("could not verify ref metadata for {full_ref}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_exact_local_branch_commit(repo: &FsPath, branch: &str) -> Result<String, String> {
+    let full_ref = format!("refs/heads/{branch}");
+    ensure_no_ref_symlink(repo, &full_ref)?;
+
+    let sym = run_read_only_git(repo, &["symbolic-ref", "--quiet", &full_ref])?;
+    if sym.status.success() {
+        return Err(format!("{full_ref} must not be a symbolic ref"));
+    }
+    if sym.status.code() != Some(1) {
+        return Err(format!("could not verify {full_ref} is not a symbolic ref"));
+    }
+
+    let shown = run_read_only_git(repo, &["show-ref", "--verify", &full_ref])?;
+    if !shown.status.success() {
+        return Err(format!("{full_ref} does not exist locally"));
+    }
+    let text = String::from_utf8_lossy(&shown.stdout);
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return Err(format!("{full_ref} did not resolve to a commit"));
+    };
+    if lines.next().is_some() {
+        return Err(format!("{full_ref} resolved ambiguously"));
+    }
+    let Some((oid, resolved_ref)) = first.split_once(' ') else {
+        return Err(format!("{full_ref} resolved unexpectedly"));
+    };
+    if resolved_ref != full_ref || !is_strict_lower_sha1(oid) {
+        return Err(format!(
+            "{full_ref} did not resolve to an exact local commit"
+        ));
+    }
+
+    let commit_arg = format!("{oid}^{{commit}}");
+    let verified = run_read_only_git(
+        repo,
+        &["rev-parse", "--verify", "--end-of-options", &commit_arg],
+    )?;
+    if !verified.status.success() || String::from_utf8_lossy(&verified.stdout).trim() != oid {
+        return Err(format!("{full_ref} does not point to a commit object"));
+    }
+    Ok(oid.to_owned())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DeliveryPreview {
+    pub ticket_id: String,
+    pub ticket_status: String,
+    pub source_branch: String,
+    pub source_ref: String,
+    pub source_sha: String,
+    pub target_branch: String,
+    pub target_ref: String,
+    pub target_sha: String,
+    pub control_mode: polyclave_store::ControlMode,
+    pub control_epoch: i64,
+    pub range: String,
+    pub commit_shas: Vec<String>,
+    pub commit_count: usize,
+    pub remote_state: &'static str,
+    pub publish_authorized: bool,
+    pub missing_gates: Vec<String>,
+}
+
+fn delivery_preview_missing_gates(
+    store: &Store,
+    ticket_id: &str,
+    lead_branch: &str,
+    base_sha: &str,
+    head_sha: &str,
+) -> polyclave_store::Result<Vec<String>> {
+    let mut missing = Vec::new();
+    if store.pause_state()?.paused {
+        missing.push("daemon_paused".to_owned());
+    }
+    let matching_gates: Vec<PrGateDto> = store
+        .list_pr_gates()?
+        .into_iter()
+        .filter(|g| {
+            g.ticket_id == ticket_id
+                && g.kind == polyclave_proto::PrGateKind::JobBranch
+                && g.job_branch.as_deref() == Some(lead_branch)
+                && g.base_branch.as_deref() == Some("main")
+                && g.base_sha == base_sha
+                && g.head_sha == head_sha
+                && !matches!(
+                    g.status,
+                    polyclave_proto::PrGateStatus::ScopeViolation
+                        | polyclave_proto::PrGateStatus::ReviseRequested
+                        | polyclave_proto::PrGateStatus::Escalated
+                        | polyclave_proto::PrGateStatus::Failed
+                )
+        })
+        .collect();
+
+    let has_review_approval = matching_gates.iter().any(|g| {
+        let on_head: Vec<_> = g
+            .reviews
+            .iter()
+            .filter(|r| r.reviewed_sha == head_sha)
+            .collect();
+        !on_head.is_empty() && on_head.iter().all(|r| r.verdict == ReviewVerdict::Approve)
+    });
+    if !has_review_approval {
+        missing.push("independent_review".to_owned());
+    }
+
+    let has_passing_host_checks = matching_gates.iter().any(|g| {
+        !g.host_checks.is_empty()
+            && g.host_checks
+                .iter()
+                .all(|c| c.passed && !c.skipped && c.checked_sha == head_sha)
+    });
+    if !has_passing_host_checks {
+        missing.push("host_checks".to_owned());
+    }
+
+    missing.push("privacy_scan".to_owned());
+    missing.push("remote_verification".to_owned());
+    missing.push("ci_status".to_owned());
+
+    let has_approval = matching_gates
+        .iter()
+        .any(|g| g.approved_at.is_some() && g.head_sha == head_sha);
+    if !has_approval {
+        missing.push("approval".to_owned());
+    }
+
+    Ok(missing)
+}
+
 fn is_full_commit_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -2024,6 +2237,139 @@ impl Hub {
 
         self.store
             .record_lead_merge_settlement(ticket_id, &merged_sha, merger, &verified_runs)
+    }
+
+    pub fn preview_delivery(
+        &self,
+        ticket_id: &str,
+        lead_branch: &str,
+        expected_sha: &str,
+    ) -> polyclave_store::Result<DeliveryPreview> {
+        if ticket_id.is_empty() || ticket_id != ticket_id.trim() {
+            return Err(polyclave_store::Error::Invalid(
+                "ticket_id must be non-empty without surrounding whitespace",
+            ));
+        }
+        validate_short_lead_branch_syntax(lead_branch).map_err(polyclave_store::Error::Invalid)?;
+        if !is_strict_lower_sha1(expected_sha) {
+            return Err(polyclave_store::Error::Invalid(
+                "expected_sha must be a 40-character lowercase hex commit SHA",
+            ));
+        }
+
+        let (ticket, _mandate) = self.store.hub_ticket_mandate(ticket_id)?;
+        if ticket.status != "active" {
+            return Err(polyclave_store::Error::Refused(format!(
+                "ticket {ticket_id} is not active (status: {})",
+                ticket.status
+            )));
+        }
+        if ticket.repo.trim().is_empty() || !FsPath::new(&ticket.repo).is_absolute() {
+            return Err(polyclave_store::Error::Refused(
+                "ticket repository path is invalid".to_owned(),
+            ));
+        }
+        let repo_cwd =
+            polyclave_os::canonical_real_path(FsPath::new(&ticket.repo)).map_err(|_| {
+                polyclave_store::Error::Refused("ticket repository is unavailable".to_owned())
+            })?;
+        if !repo_cwd.is_dir() {
+            return Err(polyclave_store::Error::Refused(
+                "ticket repository is unavailable".to_owned(),
+            ));
+        }
+
+        let control = self.store.get_project_control_state(&ticket.repo)?;
+        if control.control_mode != polyclave_store::ControlMode::ExternalHub {
+            return Err(polyclave_store::Error::Refused(format!(
+                "delivery preview requires external_hub control mode (current: {}, epoch: {})",
+                control.control_mode.as_str(),
+                control.control_epoch
+            )));
+        }
+
+        let tid_for_base = ticket.id.clone();
+        let ticket_base: Option<String> = self.store.read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT base_branch FROM runs
+                 WHERE ticket_id=?1 AND base_branch NOT LIKE 'lead/%' AND TRIM(base_branch) != ''
+                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+            )?;
+            let mut rows = stmt.query([&tid_for_base])?;
+            Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
+        })?;
+        if let Some(base) = ticket_base {
+            if base != "main" {
+                return Err(polyclave_store::Error::Refused(format!(
+                    "delivery preview requires main baseline, but ticket baseline branch is {base}"
+                )));
+            }
+        }
+
+        self.runs
+            .git
+            .validate_job_branch_name(&repo_cwd, lead_branch)
+            .map_err(|err| match err {
+                polyclave_core::GitError::Invalid(msg) => polyclave_store::Error::Invalid(msg),
+                _ => polyclave_store::Error::Refused("could not validate lead branch".to_owned()),
+            })?;
+
+        let target_branch = "main";
+        let target_ref = format!("refs/heads/{target_branch}");
+        let source_ref = format!("refs/heads/{lead_branch}");
+        let target_sha = resolve_exact_local_branch_commit(&repo_cwd, target_branch)
+            .map_err(polyclave_store::Error::Refused)?;
+        let source_sha = resolve_exact_local_branch_commit(&repo_cwd, lead_branch)
+            .map_err(polyclave_store::Error::Refused)?;
+        if source_sha != expected_sha {
+            return Err(polyclave_store::Error::Refused(format!(
+                "lead branch {lead_branch} points to {source_sha}, expected {expected_sha}"
+            )));
+        }
+        if target_sha == source_sha {
+            return Err(polyclave_store::Error::Refused(format!(
+                "lead branch {lead_branch} has no commits ahead of {target_branch}"
+            )));
+        }
+
+        let mirror_path = self.runs.git.mirror_path(&repo_cwd);
+        let mirror_dir = mirror_path.is_dir().then_some(mirror_path.as_path());
+        let commit_shas = polyclave_hub::pr_gate::verified_job_branch_commits(
+            &self.store,
+            &ticket.id,
+            &repo_cwd,
+            mirror_dir,
+            &target_sha,
+            &source_sha,
+        )
+        .map_err(polyclave_store::Error::Refused)?;
+
+        let missing_gates = delivery_preview_missing_gates(
+            &self.store,
+            &ticket.id,
+            lead_branch,
+            &target_sha,
+            &source_sha,
+        )?;
+        let commit_count = commit_shas.len();
+        Ok(DeliveryPreview {
+            ticket_id: ticket.id,
+            ticket_status: ticket.status,
+            source_branch: lead_branch.to_owned(),
+            source_ref,
+            range: format!("{target_sha}..{source_sha}"),
+            source_sha,
+            target_branch: target_branch.to_owned(),
+            target_ref,
+            target_sha,
+            control_mode: control.control_mode,
+            control_epoch: control.control_epoch,
+            commit_shas,
+            commit_count,
+            remote_state: "unknown",
+            publish_authorized: false,
+            missing_gates,
+        })
     }
 
     pub async fn new(

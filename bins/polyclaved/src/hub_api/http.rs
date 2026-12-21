@@ -303,6 +303,7 @@ pub fn router(hub: Hub) -> Router {
         .route("/tickets", axum::routing::get(tickets))
         .route("/tickets/{id}/extend", post(extend_ticket))
         .route("/tickets/{id}/close", post(close_ticket))
+        .route("/tickets/{id}/delivery-preview", post(delivery_preview))
         .route("/tickets/{id}/settle-lead-merge", post(settle_lead_merge))
         .route("/profiles", axum::routing::get(profiles))
         .route("/sessions/{id}/profile", post(profile))
@@ -1179,6 +1180,39 @@ async fn close_ticket(
     })
     .await?;
     Ok(Json(json!(ticket)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryPreviewBody {
+    lead_branch: String,
+    expected_sha: String,
+}
+async fn delivery_preview(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    Path(id): Path<String>,
+    body: Result<Json<DeliveryPreviewBody>, axum::extract::rejection::JsonRejection>,
+) -> Reply {
+    if device.is_some_and(|d| !d.0.can_manage_ticket()) {
+        return Err(HttpError(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Owner token required",
+        ));
+    }
+    let Json(req) = body.map_err(|_| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid delivery preview request; expected only lead_branch and expected_sha",
+        )
+    })?;
+    let preview = run_blocking(move || {
+        hub.preview_delivery(&id, &req.lead_branch, &req.expected_sha)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(preview)))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
