@@ -1,10 +1,10 @@
-# Active authorization · 2026-12-20
+# Active authorization · 2026-12-21
 
 Codex has resumed planning, development management and final merge review. Gemini App is on standby. Check every 20 minutes without in-turn polling. Never let both controllers dispatch.
 
 ## Current authorized job
 
-D36 was settled at 0e8f968 and t1638f522 closed. External mode verified at epoch 2. Verify ownership before each dispatch. Preview merged at 93999ac. Trusted scan merged at f01f223. Execute [D35 native candidate push](docs/superpowers/plans/2026-12-20-d35-native-push.md). Prioritize controlled candidate push, host gates and CI, then merge, settlement and cleanup. Resume deferred messaging and Gemini delivery acceptance afterwards. Batch numbers below are design references.
+D36 was settled at 0e8f968 and t1638f522 closed. External mode verified at epoch 2. Verify ownership before each dispatch. Preview merged at 93999ac. Trusted scan merged at f01f223. Native candidate push merged at 9232b31. Execute [D35 CI evidence](docs/superpowers/plans/2026-12-21-d35-ci-evidence.md). Follow with ticket-bound CI status and failure inspection, isolated host checks, then merge, settlement and cleanup. Resume deferred messaging and Gemini delivery acceptance afterwards. Batch numbers below are design references.
 
 ## Operating mode & model roster
 
