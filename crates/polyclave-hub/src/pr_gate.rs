@@ -30,6 +30,7 @@ use std::{
 mod candidate;
 pub mod candidate_push;
 pub(crate) mod ci;
+pub mod delivery_ci;
 use candidate::{CandidateReview, ReviewAnchor};
 
 const MAX_REVISE_ROUNDS: u32 = 2;

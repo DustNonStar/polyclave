@@ -1,7 +1,7 @@
 //! Shared floor for a new hosted merge/arm and for recovery. A failed
 //! evidence read is not permission to continue, even after a human click.
 use super::*;
-use crate::scm::{CandidateCi, CheckRunInfo, CheckSource};
+use crate::scm::{CandidateCi, CheckRunInfo, CheckSource, RequiredCheck};
 use crate::scm_observer::check_status;
 use polyclave_proto::{TestResultSource, TestStatus};
 use polyclave_store::{CiMode, RepoCiPolicy};
@@ -44,27 +44,78 @@ pub(super) fn optional(policy: &RepoCiPolicy, name: &str) -> bool {
     policy.mode == CiMode::Required && policy.optional.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
-fn ready(
+pub(super) fn is_remote_required(required: &[RequiredCheck], name: &str) -> bool {
+    required
+        .iter()
+        .any(|r| r.context.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn may_warn(policy: &RepoCiPolicy, required: &[RequiredCheck], name: &str) -> bool {
+    optional(policy, name) && !is_remote_required(required, name)
+}
+
+pub(super) fn required_check_matches(req: &RequiredCheck, check: &CheckRunInfo) -> bool {
+    let matches_source = match req.app_id {
+        None | Some(-1) => true,
+        Some(id) => matches!(
+            check.source,
+            CheckSource::Run { app_id: Some(app) } if id > 0 && app == id as u64
+        ),
+    };
+    matches_source && check.name.eq_ignore_ascii_case(&req.context)
+}
+
+pub(super) fn is_waiting_pending(status: &str, conclusion: Option<&str>) -> bool {
+    matches!(
+        status,
+        "queued" | "pending" | "requested" | "waiting" | "in_progress"
+    ) && conclusion.is_none()
+}
+
+pub(super) fn check_fields_status(status: &str, conclusion: Option<&str>) -> TestStatus {
+    check_status(&CheckRunInfo {
+        source: CheckSource::CommitStatus,
+        id: 0,
+        name: String::new(),
+        status: status.to_owned(),
+        conclusion: conclusion.map(str::to_owned),
+        html_url: None,
+    })
+}
+
+pub(super) fn recorded_row_blocks(
+    row: &polyclave_proto::TestResultDto,
+    checks: &[&CheckRunInfo],
+) -> bool {
+    row.status != TestStatus::Passed
+        && match row.source {
+            TestResultSource::WorkerClaim => false,
+            TestResultSource::HostRun => true,
+            TestResultSource::Ci => {
+                row.name == crate::scm_observer::INCOMPLETE_CHECKS_NAME
+                    || !checks
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&row.name))
+            }
+        }
+}
+
+pub(super) fn has_passed_host_run(rows: &[polyclave_proto::TestResultDto]) -> bool {
+    rows.iter()
+        .any(|row| row.source == TestResultSource::HostRun && row.status == TestStatus::Passed)
+}
+
+pub(super) fn ready(
     policy: &RepoCiPolicy,
     snapshot: &CandidateCi,
     rows: &[polyclave_proto::TestResultDto],
 ) -> Option<Vec<String>> {
     let checks = latest_checks_per_name(&snapshot.checks);
-    let remote_required = |name: &str| {
-        snapshot
-            .required
-            .iter()
-            .any(|r| r.context.eq_ignore_ascii_case(name))
-    };
-    let may_warn = |name: &str| optional(policy, name) && !remote_required(name);
     for req in &snapshot.required {
-        if !checks.iter().any(|check| {
-            let matches_source = match req.app_id {
-                None | Some(-1) => true,
-                Some(id) => matches!(check.source, CheckSource::Run { app_id: Some(app) } if id > 0 && app == id as u64),
-            };
-            matches_source && check.name.eq_ignore_ascii_case(&req.context)
-        }) {
+        if !checks
+            .iter()
+            .any(|check| required_check_matches(req, check))
+        {
             return None;
         }
     }
@@ -75,29 +126,13 @@ fn ready(
     }
     // The latest poll must not upgrade a partial/failing recorded result
     // to success by omitting the corresponding row.
-    if rows.iter().any(|row| {
-        row.status != TestStatus::Passed
-            && match row.source {
-                TestResultSource::WorkerClaim => false,
-                TestResultSource::HostRun => true,
-                TestResultSource::Ci => {
-                    row.name == crate::scm_observer::INCOMPLETE_CHECKS_NAME
-                        || !checks
-                            .iter()
-                            .any(|c| c.name.eq_ignore_ascii_case(&row.name))
-                }
-            }
-    }) {
+    if rows.iter().any(|row| recorded_row_blocks(row, &checks)) {
         return None;
     }
     if checks.is_empty() && !policy.no_remote_ci {
         return None;
     }
-    if policy.no_remote_ci
-        && !rows
-            .iter()
-            .any(|row| row.source == TestResultSource::HostRun && row.status == TestStatus::Passed)
-    {
+    if policy.no_remote_ci && !has_passed_host_run(rows) {
         return None;
     }
     let mut warnings = Vec::new();
@@ -105,14 +140,11 @@ fn ready(
         match check_status(check) {
             TestStatus::Passed => continue,
             TestStatus::Pending
-                if !matches!(
-                    check.status.as_str(),
-                    "queued" | "pending" | "requested" | "waiting" | "in_progress"
-                ) || check.conclusion.is_some() =>
+                if !is_waiting_pending(&check.status, check.conclusion.as_deref()) =>
             {
                 return None
             }
-            _ if !may_warn(&check.name) => return None,
+            _ if !may_warn(policy, &snapshot.required, &check.name) => return None,
             _ => warnings.push(format!(
                 "{}: {}",
                 check.name,
