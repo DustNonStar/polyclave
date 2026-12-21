@@ -14,6 +14,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | A-class follow-up groups (astra review), Windows cancellation flake, CI caches, agy token refresh, read-only reviewers, ACP reviewer refusals, review correction prompt, reviewer shell and its follow-ups, rebased settlement, reviewer MCP isolation, mcode reviewer tools, dsh MCP filter for every role, mcode reviewer allowlist, A-class group 3 stop evidence, stall watch, Windows stall test timeout, A-class group 5a recovery and 5b configuration/notifications | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
 | Manager acceptance, grouped receipts, squash settlement, Hub refusals, DSH discovery, stall probe, Codex plugins and one-shot isolation | 2026-12-19 | [manager-m02-2026-12-19.md](docs/handoff/manager-m02-2026-12-19.md) |
 | Hub, Manager and Run host grants and listener repair | 2026-12-20 | [m02-2026-12-20.md](docs/handoff/m02-2026-12-20.md) |
+| D35 Batch 1, external dispatch and reviewer shell | 2026-12-20 | [D35 Batch 1](docs/handoff/d35-batch1-2026-12-20.md) |
 
 ### Sections by file
 
@@ -117,25 +118,14 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-20)
 
-- **Active under Gemini App Neon (External Hub).** Development resumed on 2026-12-20. The user confirmed Gemini App Neon as the sole Planner, Development Manager, and Merge Reviewer; Codex Astra provides host/technical assistance only when requested. Follow the [role table and dispatch text](AGENTS.md#github-mcp-and-runpod) and [takeover rules](REVIEWER.md). Scoped GitHub MCP reads/writes including CI are permitted; RunPod remains strictly prohibited.
-- **Confirmed architecture & design archive (D36 / D37):** Native Gemini App Hub adapter is deferred to M09 (not a prerequisite). Polyclave permanently supports Three Hub Control Modes ([D36](docs/superpowers/specs/v5/36-hub-control-modes.md): Internal Hub, External Hub, Hybrid Hub) and Host Autonomous Scheduling ([D37](docs/superpowers/specs/v5/37-host-autonomous-scheduling.md)), with unified cross-controller `HandoffBundle` context handoff and independent per-entry quota accounting.
-- **Completed — D35 Batch 1:** Merged into `main` via PR #1 (`2d429924f6807a6909a24a0324eb5d765620b6de`). Both `macos-latest` and `windows-latest` full workspace CI (#484) and `privacy-scan` (#340) passed. Ticket `tfb016ede` (4/4 used, zero active runs) awaits `settle_lead_merge` before closing.
-- **Inserted priority job (before D35 Batch 2) — D36 Minimal Controller Mutual-Exclusion & `cancel_run` MCP:** Approved by user on 2026-12-20 to prevent internal Hub `s51f53f46` auto-wake collisions with External Hub dispatch. Scope: `project_control_state` (`control_mode` = `internal_hub` | `external_hub`, monotonic `control_epoch`, `primary_controller`), block automatic `Hub::kick` in `external_hub` mode while preserving event persistence and internal Hub history, reject non-current-controller write/dispatch calls with HTTP 409, reversible mode switching, and `cancel_run` + control-mode MCP tools.
-- **Dispatch models:** AGY `gemini-helium-high` (`high`, or verified `xhigh`) for Workers; DSH `deepseek-official/deepseek-flash` (`max`, `review_only=true`) for independent review; Gemini App Neon for External Hub planning and final merge review. Internal Hub `s51f53f46` runs `deepseek-official/deepseek-flash` and is fallback/delegate-only (never double-dispatch).
-- **On hold (user):** the dsh review of the `cloud/*` branches (message 2401) waits for the user.
-- **Follow-ups:** [preserved technical notes](docs/handoff/open-follow-ups-2026-12-20.md) cover Codex reviewer builds, MiniMax discovery, DSH overlays, CI, and platform limitations.
+Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. Settlement of t1638f522 and activation of external mode await the local daemon. Keep the recovery refs until confirmed. Historical cloud reviews remain paused.
 
 ## Recent jobs
 
-## D35 Batch 1 — Fix macOS Reviewer Shell fixture & deterministic redactor tail tests
+## D36 minimal control mode and Run cancellation
 
-Merged via PR #1 (`2d429924f6807a6909a24a0324eb5d765620b6de`, rebased from `lead/d35-batch1-reviewer-shell-fixture @ 5df9c8d5fc63782e35de8842779a7c68a1b1b4ac`, base `7ab5f96`).
-Ticket `tfb016ede` limit 4, used 4:
-- Task 1 (`r694d9350`, `agy / gemini-helium-high / high`) → `ca2750b3b9106d4126476ce0a141033dcb22d04f`: emit genuine native success frames for `claude`/`agy`/`mcode`/`dsh` wrappers in `review_only_real_path_shell_allows_cargo_target_dir_and_blocks_writes_and_loopback` and reassemble per-turn `AgentEvent::TextDelta` delimited by `AgentEvent::Finished` while preserving all existing assertions (`AGENTS.md` rule 4).
-- Task 2 (`r4ea7d1b9`, `agy / gemini-helium-high / high`) → `5df9c8d5fc63782e35de8842779a7c68a1b1b4ac`: add four deterministic Unix integration tests (`redactor_tail_*`) exercising `TurnRunner` stdout pipeline with actual `POLYCLAVE_MCP_TOKEN[:1]/[:3]` prefixes for clean-completion tail release + zero token leaks and fail-closed suppression on missing native success frame, non-zero exit, and loopback-barrier cancellation (zero sleeps, no production or `Redactor` changes).
-- Duplicate Task 2 (`r765e8382`, caused by internal Hub auto-wake collision) cancelled (`broker_stopped: true`) and resolved `failed`.
-- Independent review (`r1ed0efcb`, `dsh / deepseek-official/deepseek-flash / max`, `review_only=true`, `valid_review=true`): `VERDICT: APPROVE WITH NITS`, zero blockers.
+Ticket t1638f522 used 6/6. Worker results r2091a6d5, r1cc69dbd and rfc6d4842 ported as 7ecb45b (mode guards), e0a6e37 (MCP) and fbbd0e5 (startup wake). r68f508bd requested changes, then re6375dea approved with nits. Windows path handling from 65ca261 was ported as 33d8c52 and the remaining two new test assertions from c7daa32 as 0e8f968. The latter tree matches c7daa32 except for HANDOFF.md. No pre-existing test weakened.
 
-### Merge review verdict — Gemini App Neon, 2026-12-20
+### Merge review verdict — Codex, 2026-12-20
 
-Merged into `main` via PR #1 (`2d429924f6807a6909a24a0324eb5d765620b6de`). Scope strictly `crates/polyclave-core/tests/worker.rs` (+435/-9); `scripts/privacy-scan.sh` clean; GitHub Actions `privacy-scan` (#340) and `check` (#484: `macos-latest` and `windows-latest` full workspace `fmt`, `clippy`, `cargo test --locked --workspace`, `proto.ts`, and offline UI browser checks) all passed. Ticket `tfb016ede` has zero running runs and awaits `settle_lead_merge` settlement. Next: inserted D36 minimal controller mutual-exclusion + `cancel_run` MCP task.
+APPROVE WITH NITS. Independent DSH Flash Max r87423315 approved with nits at 0e8f968. Host gate passed format, Clippy, 1371 Rust tests, protocol, TypeScript, build and 46 browser checks. Native macOS and Windows run 50698511406 and privacy 50698511373 passed. Local privacy scan clean. Fast-forward pushed and verified on main. No UI changes. Real UNC shares and live deployment remain unverified. External mode gates automatic wake and internal scheduling tools. It does not establish identity fencing between multiple external clients. Do not infer deployment from the merge.

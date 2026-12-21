@@ -1,6 +1,6 @@
-# Merge reviewer and planner · Gemini App Neon (External Hub) · 2026-12-20
+# Merge reviewer and planner · Codex · 2026-12-20
 
-**Active (External Hub mode).** On 2026-12-20, the user confirmed Gemini App Neon as the sole Planner, Development Manager, and Merge Reviewer for Polyclave, with Codex Astra stepping back to host/technical assistance only when requested. Native Gemini App Hub integration is deferred to M09; Polyclave formally supports Three Hub Control Modes ([D36](docs/superpowers/specs/v5/36-hub-control-modes.md)) and Host Autonomous Scheduling ([D37](docs/superpowers/specs/v5/37-host-autonomous-scheduling.md)). Only one active controller may own scheduling and merge authority at a time (no parallel owners or double-dispatch). Current authorization and active job live in [NEXT.md](NEXT.md).
+Codex resumed sole control by user request. Use NEXT.md for the current job, cadence and model routing. Gemini App may resume after a deliberate handover. Confirm control mode before dispatch. Retain evidence for unsettled work.
 
 ## Read and reconcile
 
@@ -29,19 +29,13 @@ If local access is unavailable, state the exact missing capability. Do not subst
 
 All five listed slices are merged and settled. M02 remains incomplete. No live vendor acceptance or deployment should be inferred from CI. The inherited daemon was not restarted by Astra. Review [open evidence gaps](docs/handoff/open-follow-ups-2026-12-20.md) before relying on an installed version.
 
-First assess whether Polyclave can initiate and resume a Gemini App Neon Hub turn through a supported interface. Start with documentation and local capability evidence only. Record the interface, required confirmations, session continuity and billing route or the precise gap. The user confirmed separate App and AGY quotas on this account. Verify any proposed integration actually uses the App. No live probe, model switch or paid fallback on takeover.
-
-Until delivery tools exist, send the user a short Hub message for relay when needed. For a missing host check or Git operation, specify the exact candidate, command and required evidence for an authorized operator. Retain the verdict yourself. Never reconstruct commits via the file API or claim an unverified delivery.
-
-After explicit resumption, follow [D35](docs/superpowers/specs/v5/35-external-reviewer.md) and NEXT.md first. The next job is the macOS shell probe fixture. Keep an external planner distinct from the installed Hub provider. Record user confirmations, resume and event-driven wake separately. Do not generalize the account observation to other plans.
-
-After the five takeover batches, compare Codex, Claude, AGY, DSH and MiniMax Code across Run, Hub and one-shot entry points with [D03](docs/superpowers/specs/v5/03-tools.md). Distinguish built-ins, host, user and project tools. Identify auto-discovery before start and how the host can establish the actual reachable grant before sending task content. Missing evidence stays unknown. A config file, an empty reply or a model claim alone is insufficient. Track version and configuration changes, revocation, stopping and recovery. Preserve the temporary compatibility decision in D03. No new model calls just to classify tools. Do not jump to M09 or implement M10 early.
+Gemini App scheduled read-only MCP access was demonstrated. Its network approval prompts and divergent Git histories motivate host delivery. Preserve native commits and never reconstruct them through a file API.
 
 ## Workflow only after explicit authorization
 
-- Write one 2–3 Task plan with exact paths, model settings, acceptance through a real entry point and a bounded budget. Hand it to the local Hub. Worker uses agy / gemini-helium-high / high (xhigh only if verified). Independent reviewer uses dsh / deepseek-official/deepseek-flash / max / review_only=true. No substitutions. Stop for vendor quota or a direction decision. Astra's discretionary extra-Run delegation is not a global product policy.
+- Write one 2–3 Task plan with exact paths, model settings, acceptance through a real entry point and a bounded budget. Use the roster in NEXT.md and avoid duplicate dispatch. Stop for a direction decision.
 - Require early and final code SHAs. Verify commit range, changed tests and attribution. Start one full isolated host gate alongside independent review using AGENTS.md. Reviewers use bounded relevant checks. Mechanical corrections follow the evidence rule in AGENTS.md. Preserve the original verdict. Check UI at 1440 and 375 × 812 for UI changes.
-- Keep the shared checkout on main. Create a fresh lead branch from reviewed commits in a separate worktree. Port changes by diff when needed, never copy whole files or rewrite published history. Attach the lead report. Run scripts/privacy-scan.sh before every push, including deletion. Require exit 0 and clean output. Verify native macOS, Windows and privacy on the exact candidate. No sleeps or polling in a turn. The former 20-minute cadence is inactive while paused.
+- Keep the shared checkout on main. Create a fresh lead branch from reviewed commits in a separate worktree. Port changes by diff when needed, never copy whole files or rewrite published history. Attach the lead report. Run scripts/privacy-scan.sh before every push, including deletion. Require exit 0 and clean output. Verify native macOS, Windows and privacy on the exact candidate. No sleeps or polling in a turn. Pause checks on handoff.
 - Merge only after checks and authorization. Rotate the prior job verbatim into docs/handoff, update the index and current state, and record the verdict. Confirm main before settling each Ticket against its actual merged SHA through the local settlement endpoint and closing done via the lead interface. Verify all Run receipts. Retain evidence if reconciliation fails. Remove only confirmed merged refs and your own clean worktrees. Do not restart the inherited daemon.
 
 ## Non-negotiable limits
@@ -51,4 +45,4 @@ After the five takeover batches, compare Codex, Claude, AGY, DSH and MiniMax Cod
 - After explicit designation and resume, apply the merge reviewer row of the role table. An independent Reviewer Run never inherits that authority. In the Gemini App use the built-in git MCP for approved pushes after the scan. Keep vendor tool isolation unchanged.
 - No real vendor launches outside Runs or paid probes without the user's approval. Use synthetic fixtures under /tmp/polyclave-hc/. Stop only processes you started.
 - Never copy credentials from isolated homes into user logins or point vendor apps at isolated homes. Never touch isolated-homes/mcode-reviewer/auth/, ~/.minimax, ~/.minimax-code/install.json or .mcode-active. Never print secrets or send them in chat.
-- Respect the Gemini App permission rules in AGENTS.md. No force push, unapproved external actions or silent fallback. Use the official Gemini trailer in AGENTS.md rule 6. Report merges, real blockers and decisions in Chinese.
+- Respect the Gemini App permission rules in AGENTS.md. No force push, unapproved external actions or silent fallback. Use the acting vendor’s official trailer in AGENTS.md rule 6. Report merges, real blockers and decisions in Chinese.
