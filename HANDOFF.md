@@ -15,6 +15,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | Manager acceptance, grouped receipts, squash settlement, Hub refusals, DSH discovery, stall probe, Codex plugins and one-shot isolation | 2026-12-19 | [manager-m02-2026-12-19.md](docs/handoff/manager-m02-2026-12-19.md) |
 | Hub, Manager and Run host grants and listener repair | 2026-12-20 | [m02-2026-12-20.md](docs/handoff/m02-2026-12-20.md) |
 | D35 Batch 1, external dispatch and reviewer shell | 2026-12-20 | [D35 Batch 1](docs/handoff/d35-batch1-2026-12-20.md) |
+| D36 minimal control | 2026-12-20 | [D36](docs/handoff/d36-minimal-2026-12-20.md) |
 
 ### Sections by file
 
@@ -118,14 +119,14 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-20)
 
-Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. Historical cloud reviews remain paused.
+Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. D35 delivery preview merged at 93999ac. Ticket t94f02e28 settled and closed. Next is the trusted privacy gate for native push. Historical cloud reviews remain paused.
 
 ## Recent jobs
 
-## D36 minimal control mode and Run cancellation
+## D35 ticket-owned delivery preview
 
-Ticket t1638f522 used 6/6. Worker results r2091a6d5, r1cc69dbd and rfc6d4842 ported as 7ecb45b (mode guards), e0a6e37 (MCP) and fbbd0e5 (startup wake). r68f508bd requested changes, then re6375dea approved with nits. Windows path handling from 65ca261 was ported as 33d8c52 and the remaining two new test assertions from c7daa32 as 0e8f968. The latter tree matches c7daa32 except for HANDOFF.md. No pre-existing test weakened.
+Worker rd9618f21 delivered the host endpoint at b0d8b8e. Worker re38994f7 added the MCP handler at 93999ac. The existing lead_tool_list_sets_mcp_annotations inventory gained one read-only entry and kept all other checks. No UI changes.
 
 ### Merge review verdict — Codex, 2026-12-20
 
-APPROVE WITH NITS. Independent DSH Flash Max r87423315 approved with nits at 0e8f968. Host gate passed format, Clippy, 1371 Rust tests, protocol, TypeScript, build and 46 browser checks. Native macOS and Windows run 50698511406 and privacy 50698511373 passed. Local privacy scan clean. Fast-forward pushed and verified on main. No UI changes. Real UNC shares and live deployment remain unverified. External mode gates automatic wake and internal scheduling tools. It does not establish identity fencing between multiple external clients. Do not infer deployment from the merge.
+APPROVE WITH NITS. AGY Claude Sonnet 5.5 Medium r2845772f reviewed both commits. Host format, Clippy, 1378 Rust tests including both loopback tests, and generated protocol passed. The gate worktree linked to a missing dependency directory. Pointing it to the original checkout's existing dependencies fixed TypeScript, build and 46 browser checks without code changes. macOS and Windows 50716811135 and privacy 50716811169 passed on 93999ac. Local privacy scan clean. Pushed by fast-forward and verified both results by ancestry. Closed at 3/4 Runs and cleaned up merged branches. This preview does not authorize publication. The running daemon still uses D36.
