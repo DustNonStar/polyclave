@@ -16,6 +16,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | Hub, Manager and Run host grants and listener repair | 2026-12-20 | [m02-2026-12-20.md](docs/handoff/m02-2026-12-20.md) |
 | D35 Batch 1, external dispatch and reviewer shell | 2026-12-20 | [D35 Batch 1](docs/handoff/d35-batch1-2026-12-20.md) |
 | D36 minimal control | 2026-12-20 | [D36](docs/handoff/d36-minimal-2026-12-20.md) |
+| D35 delivery preview | 2026-12-20 | [D35 preview](docs/handoff/d35-preview-2026-12-20.md) |
 
 ### Sections by file
 
@@ -119,14 +120,14 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-20)
 
-Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. D35 delivery preview merged at 93999ac. Ticket t94f02e28 settled and closed. Next is the trusted privacy gate for native push. Historical cloud reviews remain paused.
+Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. D35 delivery preview merged at 93999ac. Ticket t94f02e28 settled and closed. Trusted privacy gate f01f223 is merged and settled. Native candidate push is next. Historical cloud reviews remain paused.
 
 ## Recent jobs
 
-## D35 ticket-owned delivery preview
+## D35 trusted candidate privacy gate
 
-Worker rd9618f21 delivered the host endpoint at b0d8b8e. Worker re38994f7 added the MCP handler at 93999ac. The existing lead_tool_list_sets_mcp_annotations inventory gained one read-only entry and kept all other checks. No UI changes.
+AGY Helium xhigh delivered aaaac37 (r25ce16bb, host endpoint and scanner) and f01f223 (r4afb27e8, MCP and fixtures). Existing tool inventory increased from 24 to 25, retaining prior assertions. The scanner adds an explicit full head while preserving default behavior. Both old and new scanners reported the complete range clean.
 
 ### Merge review verdict — Codex, 2026-12-20
 
-APPROVE WITH NITS. AGY Claude Sonnet 5.5 Medium r2845772f reviewed both commits. Host format, Clippy, 1378 Rust tests including both loopback tests, and generated protocol passed. The gate worktree linked to a missing dependency directory. Pointing it to the original checkout's existing dependencies fixed TypeScript, build and 46 browser checks without code changes. macOS and Windows 50716811135 and privacy 50716811169 passed on 93999ac. Local privacy scan clean. Pushed by fast-forward and verified both results by ancestry. Closed at 3/4 Runs and cleaned up merged branches. This preview does not authorize publication. The running daemon still uses D36.
+APPROVE WITH NITS. AGY Claude Sonnet 5.5 Medium r04e746e5 found no blocker. Host gate exit 0 (d35-f01f223.log), format, Clippy, 1390 Rust tests including loopback, generated protocol, TypeScript, build and 46 browser checks passed. No UI change. CI 50725411584 passed on macOS and Windows, privacy 50725411580 passed. Verified fast-forward on remote main. Both Run results verified by ancestry, ta4c4face closed at 3/4 and merged refs removed. Future cleanup may replace text-based reason classification and consolidate scanner fingerprint helpers. No deployment of these endpoints yet.

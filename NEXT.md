@@ -4,13 +4,13 @@ Codex has resumed planning, development management and final merge review. Gemin
 
 ## Current authorized job
 
-D36 was settled at 0e8f968 and t1638f522 closed. External mode verified at epoch 2. Verify ownership before each dispatch. Preview merged at 93999ac. Execute [D35 push prerequisite](docs/superpowers/plans/2026-12-20-d35-push-privacy.md). Prioritize controlled candidate push, host gates and CI, then merge, settlement and cleanup. Resume deferred messaging and Gemini delivery acceptance afterwards. Batch numbers below are design references.
+D36 was settled at 0e8f968 and t1638f522 closed. External mode verified at epoch 2. Verify ownership before each dispatch. Preview merged at 93999ac. Trusted scan merged at f01f223. Execute [D35 native candidate push](docs/superpowers/plans/2026-12-20-d35-native-push.md). Prioritize controlled candidate push, host gates and CI, then merge, settlement and cleanup. Resume deferred messaging and Gemini delivery acceptance afterwards. Batch numbers below are design references.
 
 ## Operating mode & model roster
 
 - Codex controls externally. Hub s51f53f46 is fallback only.
 - Worker uses AGY Gemini Helium xhigh via the native model ID. Verify support and report rejection without downgrading. On confirmed Gemini weekly exhaustion pause Worker dispatch and notify the user to switch accounts.
-- Independent review uses review_only=true. Until 20:05 EST on 2026-12-20 use dsh / deepseek-official/deepseek-flash / max. Then use agy / claude-sonnet-5-5-medium without a separate effort. Only confirmed AGY Claude exhaustion permits claude / claude-sonnet-5-5 / medium.
+- Independent review uses review_only=true. Use agy / claude-sonnet-5-5-medium without a separate effort. Use the current AGY account for both roles. Report quota problems.
 - **Notifications & quota**: Use persisted pending events, local notifications, and cursor-based incremental receipts (no Gmail auto-wake experiment; no standalone quota experiment; register independent client/entry quotas separately under D36).
 - **Rules**: Follow [AGENTS.md](AGENTS.md), [D35](docs/superpowers/specs/v5/35-external-reviewer.md), [D36](docs/superpowers/specs/v5/36-hub-control-modes.md), [D37](docs/superpowers/specs/v5/37-host-autonomous-scheduling.md), and the [roadmap](docs/superpowers/plans/v5/58-roadmap.md). Never use RunPod by any means.
 
