@@ -4,7 +4,7 @@ Codex has resumed planning, development management and final merge review. Gemin
 
 ## Current authorized job
 
-Confirm D36 settlement at 0e8f968, close t1638f522 and verify external mode before dispatch. The daemon was offline at settlement. Do not restart an inherited daemon. Then execute [D35 delivery preview](docs/superpowers/plans/2026-12-20-d35-delivery-preview.md). Prioritize controlled candidate push, host gates and CI, then merge, settlement and cleanup. Resume deferred messaging and Gemini delivery acceptance afterwards. Batch numbers below are design references.
+D36 was settled at 0e8f968 and t1638f522 closed. External mode verified at epoch 2. Verify ownership before each dispatch. Execute [D35 delivery preview](docs/superpowers/plans/2026-12-20-d35-delivery-preview.md). Prioritize controlled candidate push, host gates and CI, then merge, settlement and cleanup. Resume deferred messaging and Gemini delivery acceptance afterwards. Batch numbers below are design references.
 
 ## Operating mode & model roster
 

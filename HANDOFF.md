@@ -118,7 +118,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-20)
 
-Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. Settlement of t1638f522 and activation of external mode await the local daemon. Keep the recovery refs until confirmed. Historical cloud reviews remain paused.
+Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. Historical cloud reviews remain paused.
 
 ## Recent jobs
 
