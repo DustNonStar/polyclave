@@ -28,6 +28,7 @@ use std::{
 };
 
 mod candidate;
+pub mod candidate_push;
 pub(crate) mod ci;
 use candidate::{CandidateReview, ReviewAnchor};
 
