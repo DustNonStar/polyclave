@@ -2519,11 +2519,16 @@ async fn lead_mcp_control_mode_roundtrip_and_cancel_against_real_router() {
     let repo_dir = dir.path().join("my repo+project");
     std::fs::create_dir_all(&repo_dir).unwrap();
     let repo = repo_dir.to_str().unwrap().to_owned();
-    let canonical_repo = std::fs::canonicalize(&repo_dir)
+    let canonical_repo_raw = std::fs::canonicalize(&repo_dir)
         .unwrap()
         .to_str()
         .unwrap()
         .to_owned();
+    let canonical_repo = canonical_repo_raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|unc| format!(r"\\{unc}"))
+        .or_else(|| canonical_repo_raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or(canonical_repo_raw);
 
     let store = Store::open(dir.path().join("hub.db")).unwrap();
     let runs = RunManager::new(

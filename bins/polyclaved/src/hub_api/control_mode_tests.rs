@@ -233,11 +233,16 @@ async fn external_hub_refuses_all_control_write_tools_and_allows_reads() {
 async fn http_control_mode_endpoints_handle_auth_roundtrip_stale_epoch_and_validation() {
     let (_dir, hub, _rx) = test_hub().await;
     let repo = hub_repo_cwd(&hub);
-    let canonical_repo = std::fs::canonicalize(&repo)
+    let canonical_repo_raw = std::fs::canonicalize(&repo)
         .unwrap()
         .to_str()
         .unwrap()
         .to_owned();
+    let canonical_repo = canonical_repo_raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|unc| format!(r"\\{unc}"))
+        .or_else(|| canonical_repo_raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or(canonical_repo_raw);
     let app = daemon_router(&hub);
     let encoded_repo = percent_encode(&repo);
 
