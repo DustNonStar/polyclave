@@ -391,6 +391,26 @@ pub(crate) fn lead_tool_list() -> Value {
                     "controller_label": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "preview_delivery",
+            "description": "Preview a read-only ticket-owned delivery plan for a local lead/<job> branch and exact lowercase 40-hex commit SHA without modifying refs, contacting remotes, or authorizing publication.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["ticket_id", "lead_branch", "expected_sha"],
+                "additionalProperties": false,
+                "properties": {
+                    "ticket_id": { "type": "string", "description": "Active Ticket ID." },
+                    "lead_branch": { "type": "string", "description": "Short local lead/<job> branch name (no refs/heads/ prefix or refspec syntax)." },
+                    "expected_sha": { "type": "string", "description": "Expected 40-character lowercase hex candidate commit SHA." }
+                }
+            }
         }
     ]);
     let arr = tools.as_array_mut().expect("tool array");
@@ -560,6 +580,7 @@ pub(crate) fn dispatch_tool_with_cancel(
         "cancel_run" => tool_cancel_run(config, args, cancel),
         "get_control_mode" => tool_get_control_mode(config, args, cancel),
         "set_control_mode" => tool_set_control_mode(config, args, cancel),
+        "preview_delivery" => tool_preview_delivery(config, args, cancel),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -643,6 +664,60 @@ fn tool_set_control_mode(
         Some(&body),
         Some(cancel),
     )
+}
+
+fn tool_preview_delivery(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    require_allowed_args(
+        args,
+        "preview_delivery",
+        &["ticket_id", "lead_branch", "expected_sha"],
+    )?;
+    let ticket_id = required_id(args, "ticket_id")?;
+    let lead_branch = required_str(args, "lead_branch")?;
+    validate_short_lead_branch(lead_branch)?;
+    let expected_sha = required_str(args, "expected_sha")?;
+    if expected_sha.len() != 40
+        || !expected_sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("expected_sha must be a 40-character lowercase hex commit SHA".to_owned());
+    }
+    let body = json!({
+        "lead_branch": lead_branch,
+        "expected_sha": expected_sha,
+    });
+    daemon_request_with_cancel(
+        config.port,
+        &config.state_dir,
+        "POST",
+        &format!("/api/tickets/{ticket_id}/delivery-preview"),
+        Some(&body),
+        Some(cancel),
+    )
+}
+
+fn validate_short_lead_branch(branch: &str) -> Result<(), String> {
+    if branch != branch.trim() {
+        return Err("lead_branch must not have leading or trailing whitespace".to_owned());
+    }
+    if branch.starts_with("refs/") {
+        return Err("lead_branch must be a short lead/<job> name without refs/heads/".to_owned());
+    }
+    let Some(suffix) = branch.strip_prefix("lead/") else {
+        return Err("lead_branch must start with lead/".to_owned());
+    };
+    if suffix.is_empty() || branch.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("lead_branch must have lead/<job> form".to_owned());
+    }
+    if branch.contains(':') || branch.contains("..") || branch.contains("@{") {
+        return Err("lead_branch must not contain refspec or revision syntax".to_owned());
+    }
+    Ok(())
 }
 
 fn require_allowed_args(args: &Value, tool: &str, allowed: &[&str]) -> Result<(), String> {

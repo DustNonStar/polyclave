@@ -1254,7 +1254,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
 fn lead_tool_list_sets_mcp_annotations() {
     let tools = crate::lead_mcp_tools::lead_tool_list();
     let arr = tools.as_array().expect("lead_tool_list must return array");
-    assert_eq!(arr.len(), 23);
+    assert_eq!(arr.len(), 24);
     for name in [
         "register_project",
         "list_projects",
@@ -1266,6 +1266,7 @@ fn lead_tool_list_sets_mcp_annotations() {
         "cancel_run",
         "get_control_mode",
         "set_control_mode",
+        "preview_delivery",
     ] {
         assert_eq!(
             arr.iter().filter(|tool| tool["name"] == name).count(),
@@ -1282,6 +1283,7 @@ fn lead_tool_list_sets_mcp_annotations() {
         "wait_runs",
         "get_pr_gate",
         "get_control_mode",
+        "preview_delivery",
     ];
     let orchestration = [
         "create_ticket",
@@ -2682,6 +2684,926 @@ async fn lead_mcp_control_mode_roundtrip_and_cancel_against_real_router() {
     assert_eq!(r6["result"]["isError"], true, "{r6}");
     let cancel_err = r6["result"]["content"][0]["text"].as_str().unwrap();
     assert!(cancel_err.contains("HTTP 409"), "got {cancel_err}");
+
+    drop(in_tx);
+    srv_stdio.await.unwrap();
+    hub.close().await;
+    srv.abort();
+}
+
+fn dp_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let git = polyclave_os::resolve_cli_binary(std::path::Path::new("git")).expect("git on PATH");
+    let mut cmd = std::process::Command::new(git);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    let out = cmd
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn setup_delivery_preview_fixture(
+    dir: &std::path::Path,
+    store: &Store,
+    lead_branch: &str,
+) -> (PathBuf, PathBuf, String, String, String) {
+    let raw_repo = dir.join("repo");
+    std::fs::create_dir_all(&raw_repo).unwrap();
+    let repo = polyclave_os::canonical_real_path(&raw_repo).unwrap();
+    dp_git(&repo, &["init", "-b", "main", "--template="]);
+    dp_git(&repo, &["config", "core.autocrlf", "false"]);
+    dp_git(&repo, &["config", "core.eol", "lf"]);
+    dp_git(&repo, &["config", "user.name", "Fixture"]);
+    dp_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();
+    dp_git(&repo, &["add", "."]);
+    dp_git(&repo, &["commit", "-m", "main base"]);
+    let base_sha = dp_git(&repo, &["rev-parse", "HEAD"]);
+
+    let mirrors = MirrorManager::new(dir).unwrap();
+    let run1_id = "rd0000001".to_owned();
+    let run_git_1 = mirrors.admit(&repo, &run1_id, "main").unwrap();
+    let work = dir.join("work-dp");
+    dp_git(
+        dir,
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            repo.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    dp_git(&work, &["config", "core.autocrlf", "false"]);
+    dp_git(&work, &["config", "core.eol", "lf"]);
+    dp_git(&work, &["config", "user.name", "Worker"]);
+    dp_git(&work, &["config", "user.email", "worker@example.invalid"]);
+    std::fs::write(work.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+    dp_git(&work, &["add", "."]);
+    dp_git(
+        &work,
+        &[
+            "commit",
+            "-m",
+            "task 1",
+            "--trailer",
+            &format!("Run-Id: {run1_id}"),
+        ],
+    );
+    let c1_sha = dp_git(&work, &["rev-parse", "HEAD"]);
+    dp_git(
+        &work,
+        &[
+            "push",
+            run_git_1.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run1_id}/a1"),
+        ],
+    );
+    let job_ref = format!("refs/heads/{lead_branch}");
+    dp_git(&repo, &["branch", lead_branch, &base_sha]);
+    dp_git(
+        &repo,
+        &[
+            "fetch",
+            run_git_1.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run1_id}/a1:{job_ref}"),
+        ],
+    );
+
+    let run2_id = "rd0000002".to_owned();
+    let run_git_2 = mirrors.admit(&repo, &run2_id, lead_branch).unwrap();
+    dp_git(&work, &["checkout", "-B", "task2", &c1_sha]);
+    std::fs::write(work.join("src/two.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+    dp_git(&work, &["add", "."]);
+    dp_git(
+        &work,
+        &[
+            "commit",
+            "-m",
+            "task 2",
+            "--trailer",
+            &format!("Run-Id: {run2_id}"),
+        ],
+    );
+    let c2_sha = dp_git(&work, &["rev-parse", "HEAD"]);
+    dp_git(
+        &work,
+        &[
+            "push",
+            run_git_2.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run2_id}/a1"),
+        ],
+    );
+    dp_git(
+        &repo,
+        &[
+            "fetch",
+            run_git_2.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run2_id}/a1:{job_ref}"),
+        ],
+    );
+
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirror_str = run_git_2.mirror.to_str().unwrap().to_owned();
+    let b_sha = base_sha.clone();
+    let c1 = c1_sha.clone();
+    let c2 = c2_sha.clone();
+    let jb = lead_branch.to_owned();
+    store
+        .write(move |db| {
+            db.execute_batch(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('api','API','openai_compat','[\"m1\"]','now');",
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('hub','Hub','hub','codex',?1,'api','gpt-5','now'),
+                       ('w-dp-1','Worker1','worker','codex',?1,'api','gpt-5','now'),
+                       ('w-dp-2','Worker2','worker','codex',?1,'api','gpt-5','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                 VALUES('t-dp','hub',?1,'Delivery preview','{\"goal\":\"preview\",\"allowed_paths\":[\"src/**\"]}','explicit_user',6,2,'active','now','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,observed_sha,result_sha,status,accepted_attempt_id,result_source,created_at,updated_at)
+                 VALUES(?1,'t-dp','hub','w-dp-1','req-dp-1',?3,'codex','gpt-5','task 1',?4,'main',?5,?6,?6,'done',91,'agent','now','now'),
+                       (?2,'t-dp','hub','w-dp-2','req-dp-2',?3,'codex','gpt-5','task 2',?4,?8,?6,?7,?7,'done',92,'agent','now','now')",
+                rusqlite::params![run1_id, run2_id, repo_str, mirror_str, b_sha, c1, c2, jb],
+            )?;
+            db.execute(
+                "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at,ended_at)
+                 VALUES(91,?1,1,?3,?5,'completed','now','now'),
+                       (92,?2,1,?4,?5,'completed','now','now')",
+                rusqlite::params![run1_id, run2_id, format!("agent/{run1_id}/a1"), format!("agent/{run2_id}/a1"), repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at,ended_at)
+                 VALUES(91,'w-dp-1',?1,91,'start','completed','authorized','host','boot','tok-91','now','now'),
+                       (92,'w-dp-2',?2,92,'start','completed','authorized','host','boot','tok-92','now','now')",
+                rusqlite::params![run1_id, run2_id],
+            )?;
+            db.execute(
+                "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                 VALUES(?1,91,91,1,?3,'now'),
+                       (?2,92,92,1,?4,'now')",
+                rusqlite::params![
+                    run1_id,
+                    run2_id,
+                    format!("{{\"sha\":\"{c1}\",\"tests\":null}}"),
+                    format!("{{\"sha\":\"{c2}\",\"tests\":null}}"),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    (repo, run_git_2.mirror, base_sha, c1_sha, c2_sha)
+}
+
+#[test]
+fn preview_delivery_schema_is_strict_and_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = LeadMcpConfig {
+        port: 4310,
+        state_dir: tmp.path().to_path_buf(),
+    };
+    let replies = run_rpc(
+        &cfg,
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})],
+    );
+    let arr = replies[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        arr.iter()
+            .filter(|t| t["name"] == "preview_delivery")
+            .count(),
+        1,
+        "preview_delivery must appear exactly once in tools/list"
+    );
+    let tool = arr
+        .iter()
+        .find(|t| t["name"] == "preview_delivery")
+        .unwrap();
+    assert_eq!(
+        tool["annotations"],
+        json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["ticket_id", "lead_branch", "expected_sha"])
+    );
+    let props = tool["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 3);
+    for key in ["ticket_id", "lead_branch", "expected_sha"] {
+        assert_eq!(
+            props[key]["type"], "string",
+            "expected string type for {key}"
+        );
+    }
+    for forbidden in [
+        "repo_cwd",
+        "remote_url",
+        "credentials",
+        "refspec",
+        "base_branch",
+        "authorization",
+        "publish",
+    ] {
+        assert!(
+            !props.contains_key(forbidden),
+            "{forbidden} must not be exposed in preview_delivery schema"
+        );
+    }
+    let desc = tool["description"].as_str().unwrap().to_ascii_lowercase();
+    assert!(desc.contains("read-only"), "description: {desc}");
+    assert!(desc.contains("authoriz"), "description: {desc}");
+}
+
+#[test]
+fn preview_delivery_rejects_invalid_args_before_http() {
+    let cfg = LeadMcpConfig {
+        port: 1,
+        state_dir: PathBuf::new(),
+    };
+    let valid_sha = "0123456789abcdef0123456789abcdef01234567";
+    let upper_sha = "0123456789ABCDEF0123456789ABCDEF01234567";
+    let non_hex_sha = "0123456789abcdef0123456789abcdef0123456z";
+    let short_sha = "0123456789ab";
+    let sha_39 = &valid_sha[..39];
+    let sha_41 = format!("{valid_sha}a");
+
+    let cases: Vec<Value> = vec![
+        json!({}),
+        json!({"lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job"}),
+        // Strict ticket_id validation
+        json!({"ticket_id": "", "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "   ", "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "../bad", "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t/1", "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t?x=1", "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t#frag", "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t%2f1", "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": " t-1 ", "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": 123, "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": null, "lead_branch": "lead/job", "expected_sha": valid_sha}),
+        // Strict lead_branch validation
+        json!({"ticket_id": "t-1", "lead_branch": "", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "   ", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "main", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "refs/heads/lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "refs/remotes/origin/lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "agent/r1/a1", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/bad branch", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/a:b", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/a..b", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/a@{0}", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": " lead/job", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job ", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/a\nb", "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": 42, "expected_sha": valid_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": null, "expected_sha": valid_sha}),
+        // Strict expected_sha validation
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": ""}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": "   "}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": short_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": upper_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": non_hex_sha}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": sha_39}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": sha_41}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": format!(" {valid_sha}")}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": format!("{valid_sha} ")}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": 99}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": null}),
+        // Forbidden/extra arguments rejected before HTTP
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": valid_sha, "repo_cwd": "/tmp/repo"}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": valid_sha, "remote_url": "https://example.invalid/r.git"}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": valid_sha, "credentials": "tok"}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": valid_sha, "refspec": "HEAD:refs/heads/main"}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": valid_sha, "base_branch": "main"}),
+        json!({"ticket_id": "t-1", "lead_branch": "lead/job", "expected_sha": valid_sha, "extra": true}),
+    ];
+
+    let reqs: Vec<Value> = cases
+        .iter()
+        .enumerate()
+        .map(|(idx, args)| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "tools/call",
+                "params": { "name": "preview_delivery", "arguments": args }
+            })
+        })
+        .collect();
+    let replies = run_rpc(&cfg, &reqs);
+    assert_eq!(replies.len(), cases.len());
+    for (reply, args) in replies.iter().zip(cases.iter()) {
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "preview_delivery({args}) should fail validation: {reply}"
+        );
+        let msg = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            !msg.contains("daemon auth file"),
+            "preview_delivery({args}) reached auth/HTTP path: {msg}"
+        );
+        assert!(
+            !msg.contains("connect"),
+            "preview_delivery({args}) reached HTTP connect: {msg}"
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("unknown tool"),
+            "preview_delivery({args}) hit unknown tool: {msg}"
+        );
+    }
+}
+
+#[test]
+fn preview_delivery_propagates_and_redacts_daemon_errors() {
+    let cred = "fixture-preview-bearer-secret-4242";
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let recorded: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec = recorded.clone();
+    let (port, handle) = spawn_mock_daemon(
+        Arc::new((Mutex::new(false), Condvar::new())),
+        move |method, path, _auth, body| {
+            rec.lock()
+                .unwrap()
+                .push((method.to_owned(), path.to_owned(), body.to_owned()));
+            match (method, path) {
+                ("POST", "/api/tickets/t-ok/delivery-preview") => (
+                    200,
+                    json!({
+                        "ticket_id": "t-ok",
+                        "remote_state": "unknown",
+                        "publish_authorized": false,
+                        "echo": format!("leaked {cred}")
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/tickets/t-err/delivery-preview") => (
+                    409,
+                    json!({
+                        "error": "conflict",
+                        "message": format!("refused with {cred}")
+                    })
+                    .to_string(),
+                ),
+                _ => (404, "not found".to_owned()),
+            }
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(crate::local_auth_path(tmp.path()), format!("{cred}\n")).unwrap();
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: tmp.path().to_path_buf(),
+    };
+
+    let replies = run_rpc(
+        &cfg,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"preview_delivery","arguments":{"ticket_id":"t-ok","lead_branch":"lead/job","expected_sha":sha}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"preview_delivery","arguments":{"ticket_id":"t-err","lead_branch":"lead/job","expected_sha":sha}}}),
+        ],
+    );
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    let ok_text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!ok_text.contains(cred), "leaked bearer in 200: {ok_text}");
+    assert!(ok_text.contains("[REDACTED]"));
+    let ok_body: Value = serde_json::from_str(ok_text).unwrap();
+    assert_eq!(ok_body["remote_state"], "unknown");
+    assert_eq!(ok_body["publish_authorized"], false);
+
+    assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
+    let err_text = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.contains("HTTP 409"), "got {err_text}");
+    assert!(!err_text.contains(cred), "leaked bearer in 409: {err_text}");
+    assert!(err_text.contains("[REDACTED]"));
+
+    let calls = recorded.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "POST");
+    assert_eq!(calls[0].1, "/api/tickets/t-ok/delivery-preview");
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[0].2).unwrap(),
+        json!({"lead_branch": "lead/job", "expected_sha": sha})
+    );
+    drop(calls);
+
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        cred,
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_delivery_real_router_covers_plan_cases_without_mutations_or_leaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let lead_branch = "lead/dp-ok";
+    let store = Store::open(dir.path().join("hub.db")).unwrap();
+    let (repo, mirror, base_sha, c1_sha, c2_sha) =
+        setup_delivery_preview_fixture(dir.path(), &store, lead_branch);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    // Configure a synthetic credential-bearing origin and a local bare remote with an unfetched commit.
+    let synthetic_secret = "fixture-only-mcp-preview-secret-7777";
+    let net_sentinel = dir.path().join("network-git-invoked");
+    dp_git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://user:{synthetic_secret}@example.invalid/org/repo.git"),
+        ],
+    );
+    #[cfg(unix)]
+    {
+        let sentinel_str = net_sentinel.to_str().unwrap();
+        dp_git(
+            &repo,
+            &[
+                "config",
+                "credential.helper",
+                &format!("!/bin/sh -c 'touch \"{sentinel_str}\"; exit 1'"),
+            ],
+        );
+        dp_git(
+            &repo,
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("touch \"{sentinel_str}\""),
+            ],
+        );
+    }
+    let bare = dir.path().join("bare-remote.git");
+    dp_git(
+        dir.path(),
+        &[
+            "clone",
+            "--bare",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let bare_work = dir.path().join("work-bare");
+    dp_git(
+        dir.path(),
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            bare.to_str().unwrap(),
+            bare_work.to_str().unwrap(),
+        ],
+    );
+    dp_git(&bare_work, &["config", "user.name", "Remote"]);
+    dp_git(
+        &bare_work,
+        &["config", "user.email", "remote@example.invalid"],
+    );
+    std::fs::write(bare_work.join("src/remote_only.rs"), "pub fn r() {}\n").unwrap();
+    dp_git(&bare_work, &["add", "."]);
+    dp_git(&bare_work, &["commit", "-m", "remote-only commit"]);
+    dp_git(&bare_work, &["push", "origin", "HEAD:refs/heads/main"]);
+    dp_git(&repo, &["remote", "add", "bare", bare.to_str().unwrap()]);
+
+    // Issue tokens for owner, local CLI, legacy paired device (wrong role), and read-only device (wrong role).
+    let owner_token = "dp-owner-fixture-token-1111";
+    let (_, cli_token) = store.issue_local_cli_device_token("dp-lead").unwrap();
+    let (_, legacy_secret) = store
+        .create_pairing_ticket(polyclave_proto::ClientKind::Cli, "dp-legacy", 60)
+        .unwrap();
+    let (_, legacy_token) = store.exchange_pairing_ticket(&legacy_secret, None).unwrap();
+    let (_, reader_secret) = store
+        .create_device_invite(
+            polyclave_proto::ClientKind::Cli,
+            "dp-reader".into(),
+            60,
+            polyclave_store::stage3::DeviceAccess::ReadOnly {
+                project_ids: vec!["hub".into()],
+            },
+        )
+        .unwrap();
+    let (_, reader_token) = store.exchange_pairing_ticket(&reader_secret, None).unwrap();
+    let secrets = [
+        synthetic_secret,
+        owner_token,
+        cli_token.as_str(),
+        legacy_token.as_str(),
+        reader_token.as_str(),
+    ];
+
+    let runs = RunManager::new(
+        store.clone(),
+        Arc::new(MirrorManager::new(dir.path()).unwrap()),
+    );
+    let runner = TurnRunner::new(
+        runs.clone(),
+        dir.path(),
+        "lead-delivery-preview-host".into(),
+        RunnerConfig {
+            supervisor: "offline".into(),
+            mcp_url: format!("http://{}:1/mcp", Ipv4Addr::LOCALHOST),
+            codex: "offline".into(),
+            claude: "offline".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (stream, _rx) = tokio::sync::broadcast::channel(16);
+    let hub = Hub::new(
+        store.clone(),
+        runs.clone(),
+        runner.clone(),
+        "lead-delivery-preview-host".into(),
+        dir.path().to_path_buf(),
+        stream.clone(),
+    )
+    .await
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let auth_file = crate::local_auth_path(dir.path());
+    std::fs::write(&auth_file, format!("{owner_token}\n")).unwrap();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: store.clone(),
+            runs,
+            runner,
+            stream,
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store(owner_token.to_owned(), port, Some(store.clone())),
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<Value>();
+    let srv_stdio = tokio::task::spawn_blocking(move || {
+        let reader = ChannelBufReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = ChannelLineWriter {
+            tx: out_tx,
+            pending: Vec::new(),
+        };
+        serve_stdio(&cfg, reader, &mut writer).unwrap();
+    });
+
+    let call = |id: u64, name: &str, arguments: Value| -> Value {
+        in_tx
+            .send(format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+            ))
+            .unwrap();
+        let reply = out_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(reply["id"], id);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{name} (id={id}) leaked forbidden value into reply: {text}"
+            );
+        }
+        if name == "preview_delivery" {
+            assert!(
+                !text.contains(&repo_str),
+                "{name} (id={id}) leaked repository path into reply: {text}"
+            );
+        }
+        reply
+    };
+
+    let repo_refs_initial = dp_git(&repo, &["for-each-ref"]);
+    let repo_head_initial = dp_git(&repo, &["rev-parse", "HEAD"]);
+    let mirror_refs_initial = dp_git(&mirror, &["for-each-ref"]);
+
+    // 1. Default internal_hub control mode refuses preview (mode gate).
+    let r_mode_block = call(
+        1,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": lead_branch, "expected_sha": c2_sha}),
+    );
+    assert_eq!(r_mode_block["result"]["isError"], true, "{r_mode_block}");
+    let mode_err = r_mode_block["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(mode_err.contains("HTTP 409"), "got {mode_err}");
+    assert!(mode_err.contains("external_hub"), "got {mode_err}");
+
+    // 2. Switch to external_hub via set_control_mode (epoch 1 -> 2).
+    let r_ext = call(
+        2,
+        "set_control_mode",
+        json!({
+            "repo_cwd": repo_str,
+            "control_mode": "external_hub",
+            "expected_epoch": 1,
+            "controller_label": "ext-preview"
+        }),
+    );
+    assert_eq!(r_ext["result"]["isError"], false, "{r_ext}");
+
+    // 3. Valid candidate returns exact read-only preview with publish_authorized=false and remote_state="unknown".
+    let r_ok = call(
+        3,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": lead_branch, "expected_sha": c2_sha}),
+    );
+    assert_eq!(r_ok["result"]["isError"], false, "{r_ok}");
+    let preview: Value =
+        serde_json::from_str(r_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(preview["ticket_id"], "t-dp");
+    assert_eq!(preview["ticket_status"], "active");
+    assert_eq!(preview["source_branch"], lead_branch);
+    assert_eq!(preview["source_ref"], format!("refs/heads/{lead_branch}"));
+    assert_eq!(preview["source_sha"], c2_sha);
+    assert_eq!(preview["target_branch"], "main");
+    assert_eq!(preview["target_ref"], "refs/heads/main");
+    assert_eq!(preview["target_sha"], base_sha);
+    assert_eq!(preview["control_mode"], "external_hub");
+    assert_eq!(preview["control_epoch"], 2);
+    assert_eq!(preview["range"], format!("{base_sha}..{c2_sha}"));
+    assert_eq!(preview["commit_shas"], json!([c1_sha, c2_sha]));
+    assert_eq!(preview["commit_count"], 2);
+    assert_eq!(preview["remote_state"], "unknown");
+    assert_eq!(preview["publish_authorized"], false);
+    assert_eq!(
+        preview["missing_gates"],
+        json!([
+            "independent_review",
+            "host_checks",
+            "privacy_scan",
+            "remote_verification",
+            "ci_status",
+            "approval"
+        ])
+    );
+
+    // 4. Wrong roles (ReadOnly and Legacy paired device) are rejected with HTTP 403; LocalCli is allowed.
+    std::fs::write(&auth_file, format!("{reader_token}\n")).unwrap();
+    let r_reader = call(
+        4,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": lead_branch, "expected_sha": c2_sha}),
+    );
+    assert_eq!(r_reader["result"]["isError"], true, "{r_reader}");
+    assert!(
+        r_reader["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 403"),
+        "{r_reader}"
+    );
+
+    std::fs::write(&auth_file, format!("{legacy_token}\n")).unwrap();
+    let r_legacy = call(
+        5,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": lead_branch, "expected_sha": c2_sha}),
+    );
+    assert_eq!(r_legacy["result"]["isError"], true, "{r_legacy}");
+    assert!(
+        r_legacy["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 403"),
+        "{r_legacy}"
+    );
+
+    std::fs::write(&auth_file, format!("{cli_token}\n")).unwrap();
+    let r_cli = call(
+        6,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": lead_branch, "expected_sha": c2_sha}),
+    );
+    assert_eq!(r_cli["result"]["isError"], false, "{r_cli}");
+    let cli_preview: Value =
+        serde_json::from_str(r_cli["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cli_preview["publish_authorized"], false);
+    assert_eq!(cli_preview["remote_state"], "unknown");
+    std::fs::write(&auth_file, format!("{owner_token}\n")).unwrap();
+
+    // 5. Moved head (expected_sha != tip) returns HTTP 409.
+    let r_moved = call(
+        7,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": lead_branch, "expected_sha": base_sha}),
+    );
+    assert_eq!(r_moved["result"]["isError"], true, "{r_moved}");
+    assert!(
+        r_moved["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 409"),
+        "{r_moved}"
+    );
+
+    // 6. Invalid server-side refs (missing, symbolic, and Unix symlink) return HTTP 409.
+    let r_missing = call(
+        8,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": "lead/missing", "expected_sha": c2_sha}),
+    );
+    assert_eq!(r_missing["result"]["isError"], true, "{r_missing}");
+    assert!(
+        r_missing["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 409"),
+        "{r_missing}"
+    );
+
+    dp_git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/heads/lead/sym",
+            &format!("refs/heads/{lead_branch}"),
+        ],
+    );
+    let r_sym = call(
+        9,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": "lead/sym", "expected_sha": c2_sha}),
+    );
+    assert_eq!(r_sym["result"]["isError"], true, "{r_sym}");
+    let sym_err = r_sym["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(sym_err.contains("HTTP 409"), "got {sym_err}");
+    assert!(sym_err.contains("symbolic"), "got {sym_err}");
+
+    #[cfg(unix)]
+    {
+        let sym_path = repo.join(".git/refs/heads/lead/fslink");
+        std::os::unix::fs::symlink(
+            repo.join(format!(".git/refs/heads/{lead_branch}")),
+            &sym_path,
+        )
+        .unwrap();
+        let r_fslink = call(
+            10,
+            "preview_delivery",
+            json!({"ticket_id": "t-dp", "lead_branch": "lead/fslink", "expected_sha": c2_sha}),
+        );
+        assert_eq!(r_fslink["result"]["isError"], true, "{r_fslink}");
+        let fslink_err = r_fslink["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(fslink_err.contains("HTTP 409"), "got {fslink_err}");
+        assert!(fslink_err.contains("symlink"), "got {fslink_err}");
+        std::fs::remove_file(&sym_path).unwrap();
+    }
+    dp_git(
+        &repo,
+        &["update-ref", "--no-deref", "-d", "refs/heads/lead/sym"],
+    );
+
+    // No ref or mirror mutations occurred across valid, wrong-role, moved-head, or invalid-ref previews.
+    assert_eq!(dp_git(&repo, &["for-each-ref"]), repo_refs_initial);
+    assert_eq!(dp_git(&repo, &["rev-parse", "HEAD"]), repo_head_initial);
+    assert_eq!(dp_git(&mirror, &["for-each-ref"]), mirror_refs_initial);
+
+    // 7. Foreign commit on lead branch returns HTTP 409 naming the foreign SHA and leaves mirror untouched.
+    let work_foreign = dir.path().join("work-dp-foreign");
+    dp_git(
+        dir.path(),
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            repo.to_str().unwrap(),
+            work_foreign.to_str().unwrap(),
+        ],
+    );
+    dp_git(&work_foreign, &["config", "user.name", "Other"]);
+    dp_git(
+        &work_foreign,
+        &["config", "user.email", "other@example.invalid"],
+    );
+    dp_git(&work_foreign, &["checkout", lead_branch]);
+    std::fs::write(work_foreign.join("src/foreign.rs"), "pub fn foreign() {}\n").unwrap();
+    dp_git(&work_foreign, &["add", "."]);
+    dp_git(&work_foreign, &["commit", "-m", "foreign commit"]);
+    let foreign_sha = dp_git(&work_foreign, &["rev-parse", "HEAD"]);
+    dp_git(
+        &work_foreign,
+        &[
+            "push",
+            repo.to_str().unwrap(),
+            &format!("HEAD:refs/heads/{lead_branch}"),
+        ],
+    );
+    let repo_refs_with_foreign = dp_git(&repo, &["for-each-ref"]);
+    let r_foreign = call(
+        11,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": lead_branch, "expected_sha": foreign_sha}),
+    );
+    assert_eq!(r_foreign["result"]["isError"], true, "{r_foreign}");
+    let foreign_err = r_foreign["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(foreign_err.contains("HTTP 409"), "got {foreign_err}");
+    assert!(foreign_err.contains(&foreign_sha), "got {foreign_err}");
+    assert_eq!(dp_git(&repo, &["for-each-ref"]), repo_refs_with_foreign);
+    assert_eq!(dp_git(&mirror, &["for-each-ref"]), mirror_refs_initial);
+
+    // 8. Mode change back to internal_hub refuses preview again (epoch 2 -> 3).
+    dp_git(
+        &repo,
+        &["update-ref", &format!("refs/heads/{lead_branch}"), &c2_sha],
+    );
+    let r_int = call(
+        12,
+        "set_control_mode",
+        json!({
+            "repo_cwd": repo_str,
+            "control_mode": "internal_hub",
+            "expected_epoch": 2
+        }),
+    );
+    assert_eq!(r_int["result"]["isError"], false, "{r_int}");
+    let r_after_switch = call(
+        13,
+        "preview_delivery",
+        json!({"ticket_id": "t-dp", "lead_branch": lead_branch, "expected_sha": c2_sha}),
+    );
+    assert_eq!(
+        r_after_switch["result"]["isError"], true,
+        "{r_after_switch}"
+    );
+    let after_err = r_after_switch["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(after_err.contains("HTTP 409"), "got {after_err}");
+    assert!(after_err.contains("external_hub"), "got {after_err}");
+
+    // Assert zero network Git invocations and zero remote-tracking refs created.
+    assert!(
+        dp_git(&repo, &["for-each-ref", "refs/remotes"]).is_empty(),
+        "preview must not fetch remote-tracking refs"
+    );
+    assert!(
+        !net_sentinel.exists(),
+        "preview must not invoke network Git credentials or SSH"
+    );
+    assert_eq!(dp_git(&repo, &["for-each-ref"]), repo_refs_initial);
+    assert_eq!(dp_git(&mirror, &["for-each-ref"]), mirror_refs_initial);
 
     drop(in_tx);
     srv_stdio.await.unwrap();
