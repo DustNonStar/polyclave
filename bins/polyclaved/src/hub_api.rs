@@ -61,6 +61,7 @@ use tokio::{
 
 const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 
+mod delivery_ci;
 mod delivery_privacy;
 mod delivery_push;
 mod host_grants;
@@ -82,6 +83,8 @@ pub use http::{mesh_router, router};
 use tools::tool_list;
 #[cfg(test)]
 mod control_mode_tests;
+#[cfg(test)]
+mod delivery_ci_tests;
 #[cfg(test)]
 mod gate_and_vendor_tests;
 #[cfg(test)]
@@ -1898,6 +1901,8 @@ struct Stage2Deps {
     get_run_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     delivery_push_test_hooks: Mutex<Option<delivery_push::TestHooks>>,
+    #[cfg(test)]
+    delivery_ci_timeout: Mutex<Option<Duration>>,
 }
 
 impl Stage2Deps {
@@ -1919,6 +1924,8 @@ impl Stage2Deps {
             get_run_hook: Mutex::new(None),
             #[cfg(test)]
             delivery_push_test_hooks: Mutex::new(None),
+            #[cfg(test)]
+            delivery_ci_timeout: Mutex::new(None),
         }
     }
 }
@@ -2525,6 +2532,10 @@ impl Hub {
     #[cfg(test)]
     fn set_delivery_push_test_hooks(&self, hooks: Option<delivery_push::TestHooks>) {
         *self.stage2.delivery_push_test_hooks.lock().unwrap() = hooks;
+    }
+    #[cfg(test)]
+    fn set_delivery_ci_timeout(&self, timeout: Option<Duration>) {
+        *self.stage2.delivery_ci_timeout.lock().unwrap() = timeout;
     }
     #[cfg(test)]
     pub(crate) fn set_check_runner(&self, runner: Arc<dyn HostCheckRunner>) {

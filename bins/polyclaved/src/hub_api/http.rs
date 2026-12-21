@@ -305,6 +305,7 @@ pub fn router(hub: Hub) -> Router {
         .route("/tickets/{id}/close", post(close_ticket))
         .route("/tickets/{id}/delivery-preview", post(delivery_preview))
         .route("/tickets/{id}/delivery-privacy", post(delivery_privacy))
+        .route("/tickets/{id}/delivery-ci", post(delivery_ci))
         .route("/tickets/{id}/delivery-push", post(delivery_push))
         .route("/tickets/{id}/settle-lead-merge", post(settle_lead_merge))
         .route("/profiles", axum::routing::get(profiles))
@@ -1297,6 +1298,47 @@ struct DeliveryPushBody {
     expected_sha: String,
     expected_base_sha: String,
     expected_epoch: i64,
+}
+async fn delivery_ci(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    Path(id): Path<String>,
+    body: Result<Json<DeliveryPushBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if device.as_ref().is_some_and(|d| !d.0.can_manage_ticket()) {
+        return delivery_ci::DeliveryCiError::Forbidden {
+            reason: "forbidden",
+            message: "Owner token required",
+        }
+        .into_response();
+    }
+    let authority = match device {
+        Some(axum::extract::Extension(dev)) => CallerAuthority::Device(dev.0),
+        None => CallerAuthority::OwnerToken,
+    };
+    let Json(req) = match body {
+        Ok(json) => json,
+        Err(_) => {
+            return delivery_ci::DeliveryCiError::Invalid(
+                "invalid delivery CI request; expected only lead_branch, expected_sha, expected_base_sha and positive expected_epoch",
+            )
+            .into_response();
+        }
+    };
+    match hub
+        .delivery_ci_status(
+            authority,
+            id,
+            req.lead_branch,
+            req.expected_sha,
+            req.expected_base_sha,
+            req.expected_epoch,
+        )
+        .await
+    {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 async fn delivery_push(
     State(hub): State<Hub>,

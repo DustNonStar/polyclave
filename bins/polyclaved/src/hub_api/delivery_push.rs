@@ -37,7 +37,7 @@ pub enum CallerAuthority {
 }
 
 #[derive(Clone)]
-enum AuthorityLease {
+pub(super) enum AuthorityLease {
     OwnerToken,
     Device {
         auth: DeviceAuthorization,
@@ -46,7 +46,10 @@ enum AuthorityLease {
 }
 
 impl AuthorityLease {
-    fn capture(hub: &Hub, authority: CallerAuthority) -> Result<Self, DeliveryPushError> {
+    pub(super) fn capture(
+        hub: &Hub,
+        authority: CallerAuthority,
+    ) -> Result<Self, DeliveryPushError> {
         if hub.is_closed() {
             return Err(DeliveryPushError::stale(
                 "daemon_shutdown",
@@ -78,7 +81,7 @@ impl AuthorityLease {
         }
     }
 
-    fn verify(&self, store: &Store) -> Result<(), DeliveryPushError> {
+    pub(super) fn verify(&self, store: &Store) -> Result<(), DeliveryPushError> {
         match self {
             Self::OwnerToken => Ok(()),
             Self::Device { auth, stream } => {
@@ -435,27 +438,41 @@ impl Drop for DeliveryPushLockGuard {
 }
 
 #[derive(Clone)]
-struct PushBinding {
-    ticket_id: String,
-    lead_branch: String,
-    expected_sha: String,
-    expected_base_sha: String,
-    expected_epoch: i64,
+pub(super) struct PushBinding {
+    pub(super) ticket_id: String,
+    pub(super) lead_branch: String,
+    pub(super) expected_sha: String,
+    pub(super) expected_base_sha: String,
+    pub(super) expected_epoch: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct VerifiedDestination {
-    target: PublishTarget,
-    effective_policy: ScmPolicy,
+pub(super) struct VerifiedDestination {
+    pub(super) target: PublishTarget,
+    pub(super) effective_policy: ScmPolicy,
 }
 
 #[derive(Clone)]
-struct VerifiedPushState {
-    repo_cwd: PathBuf,
-    commit_shas: Vec<String>,
-    destination: VerifiedDestination,
-    preview: DeliveryPreview,
+pub(super) struct VerifiedPushState {
+    pub(super) repo_cwd: PathBuf,
+    pub(super) commit_shas: Vec<String>,
+    pub(super) destination: VerifiedDestination,
+    pub(super) preview: DeliveryPreview,
 }
+
+pub(super) const VERIFIED_RUN_SQL_EXPR: &str = "CASE WHEN r.accepted_attempt_id IS NOT NULL
+      AND r.status = 'done'
+      AND r.result_source = 'agent'
+      AND r.detail IS NULL
+      AND r.result_sha IS NOT NULL
+      AND TRIM(r.result_sha) != ''
+      AND EXISTS (
+          SELECT 1 FROM attempts a
+          JOIN results res ON res.attempt_id = a.id AND res.accepted = 1
+          WHERE a.id = r.accepted_attempt_id
+            AND json_extract(res.payload_json, '$.sha') = r.result_sha
+      )
+     THEN 1 ELSE 0 END";
 
 struct RunOriginRow {
     repo_cwd: String,
@@ -468,7 +485,7 @@ struct GateRow {
     scm_policy: Option<String>,
 }
 
-fn validate_inputs(binding: &PushBinding) -> Result<(), &'static str> {
+pub(super) fn validate_inputs(binding: &PushBinding) -> Result<(), &'static str> {
     if binding.ticket_id.is_empty() || binding.ticket_id != binding.ticket_id.trim() {
         return Err("ticket_id must be non-empty without surrounding whitespace");
     }
@@ -658,27 +675,16 @@ fn verify_policy_and_destination(
                 .optional()?
                 .flatten();
 
-            let mut run_stmt = db.prepare(
+            let run_sql = format!(
                 "SELECT r.repo_cwd,
-                        CASE WHEN r.accepted_attempt_id IS NOT NULL
-                              AND r.status = 'done'
-                              AND r.result_source = 'agent'
-                              AND r.detail IS NULL
-                              AND r.result_sha IS NOT NULL
-                              AND TRIM(r.result_sha) != ''
-                              AND EXISTS (
-                                  SELECT 1 FROM attempts a
-                                  JOIN results res ON res.attempt_id = a.id AND res.accepted = 1
-                                  WHERE a.id = r.accepted_attempt_id
-                                    AND json_extract(res.payload_json, '$.sha') = r.result_sha
-                              )
-                             THEN 1 ELSE 0 END AS verified,
+                        {VERIFIED_RUN_SQL_EXPR} AS verified,
                         po.urls_json, po.push_urls_json
                  FROM runs r
                  LEFT JOIN run_publish_origins po ON po.run_id = r.id
                  WHERE r.ticket_id = ?1
-                 ORDER BY r.created_at ASC, r.rowid ASC",
-            )?;
+                 ORDER BY r.created_at ASC, r.rowid ASC"
+            );
+            let mut run_stmt = db.prepare(&run_sql)?;
             let runs = run_stmt
                 .query_map([&ticket_id], |r| {
                     let urls: Option<String> = r.get(2)?;
@@ -979,7 +985,7 @@ fn verify_policy_and_destination(
     ))
 }
 
-fn verify_delivery_push_binding(
+pub(super) fn verify_delivery_push_binding(
     hub: &Hub,
     binding: &PushBinding,
     auth: &AuthorityLease,
