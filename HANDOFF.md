@@ -118,17 +118,18 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 - m02-codex-plugins — Codex Run and Hub plugin isolation
 - m02-one-shot — Codex and Claude one-shot isolation
 | D35 trusted candidate privacy gate | 2026-12-20 | [Privacy gate](docs/handoff/d35-push-privacy-2026-12-20.md) |
+| D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 
 ## Current state (2026-12-21)
 
-Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. D35 delivery preview merged at 93999ac. Ticket t94f02e28 settled and closed. Trusted privacy gate f01f223 is merged and settled. Native candidate push merged at 9232b31. Next is read-only CI evidence. The running daemon remains on D36. Historical cloud reviews remain paused.
+Codex is the sole planner and merge reviewer under the latest user instruction. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. D35 delivery preview merged at 93999ac. Ticket t94f02e28 settled and closed. Trusted privacy gate f01f223 is merged and settled. Native candidate push merged at 9232b31. CI evidence merged at dd3a7aaf. Next is ticket-bound CI status. The running daemon remains on D36. Historical cloud reviews remain paused.
 
 ## Recent jobs
 
-## D35 native Git candidate push
+## D35 read-only candidate CI evidence
 
-AGY Helium xhigh delivered 2d755db (transport), 050d168 (reject concurrent branch creation), ab54fc3 (ticket, authority and privacy checks), 6f72b0b (push_branch MCP and router fixtures) and 9232b31 (Windows environment and portable tests). The inventory test covers 26 tools, retaining all previous assertions. The isolated bare remote verifies exact SHA creation and repeat recovery. Only the user-authorized development branch was published using ordinary Git.
+AGY Helium xhigh delivered 93e68827 (SCM evidence) and 0918c12b (policy). Host early check found a digits-only uppercase base SHA fixture. dd3a7aaf supplies letters and retains the assertion that invalid requests make zero HTTP calls. No existing main tests changed.
 
 ### Merge review verdict — Codex, 2026-12-21
 
-APPROVE WITH NITS. AGY Claude Sonnet 5.5 Medium r0c477be4 and incremental r9c7eeed2. Windows dead code in 50737443928 fixed on the same branch. Final 9232b31 passed macOS and Windows 50742564135 and privacy 50742564217. Isolated gate d35-9232b31 passed format, Clippy, 1412 Rust tests including loopback, generated protocol, TypeScript, build and 46 browser checks. No UI changes. Privacy scan clean. Verified remote main fast-forward and all five results by ancestry, closed ta61f3acd at 7/7, removed candidate and merged result branches and isolated worktrees. Windows hook rejection under a racing writer remains a coverage gap. A disconnected caller should reconcile the same SHA. No deployment or live GitHub credential test of the new tool.
+APPROVE WITH NITS. AGY Claude Sonnet 5.5 Medium r23e28562 found no blocker. Host gate d35-dd3a7aa passed format, Clippy, 1432 Rust tests including sandbox-blocked loopback cases, generated protocol, TypeScript, build and 46 browser checks. No UI changes. Native CI 50753679760 and privacy 50753679789 passed. Verified fast-forward and all three results by ancestry, closed te4bf5511 at 4/4 and cleaned up merged refs and worktrees. GitHub responses above 2 MiB per page fail closed. This library slice used synthetic HTTP and does not yet expose a daemon endpoint or certify live provider compatibility.
