@@ -1,5 +1,10 @@
 mod ci;
+mod ci_evidence;
 pub use ci::{CandidateCi, CheckSource, RequiredCheck};
+pub use ci_evidence::{
+    CandidateChecksEvidence, CandidateCiEvidence, CandidateCiRequest, CheckEvidence, CiEvidenceGap,
+    CiEvidenceScope, CiGapKind, VerifiedTips, WorkflowJobEvidence, WorkflowRunEvidence,
+};
 use futures_util::StreamExt;
 use polyclave_proto::ScmPolicy;
 use reqwest::{header, Client, Method, StatusCode};
@@ -323,6 +328,20 @@ pub trait ScmClient: Send + Sync {
         _head: &'a str,
     ) -> BoxFuture<'a, Result<CandidateCi, ScmError>> {
         Box::pin(async { Err(ScmError::InvalidResponse { op: "candidate_ci" }) })
+    }
+
+    /// Read exact candidate CI evidence for a repository, baseline branch, lead
+    /// branch, and full candidate SHA without classifying pass/fail. The default
+    /// fails closed.
+    fn candidate_ci_evidence<'a>(
+        &'a self,
+        _req: &'a CandidateCiRequest,
+    ) -> BoxFuture<'a, Result<CandidateCiEvidence, ScmError>> {
+        Box::pin(async {
+            Err(ScmError::InvalidResponse {
+                op: "candidate_ci_evidence",
+            })
+        })
     }
 
     fn read_branch_data<'a>(
@@ -858,6 +877,13 @@ impl ScmClient for GitHubScmClient {
             }
             Ok(CandidateCi { checks, required })
         })
+    }
+
+    fn candidate_ci_evidence<'a>(
+        &'a self,
+        req: &'a CandidateCiRequest,
+    ) -> BoxFuture<'a, Result<CandidateCiEvidence, ScmError>> {
+        Box::pin(self.read_candidate_ci_evidence(req))
     }
 
     fn read_branch_data<'a>(
@@ -3455,3 +3481,6 @@ mod branch_path_tests {
 
 #[cfg(test)]
 mod requests;
+
+#[cfg(test)]
+mod ci_evidence_tests;

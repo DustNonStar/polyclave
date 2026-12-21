@@ -26,7 +26,7 @@ impl CheckRunInfo {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RequiredCheck {
     pub context: String,
     #[serde(alias = "integration_id")]
@@ -62,15 +62,16 @@ impl GitHubScmClient {
         let mut failed = false;
         let mut pending = false;
         for page in 1..=MAX_CHECK_RUN_PAGES {
-            let current: StatusPage = self
-                .rest_json(
-                    Method::GET,
+            let value = self
+                .readonly_json(
                     &format!("{prefix}/status?per_page=100&page={page}"),
-                    &self.config.bot_token,
-                    Option::<&()>::None,
                     "list_commit_statuses",
                 )
                 .await?;
+            let current: StatusPage =
+                serde_json::from_value(value).map_err(|_| ScmError::InvalidResponse {
+                    op: "list_commit_statuses",
+                })?;
             let signature = (current.total_count, current.state.clone());
             if current.sha != head
                 || *expected.get_or_insert_with(|| signature.clone()) != signature
@@ -140,18 +141,18 @@ impl GitHubScmClient {
         let mut expected = None;
         for page in 1..=MAX_CHECK_RUN_PAGES {
             let path = format!("{prefix}/check-runs?per_page=100&page={page}");
-            let response: GitHubCheckRunsResponse = match self
-                .rest_json(
-                    Method::GET,
-                    &path,
-                    &self.config.bot_token,
-                    Option::<&()>::None,
-                    "list_check_runs",
-                )
-                .await
-            {
-                Ok(response) => response,
+            let value = match self.readonly_json(&path, "list_check_runs").await {
+                Ok(value) => value,
                 Err(err) if page == 1 => return Err(err),
+                Err(_) => break,
+            };
+            let response: GitHubCheckRunsResponse = match serde_json::from_value(value) {
+                Ok(response) => response,
+                Err(_) if page == 1 => {
+                    return Err(ScmError::InvalidResponse {
+                        op: "list_check_runs",
+                    })
+                }
                 Err(_) => break,
             };
             let received = response.check_runs.len();
