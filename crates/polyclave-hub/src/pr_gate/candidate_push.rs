@@ -313,7 +313,8 @@ impl CandidateGitPusher {
     /// Builds a local `file://` pusher rooted at `base` for isolated scratch tests.
     #[cfg(test)]
     pub(crate) fn with_local_base(base: &Path) -> Self {
-        let mut path = base.to_string_lossy().replace('\\', "/");
+        let normalized = canonical_real_path(base).unwrap_or_else(|_| base.to_path_buf());
+        let mut path = normalized.to_string_lossy().replace('\\', "/");
         if !path.ends_with('/') {
             path.push('/');
         }
@@ -345,7 +346,7 @@ impl CandidateGitPusher {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -934,15 +935,16 @@ fn build_sanitized_git(
         }
         cmd.env("NoDefaultCurrentDirectoryInExePath", "1")
             .env("TEMP", &scratch.tmp)
-            .env("TMP", &scratch.tmp);
+            .env("TMP", &scratch.tmp)
+            .env("USERPROFILE", &scratch.home);
     }
     #[cfg(not(windows))]
     {
-        cmd.env("HOME", &scratch.home)
-            .env("XDG_CONFIG_HOME", &scratch.home)
-            .env("TMPDIR", &scratch.tmp);
+        cmd.env("TMPDIR", &scratch.tmp);
     }
-    cmd.env("PATH", git_dir)
+    cmd.env("HOME", &scratch.home)
+        .env("XDG_CONFIG_HOME", &scratch.home)
+        .env("PATH", git_dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1799,6 +1801,7 @@ mod tests {
         wrapper
     }
 
+    #[cfg(unix)]
     fn count_subcommand(argv_log: &Path, subcommand: &str) -> usize {
         let Ok(text) = fs::read_to_string(argv_log) else {
             return 0;
@@ -3016,5 +3019,237 @@ mod tests {
             .unwrap();
         assert_eq!(repeat_ok.status, CandidatePushStatus::AlreadyPublished);
         assert!(!repeat_ok.push_attempted);
+    }
+
+    #[tokio::test]
+    async fn publishes_candidate_and_enforces_safeguards_without_unix_wrappers() {
+        assert!(!CREATE_ONLY_PRE_PUSH_HOOK.contains('\r'));
+        assert_eq!(
+            normalize_git_path_str(r"C:\Temp\space dir\push-hooks").unwrap(),
+            "C:/Temp/space dir/push-hooks"
+        );
+        assert!(git_path_arg(Path::new("relative/hooks")).is_err());
+        for bad in ["", "/tmp/bad\npath", "/tmp/bad\rpath", "/tmp/bad\0path"] {
+            assert!(normalize_git_path_str(bad).is_err(), "{bad:?}");
+        }
+
+        let fix = setup_fixture();
+        let pusher = CandidateGitPusher::with_local_base(&fix.github).with_token(SENTINEL_TOKEN);
+        let local_url = pusher
+            .remote_url(&PublishTarget::for_tests("org/repo"))
+            .unwrap();
+        assert!(
+            local_url.starts_with("file:///")
+                && local_url.contains("space%20root")
+                && local_url.ends_with("/org/repo.git"),
+            "unexpected local url: {local_url}"
+        );
+
+        // Local lead/job points to c3 while request pins c2.
+        assert_eq!(
+            git_ok(&fix.repo, &["rev-parse", "refs/heads/lead/job"]),
+            fix.c3_sha
+        );
+
+        // Actual create-only candidate publish through real Git and the sh pre-push hook.
+        let outcome = pusher
+            .push_candidate(req(&fix, "lead/job", &fix.c2_sha, &fix.base_sha))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, CandidatePushStatus::Pushed);
+        assert!(outcome.push_attempted);
+        assert_eq!(outcome.repo_slug, "org/repo");
+        assert_eq!(outcome.lead_branch, "lead/job");
+        assert_eq!(outcome.candidate_ref, "refs/heads/lead/job");
+        assert_eq!(outcome.remote_main_sha, fix.base_sha);
+        assert_eq!(outcome.remote_candidate_sha, fix.c2_sha);
+
+        // Bare remote read-back contains only unchanged main and pinned c2 (no c3, tags, or lead/other).
+        let expected_refs = vec![
+            ("refs/heads/lead/job".to_owned(), fix.c2_sha.clone()),
+            ("refs/heads/main".to_owned(), fix.base_sha.clone()),
+        ];
+        assert_eq!(remote_refs(&fix.remote), expected_refs);
+        let read_back = pusher
+            .read_remote_tips(&PublishTarget::for_tests("org/repo"), &fix.repo, "lead/job")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_back,
+            CandidateRemoteTips {
+                main_sha: Some(fix.base_sha.clone()),
+                candidate_sha: Some(fix.c2_sha.clone()),
+            }
+        );
+
+        // Exact-SHA repeat reconciles as AlreadyPublished without modifying the bare remote.
+        let repeat = pusher
+            .push_candidate(req(&fix, "lead/job", &fix.c2_sha, &fix.base_sha))
+            .await
+            .unwrap();
+        assert_eq!(repeat.status, CandidatePushStatus::AlreadyPublished);
+        assert!(!repeat.push_attempted);
+        assert_eq!(repeat.remote_main_sha, fix.base_sha);
+        assert_eq!(repeat.remote_candidate_sha, fix.c2_sha);
+        assert_eq!(remote_refs(&fix.remote), expected_refs);
+
+        // Invalid inputs and malformed credentials fail preflight without leaking tokens.
+        for bad_branch in ["main", "feat/x", "refs/heads/lead/job", "lead/a..b"] {
+            let err = pusher
+                .push_candidate(req(&fix, bad_branch, &fix.c2_sha, &fix.base_sha))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, CandidatePushErrorKind::InvalidInput);
+            assert!(!err.push_attempted);
+        }
+        for (sha, base) in [
+            (fix.c2_sha[..12].to_owned(), fix.base_sha.clone()),
+            (fix.c2_sha.to_ascii_uppercase(), fix.base_sha.clone()),
+            (fix.base_sha.clone(), fix.base_sha.clone()),
+            (fix.c2_sha.clone(), fix.base_sha[..12].to_owned()),
+        ] {
+            let err = pusher
+                .push_candidate(req(&fix, "lead/job", &sha, &base))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, CandidatePushErrorKind::InvalidInput);
+            assert!(!err.push_attempted);
+        }
+        for bad_tok in ["", "tok\nurl=https://evil.invalid", "tok\rbad", "tok\0bad"] {
+            let bad_pusher = CandidateGitPusher::with_local_base(&fix.github).with_token(bad_tok);
+            let err = bad_pusher
+                .push_candidate(req(&fix, "lead/job", &fix.c2_sha, &fix.base_sha))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, CandidatePushErrorKind::CredentialUnavailable);
+            assert!(!err.push_attempted);
+            assert!(!format!("{err} {err:?}").contains("tok"));
+        }
+
+        // Reject a configured git binary placed inside the source repository.
+        let inside_git = fix.repo.join("fake-git");
+        fs::write(&inside_git, "").unwrap();
+        let bad_git_pusher = CandidateGitPusher::with_local_base(&fix.github)
+            .with_git_binary(inside_git)
+            .with_token(SENTINEL_TOKEN);
+        let err = bad_git_pusher
+            .push_candidate(req(&fix, "lead/job", &fix.c2_sha, &fix.base_sha))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, CandidatePushErrorKind::InvalidInput);
+        assert!(!err.push_attempted);
+
+        // Real ls-remote output exceeds a 32-byte limit (rev-parse --git-common-dir outputs ".git\n").
+        let small_out_pusher = CandidateGitPusher::with_local_base(&fix.github)
+            .with_max_output_bytes(32)
+            .with_token(SENTINEL_TOKEN);
+        let err = small_out_pusher
+            .read_remote_tips(&PublishTarget::for_tests("org/repo"), &fix.repo, "lead/job")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, CandidatePushErrorKind::OutputLimitExceeded);
+        assert!(!err.push_attempted);
+
+        // Local ancestry and commit-type checks refuse unrelated, tag, and missing OIDs.
+        let err = pusher
+            .push_candidate(req(&fix, "lead/check", &fix.unrelated_sha, &fix.base_sha))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, CandidatePushErrorKind::LocalAncestryInvalid);
+        assert!(!err.push_attempted);
+        let err = pusher
+            .push_candidate(req(&fix, "lead/check", &fix.tag_oid, &fix.base_sha))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, CandidatePushErrorKind::LocalCommitMissing);
+        assert!(!err.push_attempted);
+        let err = pusher
+            .push_candidate(req(&fix, "lead/check", &"f".repeat(40), &fix.base_sha))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, CandidatePushErrorKind::LocalCommitMissing);
+        assert!(!err.push_attempted);
+
+        // Existing different remote candidate is refused even when fast-forwardable.
+        for existing in [&fix.unrelated_sha, &fix.c1_sha, &fix.c3_sha] {
+            git_ok(
+                &fix.repo,
+                &[
+                    "push",
+                    "--force",
+                    fix.remote.to_str().unwrap(),
+                    &format!("{existing}:refs/heads/lead/conflict"),
+                ],
+            );
+            let err = pusher
+                .push_candidate(req(&fix, "lead/conflict", &fix.c2_sha, &fix.base_sha))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, CandidatePushErrorKind::CandidateConflict);
+            assert!(!err.push_attempted);
+            assert_eq!(
+                err.observed_tips,
+                Some(CandidateRemoteTips {
+                    main_sha: Some(fix.base_sha.clone()),
+                    candidate_sha: Some(existing.clone()),
+                })
+            );
+            assert_eq!(
+                git_ok(&fix.remote, &["rev-parse", "refs/heads/lead/conflict"]),
+                *existing
+            );
+        }
+
+        // Stale remote main and missing remote main fail preflight without pushing.
+        git_ok(
+            &fix.repo,
+            &[
+                "push",
+                fix.remote.to_str().unwrap(),
+                &format!("{}:refs/heads/main", fix.c1_sha),
+            ],
+        );
+        let err = pusher
+            .push_candidate(req(&fix, "lead/stale", &fix.c2_sha, &fix.base_sha))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, CandidatePushErrorKind::BaselineMismatch);
+        assert!(!err.push_attempted);
+        assert_eq!(
+            err.observed_tips,
+            Some(CandidateRemoteTips {
+                main_sha: Some(fix.c1_sha.clone()),
+                candidate_sha: None,
+            })
+        );
+        git_ok(&fix.remote, &["update-ref", "-d", "refs/heads/main"]);
+        let err = pusher
+            .push_candidate(req(&fix, "lead/stale", &fix.c2_sha, &fix.base_sha))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, CandidatePushErrorKind::BaselineMissing);
+        assert!(!err.push_attempted);
+        assert_eq!(
+            err.observed_tips,
+            Some(CandidateRemoteTips {
+                main_sha: None,
+                candidate_sha: None,
+            })
+        );
+
+        // Missing remote repo fails preflight without leaking the token.
+        let err = pusher
+            .push_candidate(CandidatePushRequest {
+                target: PublishTarget::for_tests("org/missing"),
+                repo_path: fix.repo.clone(),
+                lead_branch: "lead/missing".to_owned(),
+                expected_sha: fix.c2_sha.clone(),
+                expected_base_sha: fix.base_sha.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, CandidatePushErrorKind::TransportUnavailable);
+        assert!(!err.push_attempted);
+        assert!(!format!("{err} {err:?}").contains(SENTINEL_TOKEN));
     }
 }
