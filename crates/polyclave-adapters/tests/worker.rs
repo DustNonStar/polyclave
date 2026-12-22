@@ -6924,3 +6924,182 @@ fn dsh_reviewer_overlay_closes_group_whitespace_and_manager_bypass_forms() {
         "quoted whitespace id must not be trimmed:\n{overlay}"
     );
 }
+
+#[test]
+fn every_writable_launch_gets_exactly_the_attempt_build_directory() {
+    use polyclave_adapters::{
+        agy_acp_reviewer, attempt_build_target, claude_reviewer, codex_reviewer_from,
+        codex_worker_from, dsh_reviewer_from, mcode_acp_reviewer, mcode_acp_worker, mcode_data_dir,
+        mcode_reviewer_data_dir,
+    };
+    use std::sync::Mutex;
+
+    polyclave_adapters::set_claude_keychain_disabled(true);
+
+    #[derive(Default)]
+    struct Recording(Mutex<Vec<PathBuf>>);
+    impl WorkerIsolation for Recording {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            *self.0.lock().unwrap() = roots.to_vec();
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("state/worktrees/r1-a1");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let dsh_home = root.join("user-dsh");
+    let codex_home = root.join("user-codex");
+    let build = attempt_build_target(&state, &work).unwrap();
+    for path in [
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &dsh_home,
+        &codex_home,
+        &build,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    for data in [
+        mcode_data_dir(&state).unwrap(),
+        mcode_reviewer_data_dir(&state).unwrap(),
+    ] {
+        std::fs::create_dir_all(data.join("auth")).unwrap();
+        std::fs::write(data.join("auth/token.json"), b"{}").unwrap();
+    }
+    let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // Each launch is its own turn: dsh refuses to overwrite a turn overlay.
+    let turn = |turn_id| WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id,
+        token: "tok",
+        model: None,
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+    let ctx = turn(7);
+    let target_env = |env: &[(OsString, OsString)]| -> Vec<PathBuf> {
+        env.iter()
+            .filter(|(key, _)| key == "CARGO_TARGET_DIR")
+            .map(|(_, value)| PathBuf::from(value))
+            .collect()
+    };
+    // Flags such as `--add-dir` and Codex's `writable_roots` list.
+    let names_build = |args: &[OsString]| {
+        let quoted = serde_json::to_string(build.to_str().unwrap()).unwrap();
+        args.iter()
+            .any(|a| a == build.as_os_str() || a.to_string_lossy().contains(&quoted))
+    };
+
+    let codex = codex_worker_from(&ctx, Some(&codex_home)).unwrap();
+    assert_eq!(target_env(&codex.env), std::slice::from_ref(&build));
+    assert!(names_build(&codex.args), "{:?}", codex.args);
+
+    let iso = Recording::default();
+    let bridge = executable.as_path();
+    for vendor in [Vendor::Claude, Vendor::Agy, Vendor::Dsh, Vendor::Mcode] {
+        let command = match vendor {
+            Vendor::Claude => claude_worker(&ctx, Uuid::new_v4(), Some(&iso)),
+            Vendor::Agy => agy_acp_worker(&ctx, bridge, Some(&iso)),
+            Vendor::Dsh => dsh_worker_from(&ctx, Some(&iso), Some(&dsh_home)),
+            Vendor::Mcode => mcode_acp_worker(&ctx, bridge, Some(&iso)),
+            Vendor::Codex => unreachable!(),
+        }
+        .unwrap();
+        assert_eq!(
+            target_env(&command.env),
+            std::slice::from_ref(&build),
+            "{vendor:?}"
+        );
+        let roots = iso.0.lock().unwrap().clone();
+        assert_eq!(roots.last(), Some(&build), "{vendor:?}: {roots:?}");
+        assert!(
+            roots
+                .iter()
+                .all(|r| r == &build || !r.starts_with(state.join("attempt-build"))),
+            "{vendor:?}: {roots:?}"
+        );
+        // Claude has no directory flag; the outer sandbox alone confines it.
+        if vendor != Vendor::Claude {
+            assert!(names_build(&command.args), "{vendor:?}: {:?}", command.args);
+        }
+
+        let reviewer = match vendor {
+            Vendor::Claude => claude_reviewer(&turn(8), Uuid::new_v4(), Some(&iso)),
+            Vendor::Agy => agy_acp_reviewer(&turn(8), bridge, Some(&iso)),
+            Vendor::Dsh => dsh_reviewer_from(&turn(8), Some(&iso), Some(&dsh_home)),
+            Vendor::Mcode => mcode_acp_reviewer(&turn(8), bridge, Some(&iso)),
+            Vendor::Codex => unreachable!(),
+        }
+        .unwrap();
+        let targets = target_env(&reviewer.env);
+        assert_eq!(targets.len(), 1, "{vendor:?}");
+        assert!(targets[0].starts_with(state.join("tmp")) || targets[0].starts_with(&stage));
+        assert!(!iso.0.lock().unwrap().contains(&build), "{vendor:?}");
+        assert!(!names_build(&reviewer.args), "{vendor:?}");
+    }
+    let reviewer = codex_reviewer_from(&ctx, Some(&iso), Some(&codex_home)).unwrap();
+    assert!(target_env(&reviewer.env)[0].starts_with(state.join("tmp")));
+    assert!(!iso.0.lock().unwrap().contains(&build));
+    assert!(!names_build(&reviewer.args));
+
+    #[cfg(target_os = "macos")]
+    {
+        let fake_home = root.join("fake-home");
+        std::fs::create_dir_all(fake_home.join(".dsh")).unwrap();
+        let seatbelt = polyclave_adapters::MacosSeatbeltIsolation::detect(&state)
+            .expect("sandbox-exec on macOS")
+            .with_home_dir(fake_home.clone())
+            .with_dsh_home(fake_home.join(".dsh"));
+        let subpath = |path: &Path| format!("(subpath \"{}\")", path.display());
+        for vendor in [Vendor::Claude, Vendor::Agy, Vendor::Dsh, Vendor::Mcode] {
+            let command = match vendor {
+                Vendor::Claude => claude_worker(&turn(9), Uuid::new_v4(), Some(&seatbelt)),
+                Vendor::Agy => agy_acp_worker(&turn(9), bridge, Some(&seatbelt)),
+                Vendor::Dsh => dsh_worker_from(&turn(9), Some(&seatbelt), Some(&dsh_home)),
+                Vendor::Mcode => mcode_acp_worker(&turn(9), bridge, Some(&seatbelt)),
+                Vendor::Codex => unreachable!(),
+            }
+            .unwrap();
+            let profile = command.args[1].to_str().unwrap();
+            let writes = profile
+                .lines()
+                .find(|line| line.starts_with("(allow file-write*"))
+                .unwrap();
+            assert!(writes.contains(&subpath(&build)), "{vendor:?}: {writes}");
+            for wider in [
+                build.parent().unwrap(),
+                &state.join("attempt-build"),
+                &state,
+            ] {
+                assert!(!writes.contains(&subpath(wider)), "{vendor:?}: {writes}");
+            }
+        }
+    }
+}

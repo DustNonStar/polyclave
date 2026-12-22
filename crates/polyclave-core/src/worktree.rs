@@ -168,6 +168,98 @@ pub fn create_build_cache(
     write_private_file(&record, &serde_json::to_vec(&proof)?)
 }
 
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WholeKind {
+    WholeDirectory,
+}
+
+/// Receipt for a host-created directory whose whole content is build output of
+/// one Attempt. It lists no files and has its own record name, so the
+/// exact-content sweep ([`SweptCache`]) can neither find nor parse it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WholeDirectoryOwner {
+    kind: WholeKind,
+    run_id: String,
+    attempt_no: u32,
+    path: PathBuf,
+    directory_id: String,
+}
+
+fn private_dir_if_missing(path: &Path) -> std::io::Result<()> {
+    match create_private_dir(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        // Refuses a link or a file that stands where the directory belongs.
+        _ => directory_id(path).map(drop),
+    }
+}
+
+/// Creates and registers the Attempt's build directory, or confirms the one a
+/// previous turn registered. An existing directory with content is never adopted.
+pub(crate) fn prepare_attempt_build(
+    state: &Path,
+    worktree: &Path,
+    run_id: &str,
+    attempt_no: u32,
+) -> std::io::Result<()> {
+    let refused = std::io::Error::other;
+    let target = polyclave_adapters::attempt_build_target(state, worktree)
+        .ok_or_else(|| refused("missing worktree name"))?;
+    let root = target
+        .parent()
+        .ok_or_else(|| refused("missing build parent"))?;
+    private_dir_if_missing(&state.join("attempt-build"))?;
+    private_dir_if_missing(&state.join("cache-owners"))?;
+    let (path, record) = cache_record(state, root)?;
+    let record = record.with_extension("whole.json");
+    match std::fs::read(&record) {
+        Ok(bytes) => {
+            let proof: WholeDirectoryOwner = serde_json::from_slice(&bytes)?;
+            if proof.kind != WholeKind::WholeDirectory
+                || proof.run_id != run_id
+                || proof.attempt_no != attempt_no
+                || proof.path != path
+                || proof.directory_id != directory_id(&path)?
+            {
+                return Err(refused("registered build directory was replaced"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A crash before registration can leave an empty directory.
+            // `remove_dir` cannot remove anything that has content.
+            let _ = std::fs::remove_dir(&path);
+            create_private_dir(&path)?;
+            if let Err(e) = register_whole_directory(&record, &path, run_id, attempt_no) {
+                let _ = std::fs::remove_dir(&path);
+                return Err(e);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    // Recreated when `cargo clean` removed it.
+    private_dir_if_missing(&target)
+}
+
+fn register_whole_directory(
+    record: &Path,
+    path: &Path,
+    run_id: &str,
+    attempt_no: u32,
+) -> std::io::Result<()> {
+    let proof = WholeDirectoryOwner {
+        kind: WholeKind::WholeDirectory,
+        run_id: run_id.to_owned(),
+        attempt_no,
+        path: path.to_owned(),
+        directory_id: directory_id(path)?,
+    };
+    // Rename, so a crash cannot leave a truncated receipt.
+    let staged = record.with_extension("tmp");
+    let _ = std::fs::remove_file(&staged);
+    polyclave_os::write_private_file(&staged, &serde_json::to_vec(&proof)?)?;
+    std::fs::rename(&staged, record)
+}
+
 impl CacheOwner {
     fn matches(&self, root: &Path) -> std::io::Result<bool> {
         use std::fs;
@@ -252,6 +344,97 @@ impl SweptCache {
 mod cache_sweep_tests {
     use super::*;
     use std::fs;
+
+    fn build_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = canonical_real_path(dir.path()).unwrap();
+        let worktree = state.join("worktrees/r1-a1");
+        fs::create_dir_all(&worktree).unwrap();
+        (dir, state, worktree)
+    }
+
+    fn build_target(state: &Path, worktree: &Path) -> PathBuf {
+        polyclave_adapters::attempt_build_target(state, worktree).unwrap()
+    }
+
+    #[test]
+    fn turns_share_one_attempt_build_directory_and_attempts_do_not() {
+        let (_dir, state, first) = build_fixture();
+        let second = state.join("worktrees/r1-a2");
+        fs::create_dir(&second).unwrap();
+        prepare_attempt_build(&state, &first, "r1", 1).unwrap();
+        let target = build_target(&state, &first);
+        fs::write(target.join("artifact"), b"built").unwrap();
+
+        prepare_attempt_build(&state, &first, "r1", 1).unwrap();
+        assert_eq!(fs::read(target.join("artifact")).unwrap(), b"built");
+
+        prepare_attempt_build(&state, &second, "r1", 2).unwrap();
+        let other = build_target(&state, &second);
+        assert_ne!(target, other);
+        assert!(!other.join("artifact").exists());
+
+        // `cargo clean` removes the whole target directory.
+        fs::remove_dir_all(&target).unwrap();
+        prepare_attempt_build(&state, &first, "r1", 1).unwrap();
+        assert!(target.is_dir());
+    }
+
+    #[test]
+    fn attempt_build_directory_is_never_adopted_or_replaced() {
+        let (_dir, state, worktree) = build_fixture();
+        let target = build_target(&state, &worktree);
+        let root = target.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("only-copy"), b"keep").unwrap();
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1).is_err());
+        assert_eq!(fs::read(root.join("only-copy")).unwrap(), b"keep");
+        assert!(!target.exists());
+
+        // An empty leftover of an interrupted creation does not wedge the Attempt.
+        fs::remove_file(root.join("only-copy")).unwrap();
+        prepare_attempt_build(&state, &worktree, "r1", 1).unwrap();
+
+        // The receipt names one Attempt.
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 2).is_err());
+
+        fs::rename(&root, state.join("original")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1).is_err());
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_build_directory_is_refused() {
+        let (_dir, state, worktree) = build_fixture();
+        prepare_attempt_build(&state, &worktree, "r1", 1).unwrap();
+        let target = build_target(&state, &worktree);
+        fs::remove_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&worktree, &target).unwrap();
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1).is_err());
+        assert!(target.is_symlink());
+    }
+
+    #[test]
+    fn a_failed_registration_leaves_no_directory() {
+        let (_dir, state, worktree) = build_fixture();
+        fs::write(state.join("cache-owners"), b"not a directory").unwrap();
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1).is_err());
+        assert!(!build_target(&state, &worktree).exists());
+    }
+
+    #[test]
+    fn the_exact_content_sweep_never_claims_a_whole_directory_receipt() {
+        let (_dir, state, worktree) = build_fixture();
+        prepare_attempt_build(&state, &worktree, "r1", 1).unwrap();
+        let target = build_target(&state, &worktree);
+        let root = target.parent().unwrap();
+        for path in [root, &target] {
+            assert!(SweptCache::claim(&state, &worktree, path).is_none());
+        }
+        assert!(target.is_dir());
+    }
 
     #[test]
     fn idle_worktree_removes_only_root_build_caches() {

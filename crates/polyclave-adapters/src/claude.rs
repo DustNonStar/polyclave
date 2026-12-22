@@ -858,7 +858,17 @@ impl MacosSeatbeltIsolation {
             .and_then(|port| port.parse::<u16>().ok())
             .filter(|port| *port != 0)
             .ok_or(Error::Invalid)?;
-        let write_roots = if vendor == Vendor::Claude {
+        // A Worker's build directory, when present, is the last root.
+        let build = roots
+            .first()
+            .and_then(|worktree| crate::attempt_build_target(&self.state_dir, worktree));
+        let (roots, build) = match roots.split_last() {
+            Some((last, rest)) if !first_root_read_only && build.as_ref() == Some(last) => {
+                (rest, build)
+            }
+            _ => (roots, None),
+        };
+        let mut write_roots = if vendor == Vendor::Claude {
             match roots {
                 [worktree, staging] => vec![worktree.clone(), staging.join("polyclave-tmp")],
                 [worktree, staging, home] => {
@@ -917,6 +927,7 @@ impl MacosSeatbeltIsolation {
                 scratch.clone(),
             ]
         };
+        write_roots.extend(build);
         let dev_ports =
             (!first_root_read_only).then(|| crate::dev_port_range_for_worktree(&roots[0]));
         let mut profile = self.profile_for_vendor(
@@ -1299,7 +1310,12 @@ fn claude_command(
     if review_only {
         apply_reviewer_build_env(&home, &mut env)?;
     }
-    let isolation_roots = [paths[0].clone(), paths[1].clone(), home.clone()];
+    let build = (!review_only)
+        .then(|| crate::prepared_build_target(ctx.state_dir, &paths[0]))
+        .flatten();
+    crate::apply_worker_build_env(build.as_deref(), &mut env);
+    let mut isolation_roots = vec![paths[0].clone(), paths[1].clone(), home.clone()];
+    isolation_roots.extend(build);
     let (executable, args) = if review_only {
         isolation.verified_reviewer_command_for(
             Vendor::Claude,

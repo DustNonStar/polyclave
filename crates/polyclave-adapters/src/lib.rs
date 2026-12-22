@@ -1257,6 +1257,27 @@ pub(crate) fn apply_reviewer_build_env(
     Ok(())
 }
 
+/// Where a Worker Attempt's Cargo output goes, keyed by its worktree name
+/// (`<run>-a<N>`). The host registers the parent directory; the Worker can
+/// write only this child, so `cargo clean` cannot replace the registered one.
+pub fn attempt_build_target(state_dir: &Path, worktree: &Path) -> Option<PathBuf> {
+    let attempt = worktree.file_name()?;
+    Some(state_dir.join("attempt-build").join(attempt).join("target"))
+}
+
+/// The Worker's build directory, if the host prepared one before this launch.
+pub(crate) fn prepared_build_target(state_dir: &Path, worktree: &Path) -> Option<PathBuf> {
+    attempt_build_target(state_dir, worktree)
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()))
+}
+
+pub(crate) fn apply_worker_build_env(target: Option<&Path>, env: &mut Vec<(OsString, OsString)>) {
+    if let Some(target) = target {
+        env.retain(|(key, _)| key != "CARGO_TARGET_DIR");
+        env.push(("CARGO_TARGET_DIR".into(), target.into()));
+    }
+}
+
 const DEV_PORT_BASE: u16 = 42000;
 const DEV_PORT_WINDOW: u16 = 20;
 const DEV_PORT_SLOTS: u64 = 300;

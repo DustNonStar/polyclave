@@ -728,6 +728,17 @@ impl TurnRunner {
         if cancel.load(Ordering::Acquire) || self.runs.ensure_accepting().is_err() {
             return Exit::cancelled();
         }
+        // Registered before any vendor configuration can grant access to it.
+        if !work.review_only {
+            if let Err(err) = crate::worktree::prepare_attempt_build(
+                &self.state,
+                &work.workspace.cwd,
+                &work.run.id,
+                work.attempt.attempt_no,
+            ) {
+                return Exit::error(format!("Attempt build directory unavailable: {err}"));
+            }
+        }
         let command = match self.command(work, turn, token) {
             Ok(c) => c,
             Err(

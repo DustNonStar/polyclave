@@ -251,10 +251,14 @@ pub fn codex_worker_from(
     let isolated_home = prepare_isolated_home_from(ctx.state_dir, Vendor::Codex, user_codex_home)?;
     env.push(("CODEX_HOME".into(), isolated_home.into_os_string()));
     env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
+    let build = crate::prepared_build_target(ctx.state_dir, &paths[0]);
+    crate::apply_worker_build_env(build.as_deref(), &mut env);
+    let mut writable = vec![paths[0].clone(), temp];
+    writable.extend(build);
     Ok(WorkerCommand {
         executable: resolve_cli_binary(ctx.executable)?,
         args: codex_args_with_effort(
-            &[paths[0].clone(), temp],
+            &writable,
             ctx.mcp_url,
             ctx.model,
             ctx.thread,

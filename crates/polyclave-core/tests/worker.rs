@@ -4770,3 +4770,101 @@ exit 0
     assert!(settled_b.result_sha.is_some());
     f.server.abort();
 }
+
+/// The production launch path: a `/bin/sh` wrapper that `exec`s a differently
+/// named CLI with a long-lived helper, started through `spawn_supervised`.
+#[cfg(unix)]
+#[tokio::test]
+async fn every_turn_of_an_attempt_builds_in_its_registered_host_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, manager, request) = repository();
+    let root = polyclave_os::canonical_real_path(tmp.path()).unwrap();
+    let state = root.join("state");
+    let log = root.join("targets.log");
+    let real_cli = root.join("real-cli");
+    std::fs::write(
+        &real_cli,
+        format!(
+            r#"#!/bin/sh
+cat >/dev/null
+echo "$CARGO_TARGET_DIR" >> '{}'
+mkdir -p "$CARGO_TARGET_DIR/debug/deps" || exit 3
+echo turn >> "$CARGO_TARGET_DIR/debug/deps/turns"
+sleep 30 >/dev/null 2>&1 &
+"#,
+            log.display()
+        ),
+    )
+    .unwrap();
+    let wrapper = root.join("fake-codex");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_cli.display()),
+    )
+    .unwrap();
+    for path in [&real_cli, &wrapper] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let codex_home = root.join("user-codex");
+    std::fs::create_dir(&codex_home).unwrap();
+    let runner = TurnRunner::new(
+        manager.clone(),
+        &state,
+        "attempt-build".into(),
+        RunnerConfig {
+            supervisor: env!("CARGO_BIN_EXE_polyclave-fake-agent").into(),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: wrapper,
+            claude: "unavailable".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_codex_user_home(codex_home);
+    let launch = |id: &str| {
+        let mut req = request.clone();
+        req.request_id = id.into();
+        let (admitted, _) = manager.accept(req).unwrap();
+        runner
+            .schedule(&admitted.id, TurnMode::Start, "build".into())
+            .unwrap()
+    };
+
+    // A refused registration refuses the launch.
+    let registry = state.join("cache-owners");
+    std::fs::write(&registry, "not a directory").unwrap();
+    let refused = finished(launch("refused")).await;
+    assert_eq!(refused.status, RunStatus::Interrupted, "{refused:?}");
+    assert!(
+        refused
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("Attempt build directory unavailable")),
+        "{refused:?}"
+    );
+    assert!(!log.exists(), "the CLI must not start");
+    std::fs::remove_file(&registry).unwrap();
+
+    // No receipt is submitted, so the Attempt gets two correction turns.
+    let run = finished(launch("built")).await;
+    let target = state
+        .join("attempt-build")
+        .join(format!("{}-a1", run.id))
+        .join("target");
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        seen.lines().collect::<Vec<_>>(),
+        vec![target.to_str().unwrap(); 3],
+        "{run:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("debug/deps/turns")).unwrap(),
+        "turn\nturn\nturn\n"
+    );
+    assert!(!state
+        .join("worktrees")
+        .join(format!("{}-a1/target", run.id))
+        .exists());
+}

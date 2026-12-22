@@ -547,13 +547,16 @@ fn mcode_acp_command(
     if !is_worker {
         ensure_mcode_reviewer_config(&data_dir, Some(&mcode))?;
     }
+    let build = is_worker
+        .then(|| crate::prepared_build_target(ctx.state_dir, &paths[0]))
+        .flatten();
     let opts = AcpBridgeOptions {
         agent: AcpAgent::Mcode,
         executable: mcode,
         data_dir: data_dir.clone(),
         cwd: paths[0].clone(),
         add_dirs: if is_worker {
-            vec![staging_tmp]
+            std::iter::once(staging_tmp).chain(build.clone()).collect()
         } else {
             Vec::new()
         },
@@ -574,6 +577,7 @@ fn mcode_acp_command(
     // The real launcher writes its process marker before anything else; only
     // that marker directory of the install is writable.
     isolation_roots.extend(active_dir);
+    isolation_roots.extend(build.clone());
     let (executable, args) = if is_worker {
         isolation.verified_worker_command_for(
             Vendor::Mcode,
@@ -598,6 +602,7 @@ fn mcode_acp_command(
     if !is_worker {
         apply_reviewer_build_env(&scratch, &mut env)?;
     }
+    crate::apply_worker_build_env(build.as_deref(), &mut env);
     env.retain(|(k, _)| k != "MAVIS_DATA_DIR" && k != "MINIMAX_PROFILE" && k != "MAVIS_PROFILE");
     env.push(("MINIMAX_DATA_DIR".into(), data_dir.into_os_string()));
     env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));

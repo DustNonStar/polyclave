@@ -1654,13 +1654,18 @@ fn dsh_command_from(
         patches.push(user_patch.as_path());
     }
     patches.push(&patch);
+    let build = (!review_only)
+        .then(|| crate::prepared_build_target(ctx.state_dir, &paths[0]))
+        .flatten();
     let args = if review_only {
         dsh_reviewer_args_with_patches(&patches, ctx.thread)
     } else {
-        let dsh_roots = [paths[0].clone(), staging_tmp];
+        let mut dsh_roots = vec![paths[0].clone(), staging_tmp];
+        dsh_roots.extend(build.clone());
         dsh_args_with_patches(&patches, &dsh_roots, ctx.thread)
     };
-    let isolation_roots = [paths[0].clone(), paths[1].clone(), scratch.clone()];
+    let mut isolation_roots = vec![paths[0].clone(), paths[1].clone(), scratch.clone()];
+    isolation_roots.extend(build.clone());
     let (executable, args) = if review_only {
         isolation.verified_reviewer_command_for(
             Vendor::Dsh,
@@ -1688,6 +1693,7 @@ fn dsh_command_from(
     if review_only {
         apply_reviewer_build_env(&scratch, &mut env)?;
     }
+    crate::apply_worker_build_env(build.as_deref(), &mut env);
     env.push(("DSH_HOME".into(), isolated_home.into_os_string()));
     // `dsh` authenticates MCP through the overlay's Authorization header, so the
     // token never reaches the environment of the tools it runs.

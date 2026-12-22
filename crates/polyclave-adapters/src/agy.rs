@@ -57,12 +57,15 @@ fn agy_acp_command(
     let isolated_home = prepare_isolated_home(ctx.state_dir, Vendor::Agy)?;
     // The print-mode Worker left a token-bearing MCP file here; never keep one.
     let _ = std::fs::remove_file(isolated_home.join("mcp_config.json"));
+    let build = is_worker
+        .then(|| crate::prepared_build_target(ctx.state_dir, &paths[0]))
+        .flatten();
     let opts = crate::acp::BridgeOptions {
         agy,
         gemini_dir: isolated_home,
         cwd: paths[0].clone(),
         add_dirs: if is_worker {
-            vec![staging_tmp]
+            std::iter::once(staging_tmp).chain(build.clone()).collect()
         } else {
             Vec::new()
         },
@@ -78,7 +81,8 @@ fn agy_acp_command(
     };
     let bridge_args = crate::acp::bridge_args(&opts);
     let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
-    let isolation_roots = [paths[0].clone(), paths[1].clone(), scratch.clone()];
+    let mut isolation_roots = vec![paths[0].clone(), paths[1].clone(), scratch.clone()];
+    isolation_roots.extend(build.clone());
     let (executable, args) = if is_worker {
         isolation.verified_worker_command_for(
             Vendor::Agy,
@@ -103,6 +107,7 @@ fn agy_acp_command(
     if !is_worker {
         apply_reviewer_build_env(&scratch, &mut env)?;
     }
+    crate::apply_worker_build_env(build.as_deref(), &mut env);
     // `--gemini-dir` is what keeps the user's global MCP servers out (verified
     // live: only `host` is listed). The home variables point at the same
     // isolated directory as a second guard.
