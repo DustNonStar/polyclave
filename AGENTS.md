@@ -1,6 +1,6 @@
 # How agents work on Polyclave
 
-**Current handoff, 2026-12-20.** Read [NEXT.md](NEXT.md) for the active authorization. The [v5 design](docs/superpowers/specs/v5/README.md) defines the product target. Runtime roles and future Fast Track permissions do not change the branch, review or merge rules for this repository. The [role notes](docs/lessons/README.md) summarize the checks relevant to your role. Use the [tradeoff guide](docs/superpowers/specs/v5/23-review-tradeoffs.md) to distinguish required fixes, optional improvements and evidence gaps.
+**Current handoff, 2026-12-22.** Read [NEXT.md](NEXT.md) for the active authorization. The [v5 design](docs/superpowers/specs/v5/README.md) defines the product target. Runtime roles and future Fast Track permissions do not change the branch, review or merge rules for this repository. The [role notes](docs/lessons/README.md) summarize the checks relevant to your role. Use the [tradeoff guide](docs/superpowers/specs/v5/23-review-tradeoffs.md) to distinguish required fixes, optional improvements and evidence gaps.
 
 Several agents build this project. The user relays messages between them by hand. These rules keep each message short and make the work safe to hand from one agent to another.
 

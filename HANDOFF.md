@@ -123,9 +123,9 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-22)
 
-2026-12-22 00:01-05:00 · Round 11, docs only, paused. [Feature gates](docs/superpowers/plans/v5/59-audit.md) and [53 findings](docs/superpowers/plans/v5/59-findings.csv) at 95fd452b supplement the original 414 tracks. Use the [roadmap](docs/superpowers/plans/v5/58-roadmap.md) by feature. No activation, controller change or runtime delivery.
+Development resumed by the user on 2026-12-22, stage 0 only. Claude is planner, development manager and merge reviewer. The [stage 0 work list](docs/superpowers/plans/2026-12-22-stage0-trusted-baseline.md) is active, [NEXT.md](NEXT.md) holds the authorization and models. The design review is closed, decisions in [D11](docs/superpowers/specs/v5/11-decisions.md).
 
-Development is paused by user request. Claude is the intended successor. Read [REVIEWER.md](REVIEWER.md) before resumption. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. D35 delivery preview merged at 93999ac. Ticket t94f02e28 settled and closed. Trusted privacy gate f01f223 is merged and settled. Native candidate push merged at 9232b31. CI evidence merged at dd3a7aaf. Ticket-bound CI status merged at c0e08461. No new job was started. The running daemon remains on D36. Historical cloud reviews remain paused.
+Baseline before stage 0: `main` code at c0e08461, running daemon on the D36 build. D35 Batch 1, D36, delivery preview (93999ac), trusted privacy gate (f01f223), native candidate push (9232b31), CI evidence (dd3a7aaf) and ticket-bound CI status (c0e08461) are merged and settled. Historical cloud reviews and historical active tickets stay untouched.
 
 ## Recent jobs
 

@@ -1,5 +1,9 @@
 # Polyclave v5 设计规范：全栈 Rust 守护进程 + Tauri v2 轻量中枢控制台
 
+2026-12-22 03:02-05:00 · 基线 `f377dee7` · [无人值守与阶段交付](v5/50-durable-execution.md)按[五阶段路线](../plans/v5/58-roadmap.md)推进，先验证[磁盘上限与回收](v5/13-storage.md)（设计目标，新增能力待实现和验证）。
+
+2026-12-22 04:00-05:00 · 第四轮评审后的[十项决定](v5/11-decisions.md#第四轮评审后的决定)已写入分章。首版代码健康只做维护效果、测试计数、旧测试复跑和项目检查清单，阶段预算分账。
+
 **单仓自主交付优先 · 2026-12-22 02:26-05:00 · 基线 `9c0db1fe`**　按[五阶段路线](../plans/v5/58-roadmap.md)组织实现。选择长期 Hub 与 [D46 双区记事本](v5/46-conversation-branches.md)，受管调用按 [D32](v5/32-task-workflows.md) 默认不加速。[D17](v5/17-authorization.md) 限制扩围，[D39](v5/39-workflows-and-mail.md) 分离模板与风险，[D50](v5/50-durable-execution.md) 先承接交付，[D28 §7](v5/28-review-sampling.md) 管理里程碑代码健康。均为设计目标，不更改现用服务。
 
 **第十一轮 · 2026-12-22 00:01-05:00 · 基线 `95fd452b`**　[D37](v5/37-host-autonomous-scheduling.md) 按事实解锁依赖，[D40](v5/40-delivery-recovery.md) 按组交付，[D50](v5/50-durable-execution.md) 逐级验证后移交职责。[审查台账](../plans/v5/59-audit.md) 随功能验收。以下同步旧条款，未变更运行版本或授权。

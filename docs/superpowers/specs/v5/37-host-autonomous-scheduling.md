@@ -1,5 +1,9 @@
 # 37　宿主自动调度与确定性执行引擎
 
+2026-12-22 04:00-05:00 · 第四轮评审 · `verification_policy` 按项目登记检查清单，不再内置本仓命令（设计目标，待实现和验证）。
+
+2026-12-22 03:02-05:00 · 基线 `f377dee7` · 有效写入范围与撤权复核（设计目标，新增能力待实现和验证）。
+
 2026-12-22 02:26-05:00 · 单仓自主交付优先 · 基线 `9c0db1fe` · D50 最小步骤先承接单仓交付，业务状态用于展示与核对。设计已确认，实施与实测待验。
 
 2026-12-22 00:01-05:00 · 第十一轮 · 基线 `95fd452b` · 修订 §2–3、§8 的依赖、联合交付和检查判据。设计约束，运行验收待补。
@@ -36,7 +40,7 @@
    - `task_id`、`ticket_id`、`repo_cwd`、`depends_on: Vec<Dependency>`（必须为无环 DAG，写入时做环路检测）
    - `goal`、`allowed_paths`、`acceptance_criteria`
    - `worker_profile`（厂商/模型/推理强度）、`reviewer_profiles`（单席或多席独立 Reviewer，适用 D47 §6 及是否触发重大里程碑审查）
-   - `verification_policy`（宿主检查预设、隐私扫描、CI 模式 A/B、是否要求 Manager 功能验收 [D34](34-manager-acceptance.md)）
+   - `verification_policy`（按项目登记的检查清单、隐私扫描、CI 模式 A/B、是否要求 Manager 功能验收 [D34](34-manager-acceptance.md)）
    - `rework_policy`（普通返工上限默认 2 轮，第 3 步有条件触发 1 次负责人修正，沿用 [D08](08-merge.md)/[D19](19-budget.md)）
    - `merge_policy`（`human` | `direct` | `by_risk`，及是否显式要求主控审阅节点 `require_hub_checkpoint`）
 
@@ -80,11 +84,13 @@ stateDiagram-v2
   WaitingController --> Cancelled : 用户或主控取消
 ```
 
+**项目检查清单**　现有 `ci_aligned_host_checks()` 只含本仓库的命令，其他项目会没有匹配检查而直接等人工批准。阶段 1 改为按项目登记命令、工作目录、是否测试类、必需平台、触发路径和由谁执行（宿主或 CI）。首次接入时宿主依项目文件提出建议，由用户确认，不自动执行未确认命令。候选不能通过修改自身清单放宽检查，变更须先进入目标分支并经批准。清单为空或必需项没有执行时，自动合并一律不放行，界面说明缺口。本仓现有清单迁移后行为保持一致。
+
 ### 3.1　关键状态转换前置条件
 
 - **`Pending → Ready`：** 逐边核对 §3.2 的有效事实；项目未全局暂停；`control_epoch` 有效。
 - **`Ready → WorkerRunning`：** 仓库基线有效且工作区干净；工单剩余预算与账号额度充足；宿主并发名额（[D07](07-scheduling.md) 轻/重队列）可用；稳定 `request_id` 幂等准入。
-- **`SelfCheck → ReviewAndVerify`：** Worker 完成自检并经 `commit_and_stage` + `submit_result` 产出有效 R1 SHA，改动路径严格落在 `allowed_paths` 内。宿主随即**并行**启动符合 [D47 §6](47-review-pipeline.md) 的独立审查会话（正式门禁席位与 Hub 额外派出的 `review_only=true` Run 按 [D19](19-budget.md) 分账，只有后者实际启动占工单次数，不重复派发）与完整隔离宿主检查（[D35 §5](35-external-reviewer.md)）。
+- **`SelfCheck → ReviewAndVerify`：** Worker 完成自检并经 `commit_and_stage` + `submit_result` 产出有效 R1 SHA，改动路径严格落在当前有效的 `allowed_paths` 内（初始范围加 [D17](17-authorization.md) 已登记且仍有效的扩展），逐项重验动作和代次。撤权后阻断旧授权并复核累计差异。宿主随即**并行**启动符合 [D47 §6](47-review-pipeline.md) 的独立审查会话（正式门禁席位与 Hub 额外派出的 `review_only=true` Run 按 [D19](19-budget.md) 分账，只有后者实际启动才计次，逐票模式占工单次数，阶段模式记审查账，不重复派发）与完整隔离宿主检查（[D35 §5](35-external-reviewer.md)）。
 - **`ReworkQueued → ReviewAndVerify`（增量复审）：** 返工产生新 SHA 后，按 [D12](12-review.md) 选项 B 判断：同基线且低风险、变更局部可控时走增量复审，否则走完整重审；旧 SHA 的审查与批准全部自动失效。
 - **`ReviewAndVerify → AwaitingApproval / Merging`：** 核对独立审查结论（单/多 Reviewer 与重大里程碑规则）、宿主检查、隐私扫描（退出码 0 且 `clean`）、CI（[D08](08-merge.md) A/B 模式）及必验 Manager 验收（[D34](34-manager-acceptance.md)）。缺项、受阻或过期均不得放行。
 - **`Merging → Settling → Cleaning → Completed`：** 复用 [D35 §6](35-external-reviewer.md) 的受控合并、按真实合入 SHA 结算本项并归档证据。释放资源另验保留条件。任一相关事实变化即重算依赖，清理不作为统一放行点。

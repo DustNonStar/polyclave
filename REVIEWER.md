@@ -1,10 +1,8 @@
-# Merge reviewer and planner · Codex → Claude · 2026-12-21
+# Merge reviewer and planner · Claude · 2026-12-22
 
-## Current handoff · paused by user
+## Current handoff · stage 0 active
 
-2026-12-22 00:01-05:00 · Round 11, docs only, paused. [Feature gates](docs/superpowers/plans/v5/59-audit.md) and [53 findings](docs/superpowers/plans/v5/59-findings.csv) at 95fd452b supplement the original 414 tracks. Use the [roadmap](docs/superpowers/plans/v5/58-roadmap.md) by feature. No activation, controller change or runtime delivery. On authorized resume, inventory the actual host first. For each slice filter by owner and related modules, recheck reachability and carry counterexamples into the replacement. Restrict any unsafe live action immediately. Verify dispatch ownership, retries and recovery before unattended writes. Check exact combined target and all ticket members before settlement. Record evidence per finding. Follow [D50 §9](docs/superpowers/specs/v5/50-durable-execution.md) for isolated replay, then a bounded Polyclave pilot with final merge reserved to the designated reviewer. No automatic expansion of authority.
-
-Claude is the designated successor. Read this section, AGENTS.md, NEXT.md, the current state and latest verdict in HANDOFF.md, PLAN-ISSUES.md and docs/lessons/reviewer.md. The user will discuss research separately. Wait for explicit resumption before opening a Ticket, dispatching a Run or starting a timer. Keep Gemini App on standby. Do not restart the inherited daemon or launch vendors outside Runs.
+The user resumed development on 2026-12-22 and made Claude planner, development manager and merge reviewer. Authorization and models are in [NEXT.md](NEXT.md), jobs and budget in the [stage 0 work list](docs/superpowers/plans/2026-12-22-stage0-trusted-baseline.md). Stop after the stage 0 report. The lines below were written at the Codex handoff on 2026-12-21. Where they describe a pause, a previous controller or an older model roster, NEXT.md wins.
 
 ### Control and recovery
 
