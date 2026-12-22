@@ -133,6 +133,32 @@ pub trait AdmissionGuard: Send + Sync + 'static {
     fn admitted(&self, db: &Connection, run_id: &str) -> Result<()>;
 }
 
+/// What one pass did with the whole-directory receipts. `eligible` counts the
+/// directories that should be gone after this pass, `bytes` what it freed, and
+/// `kept` the other receipts by reason.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuildDirSweep {
+    pub eligible: usize,
+    pub removed: usize,
+    pub bytes: u64,
+    pub kept: std::collections::BTreeMap<&'static str, usize>,
+}
+
+impl BuildDirSweep {
+    fn keep(&mut self, reason: &'static str) {
+        *self.kept.entry(reason).or_default() += 1;
+    }
+}
+
+/// The result of one hourly cache sweep.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheSweep {
+    /// Worktree and shared caches with exact-content receipts.
+    pub worktrees: usize,
+    pub worktree_bytes: u64,
+    pub build_dirs: BuildDirSweep,
+}
+
 /// `(sha, tests, tests_status, not_done)` as `submit_result` stored them.
 type ReceiptRow = (
     Option<String>,
@@ -399,6 +425,118 @@ impl RunManager {
             }
         }
         Ok((count, bytes))
+    }
+
+    /// Removes the build directories of Attempts finished for 24 hours.
+    ///
+    /// A claim holds the activity lock and the scheduling gate. Every launch
+    /// takes its Run's reservation under the activity lock first, so it either
+    /// keeps the directory or finds it already moved away.
+    pub(crate) fn sweep_attempt_builds(
+        &self,
+        now: std::time::SystemTime,
+        boot: &str,
+        jobs: Option<&Mutex<crate::runner::Active>>,
+        after_claim: impl Fn(),
+    ) -> Result<BuildDirSweep> {
+        use crate::worktree::BuildReceipt;
+        let io = |_| Error::Invalid("cannot read the cache registry");
+        let mut sweep = BuildDirSweep::default();
+        let (receipts, invalid) = BuildReceipt::registered(&self.git.root).map_err(io)?;
+        for _ in 0..invalid {
+            sweep.keep("invalid_receipt");
+        }
+        for receipt in receipts {
+            let jobs = jobs
+                .map(|jobs| jobs.lock().map_err(|_| Error::Closed))
+                .transpose()?;
+            if jobs
+                .as_ref()
+                .is_some_and(|m| m.contains_key(receipt.run_id()))
+            {
+                sweep.keep("live");
+                continue;
+            }
+            // Never wait on a slow Git preparation while holding active.
+            let Ok(_guard) = self.gate.try_lock() else {
+                sweep.keep("busy");
+                continue;
+            };
+            match receipt.retire_if_gone() {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    eprintln!("build directory retained: {e}");
+                    sweep.keep("unreadable");
+                    continue;
+                }
+            }
+            if let Some(reason) = self.build_dir_in_use(&receipt, now, boot)? {
+                sweep.keep(reason);
+                continue;
+            }
+            if let Err(reason) = receipt.claim() {
+                sweep.eligible += usize::from(reason == "claim_failed");
+                sweep.keep(reason);
+            }
+        }
+        after_claim();
+        // This pass's claims and any an earlier one did not finish.
+        let (claims, invalid) = BuildReceipt::claimed(&self.git.root).map_err(io)?;
+        for _ in 0..invalid {
+            sweep.keep("invalid_receipt");
+        }
+        for claim in claims {
+            sweep.eligible += 1;
+            match claim.remove(&mut sweep.bytes) {
+                Ok(()) => sweep.removed += 1,
+                Err(e) => {
+                    eprintln!("build directory retained: {e}");
+                    sweep.keep("removal_failed");
+                }
+            }
+        }
+        Ok(sweep)
+    }
+
+    /// Why a registered build directory may still be needed, if it may.
+    fn build_dir_in_use(
+        &self,
+        receipt: &crate::worktree::BuildReceipt,
+        now: std::time::SystemTime,
+        boot: &str,
+    ) -> Result<Option<&'static str>> {
+        let timestamp = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("invalid sweep time"))?
+            .as_secs() as i64;
+        let (id, number) = (receipt.run_id(), receipt.attempt_no());
+        let (known, finished): (bool, bool) = self.store.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1),
+                        EXISTS(SELECT 1 FROM runs r JOIN attempts a ON a.run_id=r.id
+                   WHERE r.id=?1 AND a.attempt_no=?2
+                     AND r.status IN ('done','failed')
+                     AND julianday(r.updated_at)<julianday(?3,'unixepoch','-24 hours')
+                     AND NOT EXISTS (SELECT 1 FROM attempts a2 WHERE a2.run_id=r.id AND a2.status IN ('running','prepared'))
+                     AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.run_id=r.id AND (t.status='running' OR t.writer_check='possible')))",
+                params![id, number, timestamp],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })?;
+        if known {
+            return Ok((!finished).then_some("in_use_or_recent"));
+        }
+        // The project was deleted, and its turns and process identities with
+        // it. As for an unknown stop without an identity, only another boot
+        // proves that no process is left.
+        let other_boot =
+            !boot.is_empty() && !receipt.boot_epoch().is_empty() && receipt.boot_epoch() != boot;
+        let old = receipt.registered_at().is_ok_and(|at| {
+            now.duration_since(at)
+                .is_ok_and(|age| age > std::time::Duration::from_secs(24 * 3600))
+        });
+        Ok((!(other_boot && old)).then_some("run_missing_unproven"))
     }
 
     fn cargo_target_key_sets(
@@ -2314,6 +2452,7 @@ impl RunManager {
 #[cfg(test)]
 mod tests {
     mod admission;
+    mod build_sweep;
     use super::*;
 
     #[test]

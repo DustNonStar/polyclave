@@ -4868,3 +4868,107 @@ sleep 30 >/dev/null 2>&1 &
         .join(format!("{}-a1/target", run.id))
         .exists());
 }
+
+/// The work list's real path: the production sweep entry frees what a CLI
+/// started through `spawn_supervised` built, and nothing beside it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_cache_sweep_frees_what_a_finished_attempt_built() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, manager, request) = repository();
+    let root = polyclave_os::canonical_real_path(tmp.path()).unwrap();
+    let state = root.join("state");
+    let real_cli = root.join("real-cli");
+    std::fs::write(
+        &real_cli,
+        r#"#!/bin/sh
+cat >/dev/null
+mkdir -p "$CARGO_TARGET_DIR/debug/deps/nested" || exit 3
+echo built > "$CARGO_TARGET_DIR/debug/deps/nested/artifact"
+echo sealed > "$CARGO_TARGET_DIR/debug/deps/nested/sealed"
+chmod 400 "$CARGO_TARGET_DIR/debug/deps/nested/sealed"
+chmod 500 "$CARGO_TARGET_DIR/debug/deps/nested"
+sleep 30 >/dev/null 2>&1 &
+"#,
+    )
+    .unwrap();
+    let wrapper = root.join("fake-codex");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_cli.display()),
+    )
+    .unwrap();
+    for path in [&real_cli, &wrapper] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let codex_home = root.join("user-codex");
+    std::fs::create_dir(&codex_home).unwrap();
+    let runner = TurnRunner::new(
+        manager.clone(),
+        &state,
+        "attempt-sweep".into(),
+        RunnerConfig {
+            supervisor: env!("CARGO_BIN_EXE_polyclave-fake-agent").into(),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: wrapper,
+            claude: "unavailable".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_codex_user_home(codex_home);
+    let (admitted, _) = manager.accept(request).unwrap();
+    let job = runner
+        .schedule(&admitted.id, TurnMode::Start, "build".into())
+        .unwrap();
+    let run = finished(job).await;
+
+    let leaf = format!("{}-a1", run.id);
+    let build = state.join("attempt-build").join(&leaf);
+    let nested = build.join("target/debug/deps/nested");
+    assert!(nested.join("artifact").is_file(), "{run:?}");
+    let worktree = state.join("worktrees").join(&leaf);
+    let unregistered = worktree.join("target");
+    let sibling = state.join("attempt-build/sibling");
+    for path in [&unregistered, &sibling] {
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("only-copy"), "keep").unwrap();
+    }
+
+    // Recent: the pass keeps it.
+    let id = run.id.clone();
+    manager
+        .store
+        .write(move |db| {
+            db.execute("UPDATE runs SET status='failed' WHERE id=?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
+    runner.sweep_build_caches();
+    assert!(nested.join("artifact").is_file());
+
+    let id = run.id.clone();
+    manager
+        .store
+        .write(move |db| {
+            db.execute("UPDATE runs SET updated_at='2001-01-01' WHERE id=?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
+    runner.sweep_build_caches();
+
+    assert!(!build.exists());
+    for entry in std::fs::read_dir(state.join("cache-owners")).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        assert!(
+            !name.contains(".whole.") && !name.contains(".reclaim"),
+            "{name}"
+        );
+    }
+    assert!(worktree.join(".git").exists());
+    for path in [unregistered, sibling] {
+        assert_eq!(std::fs::read(path.join("only-copy")).unwrap(), b"keep");
+    }
+}

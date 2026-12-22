@@ -1,0 +1,373 @@
+use super::*;
+use crate::worktree::prepare_attempt_build;
+use std::{
+    fs,
+    time::{Duration, SystemTime},
+};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    state: PathBuf,
+    store: Store,
+    runs: RunManager,
+}
+
+fn fixture() -> Fixture {
+    let (dir, store, runs) = test_manager();
+    Fixture {
+        state: canonical_real_path(dir.path()).unwrap(),
+        _dir: dir,
+        store,
+        runs,
+    }
+}
+
+fn sql(f: &Fixture, statement: &str) {
+    let statement = statement.to_owned();
+    f.store
+        .write(move |db| {
+            db.execute_batch(&statement)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+impl Fixture {
+    fn worktree(&self, id: &str) -> PathBuf {
+        self.state.join("worktrees").join(format!("{id}-a1"))
+    }
+
+    fn root(&self, id: &str) -> PathBuf {
+        self.state.join("attempt-build").join(format!("{id}-a1"))
+    }
+
+    fn prepare(&self, id: &str) -> std::io::Result<()> {
+        prepare_attempt_build(&self.state, &self.worktree(id), id, 1, "boot")
+    }
+
+    /// A Run finished long ago, with a registered build directory and output.
+    fn built(&self, id: &str) -> PathBuf {
+        seed_run(&self.store, id, "done", None);
+        sql(
+            self,
+            &format!("UPDATE runs SET updated_at='2001-01-01' WHERE id='{id}'"),
+        );
+        self.prepare(id).unwrap();
+        let target = self.root(id).join("target");
+        fs::write(target.join("artifact"), vec![7u8; 8192]).unwrap();
+        target
+    }
+
+    fn sweep(&self) -> BuildDirSweep {
+        self.sweep_at(SystemTime::now(), "boot")
+    }
+
+    fn sweep_at(&self, now: SystemTime, boot: &str) -> BuildDirSweep {
+        self.runs
+            .sweep_attempt_builds(now, boot, None, || {})
+            .unwrap()
+    }
+
+    fn registry(&self, suffix: &str) -> Vec<PathBuf> {
+        let mut found: Vec<_> = fs::read_dir(self.state.join("cache-owners"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(suffix))
+            .collect();
+        found.sort();
+        found
+    }
+}
+
+fn kept(sweep: &BuildDirSweep) -> Vec<(&str, usize)> {
+    sweep.kept.iter().map(|(k, v)| (*k, *v)).collect()
+}
+
+#[test]
+fn a_young_or_unfinished_run_and_a_possible_writer_keep_the_directory() {
+    let f = fixture();
+    let target = f.built("r1");
+    for (change, restore) in [
+        (
+            "UPDATE runs SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-23 hours')",
+            "UPDATE runs SET updated_at='2001-01-01'",
+        ),
+        (
+            "UPDATE runs SET status='needs_review'",
+            "UPDATE runs SET status='done'",
+        ),
+        (
+            "UPDATE attempts SET status='prepared'",
+            "UPDATE attempts SET status='failed'",
+        ),
+        (
+            "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+             SELECT 'r1','r1',id,'start','running','prepared','h','boot','x','now' FROM attempts",
+            "UPDATE turns SET status='interrupted',writer_check='excluded'",
+        ),
+        (
+            "UPDATE turns SET writer_check='possible'",
+            "UPDATE turns SET writer_check='excluded'",
+        ),
+    ] {
+        sql(&f, change);
+        let sweep = f.sweep();
+        assert_eq!(kept(&sweep), [("in_use_or_recent", 1)], "{change}");
+        assert_eq!((sweep.eligible, sweep.removed), (0, 0), "{change}");
+        assert!(target.join("artifact").exists(), "{change}");
+        sql(&f, restore);
+    }
+
+    let jobs = Mutex::new(crate::runner::Active::from([(
+        "r1".to_owned(),
+        Arc::new(AtomicBool::new(false)),
+    )]));
+    let live = f
+        .runs
+        .sweep_attempt_builds(SystemTime::now(), "boot", Some(&jobs), || {})
+        .unwrap();
+    assert_eq!(kept(&live), [("live", 1)]);
+    let busy = f.runs.with_project_delete(|| Ok(f.sweep())).unwrap();
+    assert_eq!(kept(&busy), [("busy", 1)]);
+    assert!(target.join("artifact").exists());
+
+    // Windows refuses a plain delete of a read-only file.
+    let mut sealed = fs::metadata(target.join("artifact")).unwrap().permissions();
+    sealed.set_readonly(true);
+    fs::set_permissions(target.join("artifact"), sealed).unwrap();
+
+    let sweep = f.sweep();
+    assert_eq!((sweep.eligible, sweep.removed), (1, 1), "{sweep:?}");
+    assert!(sweep.bytes >= 8192, "{sweep:?}");
+    assert!(!f.root("r1").exists());
+    assert!(f.registry(".json").is_empty());
+    assert_eq!(f.sweep(), BuildDirSweep::default());
+}
+
+#[test]
+fn a_replaced_directory_and_an_unknown_entry_are_kept() {
+    let f = fixture();
+    f.built("r1");
+    f.built("r2");
+    fs::rename(f.root("r1"), f.state.join("original")).unwrap();
+    fs::create_dir(f.root("r1")).unwrap();
+    fs::write(f.root("r1").join("only-copy"), "keep").unwrap();
+    fs::write(f.root("r2").join("notes"), "keep").unwrap();
+    let unregistered = f.state.join("attempt-build/unregistered");
+    fs::create_dir(&unregistered).unwrap();
+    fs::write(unregistered.join("only-copy"), "keep").unwrap();
+
+    let sweep = f.sweep();
+    assert_eq!(kept(&sweep), [("replaced", 1), ("unknown_entry", 1)]);
+    assert_eq!((sweep.eligible, sweep.removed, sweep.bytes), (0, 0, 0));
+    for path in [
+        f.root("r1").join("only-copy"),
+        f.root("r2").join("notes"),
+        f.root("r2").join("target/artifact"),
+        f.state.join("original/target/artifact"),
+        unregistered.join("only-copy"),
+    ] {
+        assert!(path.exists(), "{}", path.display());
+    }
+}
+
+#[test]
+fn an_edited_receipt_is_kept_and_counted() {
+    let f = fixture();
+    let target = f.built("r1");
+    let record = f.registry(".whole.json").remove(0);
+    let text = fs::read_to_string(&record)
+        .unwrap()
+        .replace("\"r1\"", "\"r2\"");
+    fs::write(&record, text).unwrap();
+    assert_eq!(kept(&f.sweep()), [("invalid_receipt", 1)]);
+    assert!(target.join("artifact").exists());
+}
+
+/// Cargo and build scripts leave read-only entries, and may leave links.
+#[cfg(unix)]
+#[test]
+fn read_only_entries_are_removed_and_nothing_outside_is_touched() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    let f = fixture();
+    let target = f.built("r1");
+    let outside = f.state.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), vec![1u8; 1 << 16]).unwrap();
+    let mode =
+        |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    mode(&outside.join("file"), 0o400);
+    mode(&outside, 0o500);
+
+    let locked = target.join("locked/deeper");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("sealed"), vec![2u8; 4096]).unwrap();
+    fs::hard_link(locked.join("sealed"), target.join("second-name")).unwrap();
+    fs::hard_link(outside.join("file"), target.join("shared")).unwrap();
+    symlink(&outside, target.join("dir-link")).unwrap();
+    symlink(outside.join("file"), target.join("file-link")).unwrap();
+    mode(&locked.join("sealed"), 0o400);
+    mode(&locked, 0o500);
+    mode(&target.join("locked"), 0o000);
+
+    // Allocated blocks of the two files whose last name is inside the tree. The
+    // file also linked from outside frees nothing.
+    let own = fs::metadata(target.join("artifact")).unwrap().blocks()
+        + fs::metadata(target.join("second-name")).unwrap().blocks();
+    let sweep = f.sweep();
+    assert_eq!((sweep.removed, kept(&sweep)), (1, Vec::new()));
+    assert!(
+        sweep.bytes >= own * 512 && sweep.bytes < own * 512 + (1 << 16),
+        "{sweep:?} {own}"
+    );
+    assert!(!f.root("r1").exists());
+    assert_eq!(fs::read(outside.join("file")).unwrap().len(), 1 << 16);
+    assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o500);
+    assert_eq!(
+        fs::metadata(outside.join("file")).unwrap().mode() & 0o777,
+        0o400
+    );
+    mode(&outside, 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_build_directory_is_kept() {
+    let f = fixture();
+    f.built("r1");
+    fs::rename(f.root("r1"), f.state.join("original")).unwrap();
+    std::os::unix::fs::symlink(f.state.join("original"), f.root("r1")).unwrap();
+    assert_eq!(kept(&f.sweep()), [("replaced", 1)]);
+    assert!(f.root("r1").is_symlink());
+    assert!(f.state.join("original/target/artifact").exists());
+}
+
+#[test]
+fn a_later_turn_during_and_after_a_removal_gets_a_fresh_directory() {
+    let f = fixture();
+    let target = f.built("r1");
+    let sweep = f
+        .runs
+        .sweep_attempt_builds(SystemTime::now(), "boot", None, || {
+            // Claimed and not yet deleted: the launch must not have to wait.
+            f.prepare("r1").unwrap();
+            fs::write(target.join("fresh"), "new").unwrap();
+        })
+        .unwrap();
+    assert_eq!((sweep.eligible, sweep.removed), (1, 1), "{sweep:?}");
+    assert!(target.join("fresh").exists());
+    assert!(!target.join("artifact").exists());
+    assert_eq!(f.registry(".whole.json").len(), 1);
+    assert!(f.registry(".reclaim.json").is_empty());
+
+    assert_eq!(f.sweep().removed, 1);
+    f.prepare("r1").unwrap();
+    assert!(target.is_dir());
+}
+
+/// Each state a stopped pass can leave behind, seen by a new daemon.
+#[test]
+fn a_restart_finishes_an_interrupted_removal() {
+    // The receipt still has its live name in the first case only.
+    for stopped in [
+        "between_renames",
+        "after_claim",
+        "mid_deletion",
+        "before_receipt",
+    ] {
+        let f = fixture();
+        f.built("r1");
+        let record = f.registry(".whole.json").remove(0);
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.runs
+                .sweep_attempt_builds(SystemTime::now(), "boot", None, || panic!("stop"))
+        }));
+        assert!(interrupted.is_err());
+        let claim = f.registry(".reclaim.json").remove(0);
+        let quarantine = claim.with_extension("");
+        match stopped {
+            "between_renames" => fs::rename(&claim, &record).unwrap(),
+            "mid_deletion" => fs::remove_file(quarantine.join("target/artifact")).unwrap(),
+            "before_receipt" => fs::remove_dir_all(&quarantine).unwrap(),
+            _ => {}
+        }
+        let runs = RunManager::new(
+            f.store.clone(),
+            Arc::new(MirrorManager::new(&f.state).unwrap()),
+        );
+        let sweep = runs
+            .sweep_attempt_builds(SystemTime::now(), "boot", None, || {})
+            .unwrap();
+        assert_eq!((sweep.eligible, sweep.removed), (1, 1), "{stopped}");
+        assert!(!quarantine.exists(), "{stopped}");
+        assert!(f.registry(".json").is_empty(), "{stopped}");
+        f.prepare("r1").unwrap();
+    }
+}
+
+#[test]
+fn a_launch_after_a_stop_between_the_renames_completes_the_claim() {
+    let f = fixture();
+    let target = f.built("r1");
+    let record = f.registry(".whole.json").remove(0);
+    let stop = || {
+        let claim = f.registry(".reclaim.json").remove(0);
+        fs::rename(claim, &record).unwrap();
+        f.prepare("r1").unwrap();
+    };
+    let sweep = f
+        .runs
+        .sweep_attempt_builds(SystemTime::now(), "boot", None, stop)
+        .unwrap();
+    assert_eq!(sweep.removed, 1, "{sweep:?}");
+    assert!(target.is_dir() && !target.join("artifact").exists());
+    assert_eq!(f.registry(".json"), [record]);
+}
+
+/// A claimed directory that cannot be deleted is reported and blocks nothing.
+#[test]
+fn a_failed_removal_is_counted_and_does_not_block_a_launch() {
+    let f = fixture();
+    let target = f.built("r1");
+    let sweep = f
+        .runs
+        .sweep_attempt_builds(SystemTime::now(), "boot", None, || {
+            let quarantine = f.registry(".reclaim").remove(0);
+            fs::rename(&quarantine, f.state.join("original")).unwrap();
+            fs::write(&quarantine, "not the claimed directory").unwrap();
+        })
+        .unwrap();
+    assert_eq!((sweep.eligible, sweep.removed), (1, 0), "{sweep:?}");
+    assert_eq!(kept(&sweep), [("removal_failed", 1)]);
+    assert!(f.state.join("original/target/artifact").exists());
+    f.prepare("r1").unwrap();
+    assert!(target.is_dir());
+}
+
+#[test]
+fn a_deleted_run_is_reclaimed_only_after_another_boot() {
+    let f = fixture();
+    let target = f.built("r1");
+    sql(&f, "DELETE FROM attempts; DELETE FROM runs");
+    let later = SystemTime::now() + Duration::from_secs(25 * 3600);
+    for (now, boot) in [
+        (later, "boot"),
+        (later, ""),
+        (SystemTime::now(), "next-boot"),
+    ] {
+        assert_eq!(kept(&f.sweep_at(now, boot)), [("run_missing_unproven", 1)]);
+        assert!(target.join("artifact").exists());
+    }
+    assert_eq!(f.sweep_at(later, "next-boot").removed, 1);
+    assert!(!f.root("r1").exists());
+}
+
+#[test]
+fn a_pass_that_cannot_run_is_an_error() {
+    let f = fixture();
+    let runner = crate::runner::TurnRunner::for_sweep_test(f.runs.clone(), f.state.clone());
+    fs::create_dir_all(f.state.join("worktrees")).unwrap();
+    assert!(runner.run_build_cache_sweep().is_ok());
+    fs::write(f.state.join("cache-owners"), "not a directory").unwrap();
+    assert!(runner.run_build_cache_sweep().is_err());
+}

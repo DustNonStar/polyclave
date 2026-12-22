@@ -184,6 +184,55 @@ struct WholeDirectoryOwner {
     attempt_no: u32,
     path: PathBuf,
     directory_id: String,
+    /// Boot of the latest launch that was given this directory.
+    boot_epoch: String,
+}
+
+/// A receipt for a registered directory, and one for a directory the sweep has
+/// moved into the registry and still has to delete.
+const RECEIPT: &str = ".whole.json";
+const CLAIM: &str = ".reclaim.json";
+
+/// [`directory_id`], with the macOS device number, which can change across a
+/// restart, replaced by the volume UUID.
+fn whole_directory_id(path: &Path) -> std::io::Result<String> {
+    let id = directory_id(path)?;
+    #[cfg(target_os = "macos")]
+    let id = match id.split_once(':') {
+        Some((_, rest)) => format!("{}:{rest}", polyclave_os::volume_uuid(path)?),
+        None => return Err(std::io::Error::other("cache identity unavailable")),
+    };
+    Ok(id)
+}
+
+fn missing(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// The claim receipt for one directory instance, so that a fresh registration
+/// of the same path never collides with a deletion still in progress. The
+/// claimed directory has the same name without `.json`.
+fn claim_record(record: &Path, directory_id: &str) -> PathBuf {
+    let name = record.file_name().unwrap_or_default().to_string_lossy();
+    let stem = name.strip_suffix(RECEIPT).unwrap_or(&name);
+    let tag = format!("{:x}", Sha256::digest(directory_id.as_bytes()));
+    record.with_file_name(format!("{stem}.{}{CLAIM}", &tag[..16]))
+}
+
+/// Nothing is at the registered path: finish a claim that stopped between its
+/// two renames, or drop a receipt for nothing. The caller holds the Run's
+/// reservation or the lock that grants it.
+fn retire_receipt(record: &Path, proof: &WholeDirectoryOwner) -> std::io::Result<()> {
+    let claim = claim_record(record, &proof.directory_id);
+    if missing(&claim.with_extension(""))? {
+        std::fs::remove_file(record)
+    } else {
+        std::fs::rename(record, claim)
+    }
 }
 
 fn private_dir_if_missing(path: &Path) -> std::io::Result<()> {
@@ -201,6 +250,7 @@ pub(crate) fn prepare_attempt_build(
     worktree: &Path,
     run_id: &str,
     attempt_no: u32,
+    boot_epoch: &str,
 ) -> std::io::Result<()> {
     let refused = std::io::Error::other;
     let target = polyclave_adapters::attempt_build_target(state, worktree)
@@ -212,52 +262,182 @@ pub(crate) fn prepare_attempt_build(
     private_dir_if_missing(&state.join("cache-owners"))?;
     let (path, record) = cache_record(state, root)?;
     let record = record.with_extension("whole.json");
-    match std::fs::read(&record) {
+    let register = || {
+        register_whole_directory(
+            &record,
+            &WholeDirectoryOwner {
+                kind: WholeKind::WholeDirectory,
+                run_id: run_id.to_owned(),
+                attempt_no,
+                path: path.clone(),
+                directory_id: whole_directory_id(&path)?,
+                boot_epoch: boot_epoch.to_owned(),
+            },
+        )
+    };
+    let registered = match std::fs::read(&record) {
         Ok(bytes) => {
             let proof: WholeDirectoryOwner = serde_json::from_slice(&bytes)?;
             if proof.kind != WholeKind::WholeDirectory
                 || proof.run_id != run_id
                 || proof.attempt_no != attempt_no
                 || proof.path != path
-                || proof.directory_id != directory_id(&path)?
             {
+                return Err(refused("build directory receipt does not match"));
+            }
+            if missing(&path)? {
+                // Swept, or removed by hand. Nothing here can be adopted.
+                retire_receipt(&record, &proof)?;
+                false
+            } else if proof.directory_id != whole_directory_id(&path)? {
                 return Err(refused("registered build directory was replaced"));
+            } else {
+                true
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // A crash before registration can leave an empty directory.
-            // `remove_dir` cannot remove anything that has content.
-            let _ = std::fs::remove_dir(&path);
-            create_private_dir(&path)?;
-            if let Err(e) = register_whole_directory(&record, &path, run_id, attempt_no) {
-                let _ = std::fs::remove_dir(&path);
-                return Err(e);
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
+    };
+    if registered {
+        register()?;
+    } else {
+        // A crash before registration can leave an empty directory.
+        // `remove_dir` cannot remove anything that has content.
+        let _ = std::fs::remove_dir(&path);
+        create_private_dir(&path)?;
+        if let Err(e) = register() {
+            let _ = std::fs::remove_dir(&path);
+            return Err(e);
+        }
     }
     // Recreated when `cargo clean` removed it.
     private_dir_if_missing(&target)
 }
 
-fn register_whole_directory(
-    record: &Path,
-    path: &Path,
-    run_id: &str,
-    attempt_no: u32,
-) -> std::io::Result<()> {
-    let proof = WholeDirectoryOwner {
-        kind: WholeKind::WholeDirectory,
-        run_id: run_id.to_owned(),
-        attempt_no,
-        path: path.to_owned(),
-        directory_id: directory_id(path)?,
-    };
+fn register_whole_directory(record: &Path, proof: &WholeDirectoryOwner) -> std::io::Result<()> {
     // Rename, so a crash cannot leave a truncated receipt.
     let staged = record.with_extension("tmp");
     let _ = std::fs::remove_file(&staged);
-    polyclave_os::write_private_file(&staged, &serde_json::to_vec(&proof)?)?;
+    polyclave_os::write_private_file(&staged, &serde_json::to_vec(proof)?)?;
     std::fs::rename(&staged, record)
+}
+
+/// One whole-directory receipt, registered ([`BuildReceipt::registered`]) or
+/// claimed ([`BuildReceipt::claimed`]). The registry is listed, not the Run
+/// rows, so that the receipts of deleted projects are found too.
+pub(crate) struct BuildReceipt {
+    record: PathBuf,
+    proof: WholeDirectoryOwner,
+}
+
+impl BuildReceipt {
+    pub(crate) fn registered(state: &Path) -> std::io::Result<(Vec<Self>, usize)> {
+        Self::list(state, RECEIPT)
+    }
+
+    pub(crate) fn claimed(state: &Path) -> std::io::Result<(Vec<Self>, usize)> {
+        Self::list(state, CLAIM)
+    }
+
+    /// The receipts with `suffix`, and how many of them cannot be trusted.
+    fn list(state: &Path, suffix: &str) -> std::io::Result<(Vec<Self>, usize)> {
+        let registry = state.join("cache-owners");
+        if missing(&registry)? {
+            return Ok((Vec::new(), 0));
+        }
+        directory_id(&registry)?;
+        let builds = canonical_real_path(state)?.join("attempt-build");
+        let (mut receipts, mut invalid) = (Vec::new(), 0);
+        for entry in std::fs::read_dir(&registry)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| name.ends_with(suffix)) else {
+                continue;
+            };
+            let proof = entry
+                .file_type()
+                .ok()
+                .filter(|kind| kind.is_file())
+                .and_then(|_| std::fs::read(entry.path()).ok())
+                .and_then(|bytes| serde_json::from_slice::<WholeDirectoryOwner>(&bytes).ok())
+                .filter(|proof| {
+                    let leaf = format!("{}-a{}", proof.run_id, proof.attempt_no);
+                    let hash = Sha256::digest(proof.path.as_os_str().as_encoded_bytes());
+                    proof.run_id.bytes().all(|c| c.is_ascii_alphanumeric())
+                        && proof.path == builds.join(leaf)
+                        && name.starts_with(&format!("{hash:x}."))
+                });
+            match proof {
+                Some(proof) => receipts.push(Self {
+                    record: entry.path(),
+                    proof,
+                }),
+                None => invalid += 1,
+            }
+        }
+        Ok((receipts, invalid))
+    }
+
+    pub(crate) fn run_id(&self) -> &str {
+        &self.proof.run_id
+    }
+
+    pub(crate) fn attempt_no(&self) -> u32 {
+        self.proof.attempt_no
+    }
+
+    pub(crate) fn boot_epoch(&self) -> &str {
+        &self.proof.boot_epoch
+    }
+
+    /// When the latest launch registered the directory.
+    pub(crate) fn registered_at(&self) -> std::io::Result<std::time::SystemTime> {
+        std::fs::metadata(&self.record)?.modified()
+    }
+
+    /// Whether nothing is at the registered path, retiring the receipt if so.
+    /// Only under the scheduling locks.
+    pub(crate) fn retire_if_gone(&self) -> std::io::Result<bool> {
+        let gone = missing(&self.proof.path)?;
+        if gone {
+            retire_receipt(&self.record, &self.proof)?;
+        }
+        Ok(gone)
+    }
+
+    /// Quarantines the directory, then its receipt. Only under the scheduling
+    /// locks, and only when no writer may remain. A refusal names why.
+    pub(crate) fn claim(&self) -> Result<(), &'static str> {
+        let path = &self.proof.path;
+        let real_parent = path.parent().is_some_and(|p| directory_id(p).is_ok());
+        if !real_parent || !whole_directory_id(path).is_ok_and(|id| id == self.proof.directory_id) {
+            return Err("replaced");
+        }
+        // The Worker can write only below `target`, so anything beside it is
+        // not this Attempt's build output.
+        for entry in std::fs::read_dir(path).map_err(|_| "unreadable")? {
+            if entry.map_err(|_| "unreadable")?.file_name() != "target" {
+                return Err("unknown_entry");
+            }
+        }
+        let claim = claim_record(&self.record, &self.proof.directory_id);
+        std::fs::rename(path, claim.with_extension("")).map_err(|_| "claim_failed")?;
+        // A stop from here on is finished by `retire_receipt`.
+        std::fs::rename(&self.record, claim).map_err(|_| "claim_failed")
+    }
+
+    /// Deletes a claimed directory; the receipt goes last. Needs no lock: no
+    /// launch uses either name.
+    pub(crate) fn remove(&self, freed: &mut u64) -> std::io::Result<()> {
+        let quarantine = self.record.with_extension("");
+        if !missing(&quarantine)? {
+            if whole_directory_id(&quarantine)? != self.proof.directory_id {
+                return Err(std::io::Error::other("cache ownership changed"));
+            }
+            polyclave_os::remove_tree(&quarantine, freed)?;
+        }
+        std::fs::remove_file(&self.record)
+    }
 }
 
 impl CacheOwner {
@@ -362,21 +542,21 @@ mod cache_sweep_tests {
         let (_dir, state, first) = build_fixture();
         let second = state.join("worktrees/r1-a2");
         fs::create_dir(&second).unwrap();
-        prepare_attempt_build(&state, &first, "r1", 1).unwrap();
+        prepare_attempt_build(&state, &first, "r1", 1, "boot").unwrap();
         let target = build_target(&state, &first);
         fs::write(target.join("artifact"), b"built").unwrap();
 
-        prepare_attempt_build(&state, &first, "r1", 1).unwrap();
+        prepare_attempt_build(&state, &first, "r1", 1, "boot").unwrap();
         assert_eq!(fs::read(target.join("artifact")).unwrap(), b"built");
 
-        prepare_attempt_build(&state, &second, "r1", 2).unwrap();
+        prepare_attempt_build(&state, &second, "r1", 2, "boot").unwrap();
         let other = build_target(&state, &second);
         assert_ne!(target, other);
         assert!(!other.join("artifact").exists());
 
         // `cargo clean` removes the whole target directory.
         fs::remove_dir_all(&target).unwrap();
-        prepare_attempt_build(&state, &first, "r1", 1).unwrap();
+        prepare_attempt_build(&state, &first, "r1", 1, "boot").unwrap();
         assert!(target.is_dir());
     }
 
@@ -387,20 +567,20 @@ mod cache_sweep_tests {
         let root = target.parent().unwrap().to_path_buf();
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("only-copy"), b"keep").unwrap();
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 1).is_err());
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
         assert_eq!(fs::read(root.join("only-copy")).unwrap(), b"keep");
         assert!(!target.exists());
 
         // An empty leftover of an interrupted creation does not wedge the Attempt.
         fs::remove_file(root.join("only-copy")).unwrap();
-        prepare_attempt_build(&state, &worktree, "r1", 1).unwrap();
+        prepare_attempt_build(&state, &worktree, "r1", 1, "boot").unwrap();
 
         // The receipt names one Attempt.
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 2).is_err());
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 2, "boot").is_err());
 
         fs::rename(&root, state.join("original")).unwrap();
         fs::create_dir(&root).unwrap();
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 1).is_err());
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
         assert!(!target.exists());
     }
 
@@ -408,11 +588,11 @@ mod cache_sweep_tests {
     #[test]
     fn a_link_in_place_of_the_build_directory_is_refused() {
         let (_dir, state, worktree) = build_fixture();
-        prepare_attempt_build(&state, &worktree, "r1", 1).unwrap();
+        prepare_attempt_build(&state, &worktree, "r1", 1, "boot").unwrap();
         let target = build_target(&state, &worktree);
         fs::remove_dir(&target).unwrap();
         std::os::unix::fs::symlink(&worktree, &target).unwrap();
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 1).is_err());
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
         assert!(target.is_symlink());
     }
 
@@ -420,14 +600,14 @@ mod cache_sweep_tests {
     fn a_failed_registration_leaves_no_directory() {
         let (_dir, state, worktree) = build_fixture();
         fs::write(state.join("cache-owners"), b"not a directory").unwrap();
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 1).is_err());
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
         assert!(!build_target(&state, &worktree).exists());
     }
 
     #[test]
     fn the_exact_content_sweep_never_claims_a_whole_directory_receipt() {
         let (_dir, state, worktree) = build_fixture();
-        prepare_attempt_build(&state, &worktree, "r1", 1).unwrap();
+        prepare_attempt_build(&state, &worktree, "r1", 1, "boot").unwrap();
         let target = build_target(&state, &worktree);
         let root = target.parent().unwrap();
         for path in [root, &target] {

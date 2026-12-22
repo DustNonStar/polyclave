@@ -1,4 +1,6 @@
-use crate::runs::{change, load_attempt, load_run, reservation, Result, RunManager, RunWork};
+use crate::runs::{
+    change, load_attempt, load_run, reservation, CacheSweep, Result, RunManager, RunWork,
+};
 use polyclave_adapters::output::{
     contains_secret, diagnostic, launch_secrets, redact_complete, Redactor,
 };
@@ -184,27 +186,50 @@ impl TurnRunner {
             stall_config: Arc::new(crate::stall::StallWatchConfig::default),
         }
     }
+    /// The daemon's hourly entry. A failed pass is logged as failed.
     pub fn sweep_build_caches(&self) {
         let start = Instant::now();
-        let result = self
+        match self.run_build_cache_sweep() {
+            Ok(sweep) => eprintln!(
+                "build cache sweep complete: duration_ms={} worktrees={} bytes={} build_dirs_eligible={} build_dirs_removed={} build_dir_bytes={} build_dirs_kept={:?}",
+                start.elapsed().as_millis(),
+                sweep.worktrees,
+                sweep.worktree_bytes,
+                sweep.build_dirs.eligible,
+                sweep.build_dirs.removed,
+                sweep.build_dirs.bytes,
+                sweep.build_dirs.kept,
+            ),
+            Err(err) => eprintln!(
+                "build cache sweep failed: duration_ms={} error={err}",
+                start.elapsed().as_millis()
+            ),
+        }
+    }
+
+    /// One pass over the exact-content caches and the Attempt build
+    /// directories, returning what it achieved.
+    pub fn run_build_cache_sweep(&self) -> Result<CacheSweep> {
+        let ids = self
             .active
             .lock()
-            .map_err(|_| Error::Closed)
-            .and_then(|active| {
-                let ids = active.keys().cloned().collect::<Vec<_>>();
-                drop(active);
-                self.runs.sweep_build_caches_excluding(&ids, &self.active)
-            });
-        let (count, bytes) = result.unwrap_or_else(|err| {
-            eprintln!("build cache sweep failed: {err}");
-            (0, 0)
-        });
-        eprintln!(
-            "build cache sweep complete: duration_ms={} worktrees={} bytes={}",
-            start.elapsed().as_millis(),
-            count,
-            bytes
-        );
+            .map_err(|_| Error::Closed)?
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let (worktrees, worktree_bytes) =
+            self.runs.sweep_build_caches_excluding(&ids, &self.active)?;
+        let build_dirs = self.runs.sweep_attempt_builds(
+            std::time::SystemTime::now(),
+            &self.boot,
+            Some(&self.active),
+            || {},
+        )?;
+        Ok(CacheSweep {
+            worktrees,
+            worktree_bytes,
+            build_dirs,
+        })
     }
     pub fn new(
         runs: RunManager,
@@ -735,6 +760,7 @@ impl TurnRunner {
                 &work.workspace.cwd,
                 &work.run.id,
                 work.attempt.attempt_no,
+                &self.boot,
             ) {
                 return Exit::error(format!("Attempt build directory unavailable: {err}"));
             }

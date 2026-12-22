@@ -15,6 +15,10 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 pub mod private_fs;
+mod tree;
+pub use tree::remove_tree;
+#[cfg(target_os = "macos")]
+pub use tree::volume_uuid;
 
 #[cfg(unix)]
 pub mod unix {
