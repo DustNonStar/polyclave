@@ -70,13 +70,43 @@ Paths: `crates/polyclave-hub/src/notify.rs`, `crates/polyclave-store/`, `bins/po
 
 **D2 · `fix(gate): fail a named test check that ran nothing`** The filtered protocol test at `pr_gate.rs` and in `check.yml` must fail when zero tests match. This is a potential risk. No occurrence is on record. Store the parsed counts with the check. Empty targets in a workspace run stay valid.
 
-## Jobs E, F, G
+## Job E · remove the weekly suggestion job
 
-- **E · `refactor: remove the weekly suggestion job`** Approved by the user. First list callers, API, settings and stored rows. Keep old databases readable.
-- **F1 · `feat(core): prove a finished worktree is recoverable`**, **F2 · `feat(core): remove recoverable worktrees after their retention`** Follow the D13 periods. Uncommitted or unproven work is kept.
-- **G · `feat(storage): enforce a user-set disk limit`** Trial of D13's limit and reservation. Details follow after F.
+One Run, commit `refactor: remove the weekly suggestion job`. The user approved the removal (D28 §7). It starts after job B, because both change `bins/polyclaved/src/hub_api/http.rs`.
 
-E, F and G get their paths and tests in this file before dispatch.
+- Remove what creates suggestions: the seven day scheduler, `distill_if_due`, `distill_local_suggestions`, the manual `POST /evolution/distill` route and its button.
+- Keep what reads stored rows. An older database may hold suggestions, and an applied one still changes the Hub prompt, so listing and rollback stay, shown only when rows exist. Applying a new one goes away together with its creation. No table is dropped and no row is deleted.
+- Keep local skills, the community draft and `redact_text`. They share the module and the settings section but are not part of the weekly job.
+- Tests in `main` that cover only the removed creation may be deleted. The commit body names each one with this line as the reason. Assertions about skills, drafts, redaction, reading and rollback stay.
+- **Real-path test:** a daemon on a database with an applied and a proposed row starts, creates no new row, lists both, and rolls back the applied one. In the browser the settings page works at 1440 and 375 px with and without rows.
+
+Paths: `bins/polyclaved/`, `crates/polyclave-hub/`, `crates/polyclave-store/`, `crates/polyclave-proto/`, `apps/polyclave-app/ui/`, `DESIGN.md`.
+
+## Job F · reclaim finished worktrees
+
+After job B, one Run with two commits.
+
+**F1 · `feat(core): prove a finished worktree is recoverable`** A check that changes nothing. A worktree is recoverable only when the Run is finished, no writer may remain, the result commit is present and complete in the host mirror or an ancestor of the target branch, and every file in the worktree is either identical to that commit or proven build output. Any other file, also an ignored one, any difference and any read error mean unproven, with the reason. Links are compared as links and never followed.
+
+**F2 · `feat(core): remove recoverable worktrees after their retention`** The D13 periods: 24 hours after the proof for a finished Ticket, 7 days for failed, interrupted and cancelled work. The hourly maintenance pass removes with the same quarantine, identity check and restart rules as job A, writes its own maintenance row, and checks the proof again right before the move. The database rows, the mirror and the logs stay.
+
+- **Existing worktrees are not touched.** Only Attempts created after this version are eligible. The others are counted and listed as "needs approval". The user decides about that list separately, as with the caches.
+- Resume, revision, review and project deletion must keep working after a removal, or keep the worktree. Name each reader of `worktree_path`.
+- **Real-path test:** a finished Attempt made through `spawn_supervised` is removed after its period, and its result checks out again from the mirror in a clean folder. An untracked file, an uncommitted change, a missing mirror commit, a possible writer, a younger Run and an older Attempt each keep the worktree.
+
+Paths: `crates/polyclave-core/`, `crates/polyclave-store/`, `crates/polyclave-os/`, `bins/polyclaved/`.
+
+## Job G · disk limit, trial
+
+After job F, one Run, commit `feat(storage): enforce a user-set disk limit`. The smallest useful part of D13.
+
+- One optional setting, the total for managed worktrees, build directories and caches. Unset means today's behavior.
+- The maintenance pass measures allocated bytes. Hard links count once, a failed measurement is unknown and never zero.
+- Over the limit, finished build directories may go before 24 hours, oldest first, down to a trial 90 % of the limit. Worktrees keep their periods. Then new dispatches are refused with the numbers and the reason, next to the existing free space check. Running work, stop, review and cleanup go on.
+- Only an API and a daemon setting now. The storage page stays deferred.
+- **Real-path test:** a low limit triggers the production sweep, frees real bytes and lets the next dispatch through. With only protected data left the dispatch is refused.
+
+Paths: `crates/polyclave-core/`, `crates/polyclave-store/`, `crates/polyclave-proto/`, `bins/polyclaved/`, `apps/polyclave-app/ui/src/generated/`.
 
 ## Historical caches
 
