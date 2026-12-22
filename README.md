@@ -43,7 +43,7 @@ Polyclave 作为外部控制与核证层，接入你现有的电脑、编辑器�
 - **跨厂商交叉验证与精确 SHA 合并**：前置检查（Preflight）、一次性只读 Review worktree 全区间审查、可配置审查模式（`Off` / `DailyHeterogeneous` / `TokenSaverBlind` / `MilestoneCrossReview`）、三层证据隔离（R1 交付 / 同 SHA CI / 人类判断），以及绑定 `expectedHeadOid` 的人工合并锁和全局 Pause 一键撤回 Auto-Merge。
 - **隔离重试，告别脏现场**：每次执行拥有独立 worktree 与裸暂存仓。若 Worker 取消或崩溃时可能仍有写入，该轮次标为 `cancelled`/`superseded`，下次重试从干净 base 重新开启；仅受影响的 Run 挂起，其余任务照常运行。
 - **本地优先、私网遥控与跨机 Mesh**：守护进程仅监听 `127.0.0.1`、隔离各厂商主目录、将外部 GitHub/CI 事件标记为不可信宿主观察信息；支持通过 Tailscale Serve 扫码在手机端审批并即时撤销设备，以及受 `google/agentmesh` 与衰减能力令牌启发的默认拒绝跨机 Mesh 派发。
-- **本地记忆与日志驱动演进**：基于 SQLite (WAL) + FTS5 持久化会话、账本与本地记忆检索，并在积累真实运行日志后触发工作流复盘与优化。
+- **本地记忆**：基于 SQLite (WAL) + FTS5 持久化会话、账本与本地记忆检索。
 
 ## 工作流一览
 

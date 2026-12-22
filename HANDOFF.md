@@ -121,7 +121,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
-| Stage 0: notification recovery, build cache reclaim, CI speed | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
+| Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 
 ## Current state (2026-12-22)
 
@@ -134,30 +134,30 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
 | Worker | 15 | 18 |
-| Review | 8 | 12 |
+| Review | 11 | 12 |
 | Infrastructure faults | 0 | 3 |
-| All | 23 | 30 |
+| All | 26 | 30 |
 
-- Jobs A `s0-cache-reclaim`, C `s0-notify-recovery` and D `s0-ci-speed`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
-- Job B `s0-maintenance-effect`, ticket tedcc7a1f: merged, see below.
-- Job E `s0-remove-weekly-suggestions`, ticket t3992a082: dispatched as r52942322, with a repair of two flaky timeout tests. F and G follow one after the other.
+- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery` and D `s0-ci-speed`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
+- Job E `s0-remove-weekly-suggestions`, ticket t3992a082: merged, see below. F and G follow one after the other.
 - A, B and C act on this machine only after the daemon is rebuilt and restarted.
 - t771ac49e and tedcc7a1f stay open although their work is merged. New tests had to move out of files at the 400 KB limit of the privacy scan, so the Worker patches no longer match and both the merge evidence route and a plain close refuse. Nothing was forced. This goes into the stage 0 report.
-- Flaky on macOS CI, unrelated to stage 0 code: `mcode_one_shot_reviewer_times_out_and_reaps_process_group` and `agy_one_shot_reviewer_times_out_and_cancels_stalled_child` give their fake 250 ms to start. Seen on 12-21 and in [51061587371](https://github.com/DustNonStar/polyclave/actions/runs/51061587371), green on the rerun.
+- Known UI gap, older than stage 0: the devices, mesh, notification, suggestion and skill lists in an open settings window do not redraw after an action. Close and reopen the window to see the result.
+- r475938f8 is a wasted Review Run. The lead dispatched it before the local lead branch had moved to the commit under review.
 - r13596b78 and rd5f23c2e were cancelled by the lead after about two minutes, because they ran at effort high instead of the user's medium. They count as Worker Runs and left no work.
 
 ## Recent jobs
 
-## Stage 0 job B · s0-maintenance-effect
+## Stage 0 job E · s0-remove-weekly-suggestions
 
-- a2248eb7 feat(store): keep the last result of each maintenance job
-- ca0912d4 feat(daemon): schedule by the ledger and report ineffective maintenance
-- bb144767 fix(daemon): count maintenance honestly and survive a rollback
+- 3678133b refactor: remove the weekly suggestion job
+- 86a7ecc5 test(daemon): give the stalled reviewer fakes time to start
+- 0bb614da test(ui): reopen settings to see a rolled back suggestion
 
-The build cache sweep keeps one row with its due time, start, end, eligible and done counts, freed bytes and the number of passes without effect. It runs by that row, not by process uptime. Eligible work without effect, or a failed or unfinished pass, twice in a row raises one attention item and one private notification. A pass that frees something, or a complete pass that finds nothing stuck, closes it. Values that cannot be read are NULL.
+Nothing creates or applies a suggestion any more: the seven day scheduler, the generator, `POST /evolution/distill`, `POST /evolution/suggestions/{id}/apply` and both buttons are gone, and the removed routes answer 404. Stored rows stay listed, an applied one still reaches the Hub prompt, and rollback works. Local skills, community drafts and redaction are unchanged. Two timeout tests that failed on slow macOS CI hosts give their fake 2 s instead of 250 ms to start, with every assertion kept.
+
+Hand check: settings at 1440 and 375 px, with stored rows, after a rollback and without rows, in `handcheck/s0-remove-weekly-suggestions/`. No overflow. Without rows the section shows only the skill form.
 
 ### Merge review verdict — Claude, 2026-12-22
 
-APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: rf0bc71fd, rework rfe8204d4. Independent review AGY Gemini Helium high: r56562bcf REQUEST CHANGES (among others, a new change topic would have stopped an older daemon after a rollback), then r2d4fb9cb APPROVE WITH NITS on 86fba83e. The lead found that empty build directories raised a false notice. The lead rebuilt the two unpushed commits so that one new test lives in `hub_api/tests/maintenance_attention.rs`. The test is unchanged, all other files are identical to 86fba83e. Host gate on bb144767: format, Clippy, 1510 Rust tests, protocol, TypeScript, build and 46 browser checks, 0 failed. Exact head bb144767 passed all six jobs in [51065644122](https://github.com/DustNonStar/polyclave/actions/runs/51065644122), longest 528 s, and [privacy 51065643966](https://github.com/DustNonStar/polyclave/actions/runs/51065643966). Fast-forward merge.
-
-Known limits: the item is in `/api/attention`, which the desktop shell reads, and the web page does not show it. Build directories that hold only empty files can still raise a notice after two passes.
+APPROVE. Worker Claude Sonnet 5.6 medium: r52942322. Independent review AGY Gemini Helium high: r9e604a90 APPROVE on the Worker result. The host then found that the new browser test, which the Worker could not run, expected an open settings window to redraw. The lead changed only that test. rc0541dca reviewed the change: APPROVE. The test fails when a rolled back row still offers a rollback. Host gate: format, Clippy, 1508 Rust tests, protocol, TypeScript and build passed on the Worker result, and all 47 browser checks on the final head. Exact head d999d8c2 passed all six jobs in [51075329919](https://github.com/DustNonStar/polyclave/actions/runs/51075329919), longest 504 s, and [privacy 51075329904](https://github.com/DustNonStar/polyclave/actions/runs/51075329904). [51073838100](https://github.com/DustNonStar/polyclave/actions/runs/51073838100) on the commit before failed only in that browser test. Ported onto main by cherry-pick. Only this file differs from the tested tree.

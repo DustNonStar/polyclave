@@ -43,7 +43,7 @@ Human acceptance does not establish host verification, approval to merge or inte
 - **Cross-vendor review & exact-SHA merge lock:** Automated preflight, disposable read-only review worktrees inspecting full-range diffs, configurable review modes (`Off`, `DailyHeterogeneous`, `TokenSaverBlind`, `MilestoneCrossReview`), three-tier evidence separation (R1 delivery vs. same-SHA CI vs. human judgment), `expectedHeadOid` merge locking, and instant global Pause auto-merge revocation.
 - **Isolated retries over dirty restarts:** Each execution gets its own worktree and bare staging repo. If a Worker is cancelled or crashes while writes may still be in flight, that run attempt is marked `cancelled` or `superseded` and the next retry starts fresh from a clean base; only the affected Run is held.
 - **Local-first privacy, mobile approval & cross-machine Mesh:** The daemon binds to `127.0.0.1` only, isolates vendor homes, and marks external GitHub/CI events as untrusted host observations. Supports Tailscale Serve QR pairing with instant device revocation, plus deny-by-default cross-machine Mesh dispatch using attenuated capability tokens inspired by `google/agentmesh`.
-- **Durable local memory & log-driven evolution:** SQLite (WAL) + FTS5 local memory and session ledger, with workflow review and evolution triggered once real run logs accumulate.
+- **Durable local memory:** SQLite (WAL) + FTS5 local memory and session ledger.
 
 ## Workflow Overview
 
