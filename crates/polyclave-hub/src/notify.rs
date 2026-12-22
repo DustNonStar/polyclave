@@ -21,6 +21,10 @@ pub struct NotificationMetadata {
     pub entity_id: String,
     pub title: String,
     pub attention_count: usize,
+    /// Journal sequence of the event. It stays the same when a wakeup is sent
+    /// again, so a receiver can drop repeats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<i64>,
 }
 
 impl NotificationMetadata {
@@ -39,6 +43,7 @@ impl NotificationMetadata {
             entity_id: clamp(entity_id.into(), 64),
             title: clamp(title.into(), 120),
             attention_count,
+            key: None,
         }
     }
 }
@@ -231,12 +236,13 @@ impl PrivateNotifier for HttpPrivateNotifier {
             .map_err(|_| Error::Policy)?;
             // Keep a final check of the resolved target address right before sending.
             let target = validate_private_endpoint(target.as_str())?;
-            let safe = NotificationMetadata::sanitized(
+            let mut safe = NotificationMetadata::sanitized(
                 meta.topic.clone(),
                 meta.entity_id.clone(),
                 meta.title.clone(),
                 meta.attention_count,
             );
+            safe.key = meta.key;
             let resp = self
                 .http
                 .post(target)
@@ -368,58 +374,129 @@ pub async fn test_notification_channels(
     }
 }
 
-/// Polls `change_log` after `after_seq` and sends metadata-only wakeups to all
-/// enabled private notification channels. Returns `(next_cursor, delivered_count)`.
+/// Trial values (D19), to be tuned from use. A rejected wakeup is sent again
+/// after each of these delays in turn, five sends in all over about 13 minutes,
+/// and is then recorded as failed.
+const RETRY_DELAYS_SECS: [u64; 4] = [5, 30, 120, 600];
+
+/// Sends each enabled channel the metadata-only wakeups after its stored
+/// position, which moves past a wakeup only once the provider accepts it or it
+/// is given up. Delivery may repeat. Events at or before `after_seq` are skipped
+/// for good.
+///
+/// Returns `(settled_cursor, delivered_count)`. No enabled channel has a wakeup
+/// pending at or before the cursor, so it is safe to pass back as `after_seq`.
 pub async fn dispatch_pending_notifications(
     store: &Store,
     notifier: &dyn PrivateNotifier,
     after_seq: i64,
 ) -> Result<(i64, usize)> {
-    let changes = store.changes(Some(after_seq)).map_err(|_| Error::Store)?;
-    let events = match changes {
-        Changes::ResyncRequired => {
-            let max_seq: i64 = store
-                .read(|db| {
-                    db.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
-                        r.get(0)
-                    })
-                    .map_err(Into::into)
-                })
-                .map_err(|_| Error::Store)?;
-            return Ok((max_seq, 0));
-        }
-        Changes::Events(events) => events,
-    };
-    let next_seq = events.last().map(|e| e.seq).unwrap_or(after_seq);
-    let mut alerts = Vec::new();
-    for ev in events {
-        let topic_val = serde_json::to_value(ev.topic).map_err(|_| Error::Store)?;
-        let Some(topic_str) = topic_val.as_str() else {
-            continue;
-        };
-        if let Some(meta) = classify_attention_change(topic_str, &ev.entity_id, &ev.payload) {
-            alerts.push(meta);
-        }
-    }
-    if alerts.is_empty() {
-        return Ok((next_seq, 0));
-    }
+    // Read before the channel list: a channel added later starts at or after it.
+    let mut settled: i64 = store
+        .read(|db| {
+            db.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
+                r.get(0)
+            })
+            .map_err(Into::into)
+        })
+        .map_err(|_| Error::Store)?;
     let channels = store
         .list_notification_channels()
         .map_err(|_| Error::Store)?;
-    let enabled: Vec<_> = channels.into_iter().filter(|c| c.enabled).collect();
-    if enabled.is_empty() {
-        return Ok((next_seq, 0));
-    }
     let mut delivered = 0usize;
-    for meta in &alerts {
-        for ch in &enabled {
-            if notifier.notify(ch, meta).await.is_ok() {
-                delivered += 1;
-            }
+    for channel in channels.iter().filter(|c| c.enabled) {
+        let position =
+            dispatch_channel(store, notifier, &channel.id, after_seq, &mut delivered).await;
+        if let Some(position) = position.map_err(|_| Error::Store)? {
+            settled = settled.min(position);
         }
     }
-    Ok((next_seq, delivered))
+    Ok((settled, delivered))
+}
+
+/// Returns the channel's position, or `None` if it is disabled or removed.
+async fn dispatch_channel(
+    store: &Store,
+    notifier: &dyn PrivateNotifier,
+    id: &str,
+    after_seq: i64,
+    delivered: &mut usize,
+) -> polyclave_store::Result<Option<i64>> {
+    let Some(mut state) = store.notification_delivery(id)? else {
+        return Ok(None);
+    };
+    if state.position < after_seq {
+        if !store.advance_notification(id, state.position, after_seq)? {
+            return Ok(Some(state.position));
+        }
+        (state.position, state.due) = (after_seq, true);
+    }
+    let mut position = state.position;
+    if !state.due {
+        return Ok(Some(position));
+    }
+    let mut changes = store.changes(Some(position))?;
+    if matches!(changes, Changes::ResyncRequired) {
+        let Some(resume) = store.record_notification_gap(id, position)? else {
+            return Ok(Some(position));
+        };
+        position = resume;
+        changes = store.changes(Some(position))?;
+    }
+    let Changes::Events(events) = changes else {
+        return Ok(Some(position));
+    };
+    let head = events.last().map_or(position, |e| e.seq);
+    for ev in events {
+        let topic = serde_json::to_value(ev.topic)?;
+        let Some(mut meta) = topic
+            .as_str()
+            .and_then(|topic| classify_attention_change(topic, &ev.entity_id, &ev.payload))
+        else {
+            continue;
+        };
+        meta.key = Some(ev.seq);
+        // Read again before each send: an earlier one may have taken seconds.
+        let Some(current) = store.notification_delivery(id)? else {
+            return Ok(None);
+        };
+        if current.position != position {
+            return Ok(Some(current.position));
+        }
+        match notifier.notify(&current.channel, &meta).await {
+            Ok(()) => {
+                *delivered += 1;
+                if !store.advance_notification(id, position, ev.seq)? {
+                    return Ok(Some(position));
+                }
+            }
+            Err(err) => {
+                if let Some(&delay) = RETRY_DELAYS_SECS.get(current.attempts as usize) {
+                    // Also settle the events before this one that need no wakeup.
+                    let before = ev.seq - 1;
+                    let attempts = current.attempts + 1;
+                    let held = store.delay_notification(id, position, before, attempts, delay)?;
+                    return Ok(Some(if held { before } else { position }));
+                }
+                let (class, _) = classify_notification_error(&err);
+                if !store.fail_notification(
+                    id,
+                    position,
+                    ev.seq,
+                    &meta.topic,
+                    &meta.entity_id,
+                    class,
+                )? {
+                    return Ok(Some(position));
+                }
+            }
+        }
+        position = ev.seq;
+    }
+    if head > position && store.advance_notification(id, position, head)? {
+        position = head;
+    }
+    Ok(Some(position))
 }
 
 #[cfg(test)]
@@ -851,5 +928,226 @@ mod tests {
             *calls.lock().unwrap(),
             ["c-ok-1", "c-unreachable", "c-http", "c-ok-2"]
         );
+    }
+
+    /// Stands in for the provider: rejects the listed entities, records sends.
+    #[derive(Default)]
+    struct FakeProvider {
+        reject: Mutex<Vec<&'static str>>,
+        sent: Mutex<Vec<(String, Option<i64>)>>,
+    }
+
+    impl PrivateNotifier for FakeProvider {
+        fn notify<'a>(
+            &'a self,
+            _channel: &'a NotificationChannelDto,
+            meta: &'a NotificationMetadata,
+        ) -> NotifyFuture<'a> {
+            Box::pin(async move {
+                let entity = meta.entity_id.clone();
+                self.sent.lock().unwrap().push((entity.clone(), meta.key));
+                if self.reject.lock().unwrap().contains(&entity.as_str()) {
+                    return Err(Error::Transport);
+                }
+                Ok(())
+            })
+        }
+    }
+
+    impl FakeProvider {
+        fn take(&self) -> Vec<String> {
+            let mut sent = self.sent.lock().unwrap();
+            sent.drain(..).map(|(entity, _)| entity).collect()
+        }
+    }
+
+    fn channel(store: &Store, id: &str, endpoint: &str, enabled: bool) {
+        store
+            .upsert_notification_channel(polyclave_store::stage3::NewNotificationChannel {
+                id: Some(id.into()),
+                kind: NotificationChannelKind::Ntfy,
+                label: "Local".into(),
+                endpoint: endpoint.into(),
+                topic: "poly".into(),
+                enabled,
+            })
+            .unwrap();
+    }
+
+    fn attention(store: &Store, entity: &'static str) -> i64 {
+        store
+            .write(move |db| {
+                Store::append_change(
+                    db,
+                    polyclave_proto::ChangeTopic::Run,
+                    entity,
+                    &serde_json::json!({"status": "needs_review", "text": "secret"}),
+                )
+            })
+            .unwrap()
+    }
+
+    fn end_backoff(store: &Store) {
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "UPDATE notification_channels SET retry_at='2000-01-01T00:00:00.000Z'
+                     WHERE retry_at IS NOT NULL",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// One daemon tick: the returned cursor is passed back in.
+    async fn tick(store: &Store, provider: &dyn PrivateNotifier, cursor: &mut i64) {
+        *cursor = dispatch_pending_notifications(store, provider, *cursor)
+            .await
+            .unwrap()
+            .0;
+    }
+
+    const ENDPOINT: &str = "http://127.0.0.1:9";
+
+    #[tokio::test]
+    async fn rejected_wakeup_is_sent_again_after_backoff_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sqlite");
+        let store = Store::open(&path).unwrap();
+        channel(&store, "a", ENDPOINT, true);
+        channel(&store, "b", ENDPOINT, true);
+        let seq = attention(&store, "r1");
+        let provider = FakeProvider::default();
+        provider.reject.lock().unwrap().push("r1");
+        let mut cursor = 0;
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["r1", "r1"]);
+        assert!(cursor < seq, "an unaccepted event is not settled");
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        provider.reject.lock().unwrap().clear();
+        tick(&store, &provider, &mut cursor).await;
+        assert!(provider.take().is_empty(), "the backoff survives a restart");
+        end_backoff(&store);
+        tick(&store, &provider, &mut cursor).await;
+        let sent: Vec<_> = provider.sent.lock().unwrap().drain(..).collect();
+        assert_eq!(sent, vec![("r1".to_string(), Some(seq)); 2]);
+        tick(&store, &provider, &mut cursor).await;
+        assert!(provider.take().is_empty());
+        assert!(store.notification_failures("a").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn given_up_wakeup_is_recorded_and_later_events_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("notify.sqlite")).unwrap();
+        channel(&store, "a", ENDPOINT, true);
+        let bad = attention(&store, "bad");
+        attention(&store, "good");
+        let provider = FakeProvider::default();
+        provider.reject.lock().unwrap().push("bad");
+        let mut cursor = 0;
+        for _ in 0..RETRY_DELAYS_SECS.len() {
+            tick(&store, &provider, &mut cursor).await;
+            assert_eq!(provider.take(), ["bad"]);
+            end_backoff(&store);
+        }
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["bad", "good"]);
+        let failures = store.notification_failures("a").unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].seq, bad);
+        assert_eq!(failures[0].entity_id, "bad");
+        assert_eq!(failures[0].error_class, "transport");
+        store.delete_notification_channel("a").unwrap();
+        assert!(store.notification_failures("a").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn trimmed_journal_is_reported_and_what_is_left_is_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("notify.sqlite")).unwrap();
+        channel(&store, "a", ENDPOINT, true);
+        let lost = attention(&store, "lost");
+        attention(&store, "kept");
+        store
+            .write(move |db| {
+                db.execute_batch(&format!("DELETE FROM change_log WHERE seq <= {lost}"))?;
+                Ok(())
+            })
+            .unwrap();
+        let provider = FakeProvider::default();
+        let mut cursor = 0;
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["kept"]);
+        let failures = store.notification_failures("a").unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].error_class, "journal_gap");
+    }
+
+    #[tokio::test]
+    async fn new_disabled_reenabled_and_removed_channels_are_not_flooded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("notify.sqlite")).unwrap();
+        let provider = FakeProvider::default();
+        let mut cursor = 0;
+        attention(&store, "before-creation");
+        channel(&store, "a", ENDPOINT, true);
+        attention(&store, "first");
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["first"]);
+
+        channel(&store, "a", ENDPOINT, false);
+        attention(&store, "while-disabled");
+        tick(&store, &provider, &mut cursor).await;
+        assert!(provider.take().is_empty());
+        channel(&store, "a", ENDPOINT, true);
+        attention(&store, "after");
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["after"]);
+
+        store.delete_notification_channel("a").unwrap();
+        attention(&store, "after-removal");
+        tick(&store, &provider, &mut cursor).await;
+        assert!(provider.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn receiver_that_fails_first_gets_the_event_with_the_same_key() {
+        use axum::http::StatusCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("notify.sqlite")).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<NotificationMetadata>::new()));
+        let seen_c = seen.clone();
+        let app = Router::new().route(
+            "/poly",
+            post(move |Json(m): Json<NotificationMetadata>| {
+                let seen = seen_c.clone();
+                async move {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(m);
+                    if seen.len() == 1 {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        channel(&store, "a", &format!("http://{addr}"), true);
+        let seq = attention(&store, "r1");
+        let notifier = HttpPrivateNotifier::new().unwrap();
+        let mut cursor = 0;
+        tick(&store, &notifier, &mut cursor).await;
+        end_backoff(&store);
+        tick(&store, &notifier, &mut cursor).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|m| m.key == Some(seq)));
     }
 }

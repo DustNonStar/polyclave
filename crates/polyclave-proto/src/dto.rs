@@ -864,6 +864,20 @@ pub struct NotificationChannelStatusDto {
     pub channel: NotificationChannelDto,
     #[serde(default)]
     pub validation_error: Option<String>,
+    /// Newest wakeups given up on, and journal gaps.
+    #[serde(default)]
+    pub failures: Vec<NotificationFailureDto>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct NotificationFailureDto {
+    #[ts(type = "number")]
+    pub seq: i64,
+    pub topic: String,
+    pub entity_id: String,
+    /// A stable class such as `transport` or `journal_gap`; never error text.
+    pub error_class: String,
+    pub failed_at: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]

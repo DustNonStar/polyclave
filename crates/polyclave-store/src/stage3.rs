@@ -3,7 +3,7 @@
 use crate::{decode_enum, enum_value, new_id, now, parse_json, Error, Result, Store};
 use polyclave_proto::{
     ChangeTopic, ClientKind, MeshNodeDto, MeshNodeStatus, NotificationChannelDto,
-    NotificationChannelKind, PairedDeviceDto, PairingTicketDto,
+    NotificationChannelKind, NotificationFailureDto, PairedDeviceDto, PairingTicketDto,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,36 @@ CREATE TABLE IF NOT EXISTS notification_channels (
   created_at TEXT NOT NULL
 );
 ";
+
+/// Per-channel delivery state. `position` is the last `change_log.seq` settled
+/// for the channel; `attempts` and `retry_at` belong to the next wakeup after
+/// it. Channels that predate the columns start at the current journal head.
+pub(crate) fn upgrade_notification_progress(db: &Connection) -> Result<()> {
+    let present: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notification_channels') WHERE name='position')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        db.execute_batch(
+            "ALTER TABLE notification_channels ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE notification_channels ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE notification_channels ADD COLUMN retry_at TEXT;
+             UPDATE notification_channels SET position=(SELECT COALESCE(MAX(seq),0) FROM change_log);",
+        )?;
+    }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS notification_failures (
+           channel_id  TEXT NOT NULL,
+           seq         INTEGER NOT NULL,
+           topic       TEXT NOT NULL,
+           entity_id   TEXT NOT NULL,
+           error_class TEXT NOT NULL,
+           failed_at   TEXT NOT NULL
+         );",
+    )?;
+    Ok(())
+}
 
 /// Unclassified tickets and devices keep their existing project access, not
 /// the new owner default. Only an invitation can grant a device owner rights.
@@ -182,6 +212,16 @@ impl MeshNodeProbe {
     pub fn node(&self) -> &MeshNodeDto {
         &self.node
     }
+}
+
+/// An enabled channel and where its delivery stands.
+#[derive(Clone, Debug)]
+pub struct NotificationDelivery {
+    pub channel: NotificationChannelDto,
+    pub position: i64,
+    pub attempts: u32,
+    /// False while a retry is still backing off.
+    pub due: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -849,10 +889,18 @@ impl Store {
         let enabled = i64::from(input.enabled);
         self.write(move |db| {
             let ts = now(db)?;
+            // A new channel, or one being enabled again, starts at the journal
+            // head so that it is not flooded with what happened before.
             db.execute(
-                "INSERT INTO notification_channels (id, kind, label, endpoint, topic, enabled, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO notification_channels (id, kind, label, endpoint, topic, enabled, created_at, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT COALESCE(MAX(seq),0) FROM change_log))
                  ON CONFLICT(id) DO UPDATE SET
+                   position=CASE WHEN notification_channels.enabled=0 AND excluded.enabled=1
+                     THEN excluded.position ELSE notification_channels.position END,
+                   attempts=CASE WHEN notification_channels.enabled=0 AND excluded.enabled=1
+                     THEN 0 ELSE notification_channels.attempts END,
+                   retry_at=CASE WHEN notification_channels.enabled=0 AND excluded.enabled=1
+                     THEN NULL ELSE notification_channels.retry_at END,
                    kind=excluded.kind,
                    label=excluded.label,
                    endpoint=excluded.endpoint,
@@ -901,6 +949,10 @@ impl Store {
             if deleted == 0 {
                 return Err(Error::NotFound);
             }
+            db.execute(
+                "DELETE FROM notification_failures WHERE channel_id=?1",
+                [&id],
+            )?;
             Store::append_change(
                 db,
                 ChangeTopic::Notification,
@@ -908,6 +960,144 @@ impl Store {
                 &serde_json::json!({"id": id, "deleted": true}),
             )?;
             Ok(())
+        })
+    }
+
+    /// `None` when the channel was disabled or removed.
+    pub fn notification_delivery(&self, id: &str) -> Result<Option<NotificationDelivery>> {
+        self.read(|db| {
+            let state: Option<(i64, u32, bool)> = db
+                .query_row(
+                    "SELECT position, attempts,
+                            retry_at IS NULL OR retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     FROM notification_channels WHERE id=?1 AND enabled=1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((position, attempts, due)) = state else {
+                return Ok(None);
+            };
+            Ok(Some(NotificationDelivery {
+                channel: read_channel(db, id)?,
+                position,
+                attempts,
+                due,
+            }))
+        })
+    }
+
+    // The writers below apply only while the channel is enabled and still at
+    // `from`, so a send in flight cannot undo a disable or re-enable.
+
+    /// Settles everything up to `to` and clears the retry state.
+    pub fn advance_notification(&self, id: &str, from: i64, to: i64) -> Result<bool> {
+        let id = id.to_owned();
+        self.write(move |db| {
+            Ok(db.execute(
+                "UPDATE notification_channels SET position=?3, attempts=0, retry_at=NULL
+                 WHERE id=?1 AND enabled=1 AND position=?2",
+                params![id, from, to],
+            )? == 1)
+        })
+    }
+
+    /// Settles up to `to` and holds the next wakeup back for `delay_secs`.
+    pub fn delay_notification(
+        &self,
+        id: &str,
+        from: i64,
+        to: i64,
+        attempts: u32,
+        delay_secs: u64,
+    ) -> Result<bool> {
+        let id = id.to_owned();
+        self.write(move |db| {
+            Ok(db.execute(
+                "UPDATE notification_channels SET position=?3, attempts=?4,
+                        retry_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?5)
+                 WHERE id=?1 AND enabled=1 AND position=?2",
+                params![id, from, to, attempts, format!("+{delay_secs} seconds")],
+            )? == 1)
+        })
+    }
+
+    /// Records the wakeup at `seq` as given up and moves past it.
+    pub fn fail_notification(
+        &self,
+        id: &str,
+        from: i64,
+        seq: i64,
+        topic: &str,
+        entity_id: &str,
+        error_class: &'static str,
+    ) -> Result<bool> {
+        let (id, topic, entity_id) = (id.to_owned(), topic.to_owned(), entity_id.to_owned());
+        self.write(move |db| {
+            let moved = db.execute(
+                "UPDATE notification_channels SET position=?3, attempts=0, retry_at=NULL
+                 WHERE id=?1 AND enabled=1 AND position=?2",
+                params![id, from, seq],
+            )? == 1;
+            if moved {
+                db.execute(
+                    "INSERT INTO notification_failures VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, seq, topic, entity_id, error_class, now(db)?],
+                )?;
+            }
+            Ok(moved)
+        })
+    }
+
+    /// If the journal no longer reaches back to `from`, records the gap and
+    /// returns the position from which what is left can be read.
+    pub fn record_notification_gap(&self, id: &str, from: i64) -> Result<Option<i64>> {
+        let id = id.to_owned();
+        self.write(move |db| {
+            let (min, max): (Option<i64>, Option<i64>) =
+                db.query_row("SELECT MIN(seq), MAX(seq) FROM change_log", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            let max = max.unwrap_or(0);
+            let to = match min {
+                _ if from > max => max,
+                Some(min) if from < min - 1 => min - 1,
+                _ => return Ok(None),
+            };
+            let moved = db.execute(
+                "UPDATE notification_channels SET position=?3, attempts=0, retry_at=NULL
+                 WHERE id=?1 AND enabled=1 AND position=?2",
+                params![id, from, to],
+            )? == 1;
+            if !moved {
+                return Ok(None);
+            }
+            db.execute(
+                "INSERT INTO notification_failures VALUES (?1, ?2, 'journal', '', 'journal_gap', ?3)",
+                params![id, from, now(db)?],
+            )?;
+            Ok(Some(to))
+        })
+    }
+
+    /// The newest given-up wakeups and gaps of one channel.
+    pub fn notification_failures(&self, id: &str) -> Result<Vec<NotificationFailureDto>> {
+        self.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT seq, topic, entity_id, error_class, failed_at
+                 FROM notification_failures WHERE channel_id=?1 ORDER BY rowid DESC LIMIT 20",
+            )?;
+            let rows = stmt.query_map([id], |r| {
+                Ok(NotificationFailureDto {
+                    seq: r.get(0)?,
+                    topic: r.get(1)?,
+                    entity_id: r.get(2)?,
+                    error_class: r.get(3)?,
+                    failed_at: r.get(4)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Error::from)
         })
     }
 }

@@ -5102,3 +5102,62 @@ fn budget_paths_record_budget_reason_and_extend_preserves_pause_at_limit() {
     assert_eq!(lifted.blocked_reason, None);
     assert_eq!(lifted.limit, 4);
 }
+
+#[test]
+fn notification_progress_migration_starts_old_channels_at_the_journal_head() {
+    use polyclave_proto::NotificationChannelKind;
+    use polyclave_store::stage3::NewNotificationChannel;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let store = Store::open(&path).unwrap();
+    let channel = store
+        .upsert_notification_channel(NewNotificationChannel {
+            id: None,
+            kind: NotificationChannelKind::Ntfy,
+            label: "Local".into(),
+            endpoint: "http://127.0.0.1:9".into(),
+            topic: "poly".into(),
+            enabled: true,
+        })
+        .unwrap();
+    // The ledger as it was before the columns existed.
+    store
+        .write(|db| {
+            db.execute_batch(
+                "ALTER TABLE notification_channels DROP COLUMN position;
+                 ALTER TABLE notification_channels DROP COLUMN attempts;
+                 ALTER TABLE notification_channels DROP COLUMN retry_at;
+                 DROP TABLE notification_failures;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    let position = |store: &Store| {
+        store
+            .notification_delivery(&channel.id)
+            .unwrap()
+            .unwrap()
+            .position
+    };
+    let store = Store::open(&path).unwrap();
+    let head: i64 = store
+        .read(|db| Ok(db.query_row("SELECT MAX(seq) FROM change_log", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(position(&store), head);
+    store
+        .write(|db| {
+            Store::append_change(
+                db,
+                polyclave_proto::ChangeTopic::Run,
+                "later",
+                &serde_json::json!({}),
+            )
+        })
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(position(&store), head, "a second open changes nothing");
+}

@@ -143,7 +143,17 @@ export type NotificationChannelKind = "ntfy" | "unified_push";
 
 export type NotificationChannelDto = { id: string, kind: NotificationChannelKind, label: string, endpoint: string, topic: string, enabled: boolean, created_at: string, };
 
-export type NotificationChannelStatusDto = { validation_error: string | null, id: string, kind: NotificationChannelKind, label: string, endpoint: string, topic: string, enabled: boolean, created_at: string, };
+export type NotificationChannelStatusDto = { validation_error: string | null, 
+/**
+ * Newest wakeups given up on, and journal gaps.
+ */
+failures: Array<NotificationFailureDto>, id: string, kind: NotificationChannelKind, label: string, endpoint: string, topic: string, enabled: boolean, created_at: string, };
+
+export type NotificationFailureDto = { seq: number, topic: string, entity_id: string, 
+/**
+ * A stable class such as `transport` or `journal_gap`; never error text.
+ */
+error_class: string, failed_at: string, };
 
 export type NotificationChannelTestResultDto = { id: string, delivered: boolean, error_class: string | null, error: string | null, };
 

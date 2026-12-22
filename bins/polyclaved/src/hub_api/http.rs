@@ -2469,14 +2469,20 @@ async fn set_mesh_concurrency(
 
 async fn notification_channels(State(hub): State<Hub>) -> Reply {
     let list = run_blocking(move || {
-        hub.store
-            .list_notification_channels()
+        let channels = hub.store.list_notification_channels()?;
+        channels
+            .into_iter()
+            .map(|channel| {
+                let failures = hub.store.notification_failures(&channel.id)?;
+                Ok((channel, failures))
+            })
+            .collect::<Result<Vec<_>, polyclave_store::Error>>()
             .map_err(HttpError::from)
     })
     .await?;
     let enriched: Vec<NotificationChannelStatusDto> = list
         .into_iter()
-        .map(|channel| {
+        .map(|(channel, failures)| {
             let validation_error = validate_notification_channel(
                 notification_channel_kind_str(channel.kind),
                 &channel.endpoint,
@@ -2487,6 +2493,7 @@ async fn notification_channels(State(hub): State<Hub>) -> Reply {
             NotificationChannelStatusDto {
                 channel,
                 validation_error,
+                failures,
             }
         })
         .collect();

@@ -95,6 +95,7 @@ mod tests {
             NotificationChannelKind,
             NotificationChannelDto,
             NotificationChannelStatusDto,
+            NotificationFailureDto,
             NotificationChannelTestResultDto,
             NotificationTestResultDto,
             EvolutionKind,
