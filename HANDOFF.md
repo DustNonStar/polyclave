@@ -121,7 +121,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
-| Stage 0: notification recovery | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
+| Stage 0: notification recovery, build cache reclaim | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 
 ## Current state (2026-12-22)
 
@@ -133,30 +133,38 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 13 | 18 |
-| Review | 5 | 12 |
+| Worker | 14 | 18 |
+| Review | 7 | 12 |
 | Infrastructure faults | 0 | 3 |
-| All | 18 | 30 |
+| All | 21 | 30 |
 
-- Job A `s0-cache-reclaim`, ticket t71a83578: merged, see below.
-- Job C `s0-notify-recovery`, ticket t065c54a3: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
-- Job D `s0-ci-speed`, ticket t771ac49e: CI split measured, small rework after review rc9ae0559.
-- Job B `s0-maintenance-effect`: Task B1 dispatched.
-- Jobs A and C act on this machine only after the daemon is rebuilt and restarted.
+- Jobs A `s0-cache-reclaim` and C `s0-notify-recovery`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). They act on this machine only after the daemon is rebuilt and restarted.
+- Job D `s0-ci-speed`, ticket t771ac49e: merged, see below.
+- Job B `s0-maintenance-effect`, ticket tedcc7a1f: B1 and B2 written (rf0bc71fd), rework after review r56562bcf (REQUEST CHANGES).
+- Jobs E, F and G: not started.
 - r13596b78 and rd5f23c2e were cancelled by the lead after about two minutes, because they ran at effort high instead of the user's medium. They count as Worker Runs and left no work.
 
 ## Recent jobs
 
-## Stage 0 job A · s0-cache-reclaim
+## Stage 0 job D · s0-ci-speed
 
-- 70020fbc fix(core): give each Attempt a host-owned build directory
-- 7c3cf379 fix(core): sweep whole host-owned build directories
-- 4709c1eb fix(core): let cargo recreate its target and harden the build sweep
+- 4919679b ci: shorten the check job without dropping tests
+- 4a2d9c44 test(hub): move the workflow comparison into its own file
+- 003ee905 fix(gate): fail a named test check that ran nothing
+- 3219eb11 ci: test the polyclaved package in its own job
+- 5f8d5ecb fix(gate): close the named test check gaps found in review
 
-Every writable Attempt builds in a directory the host created and registered outside the worktree. `CARGO_TARGET_DIR` points one level below the single writable path, so Cargo can recreate its target after `cargo clean`. The hourly sweep moves the directory of a Run finished for 24 hours into quarantine, deletes it without following links and drops the receipt last. A stopped deletion is finished by the next pass. A failed pass is logged as failed and no longer as complete with zeros. Old worktrees and their `target/` folders are not touched.
+CI runs three jobs per OS side by side: UI and static checks, the tests of `polyclaved`, and the tests of everything else. The two test commands are complementary by construction, so no package list can go stale. A check that names a test now fails when no test ran, in the host gate and in CI. Passed, failed and ignored counts are stored with each host check, unknown as NULL.
+
+| Longest job | Before, 51030288865 | 51049964807 | 51057604416 |
+|---|---:|---:|---:|
+| macOS | 1187 s | 504 s | 660 s |
+| Windows | 1008 s | 487 s | 792 s |
+
+The 15 minute trial target is met in both runs. Three consecutive green runs of the final layout: two so far. The three minute limit per test group is missed by `polyclaved` main (about 230 to 285 s) and by the hub library on Windows (about 200 to 250 s). Splitting inside a binary is not done, because no job needs it now.
 
 ### Merge review verdict — Claude, 2026-12-22
 
-APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r693aa2b8, r0dcfafe5, rework r1ac12884. Independent review AGY Gemini Helium high: rd44bbec0 on 7c3cf379 and r10164fcd on 4709c1eb, both APPROVE WITH NITS. The lead's host probe found a defect that tests and review had missed: under the real sandbox rule, a build after `cargo clean` failed. Fixed in 4709c1eb and probed again with real Cargo (build, clean, build). Host gate on 4709c1eb: format, Clippy, 1482 Rust tests, protocol, TypeScript, build and 46 browser checks, 0 failed. Exact head 4709c1eb passed Windows and macOS in [51046058086](https://github.com/DustNonStar/polyclave/actions/runs/51046058086) and [privacy 51046058077](https://github.com/DustNonStar/polyclave/actions/runs/51046058077). Fast-forward merge.
+APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r81077fbb, r49f8ba00, r7a0cdb6b, rework r2fc8045d. The lead moved the workflow comparison verbatim into its own file, because `pr_gate/tests.rs` was at the 400 KB limit of the privacy scan. Independent review AGY Gemini Helium high: rc9ae0559 REQUEST CHANGES, then r8440a978 APPROVE WITH NITS, which also confirmed the pure move. Host gate on 5f8d5ecb: format, Clippy, 1488 Rust tests, protocol, TypeScript, build and 46 browser checks, 0 failed. Exact head 5f8d5ecb passed all six jobs in [51057604416](https://github.com/DustNonStar/polyclave/actions/runs/51057604416) and [privacy 51057604332](https://github.com/DustNonStar/polyclave/actions/runs/51057604332). Fast-forward merge.
 
-Not verified: a real vendor Worker under the new build, which needs the daemon update, and a real reboot. Known limits: a Run left in needs_review or interrupted keeps its directory, reported as in_use_or_recent. A directory of a deleted project is freed only after another boot. Four review nits about another process of the same user changing the quarantine during a deletion are accepted.
+A named test that matched nothing is a potential risk. No occurrence is on record. Known limits: forced color on a vt100 terminal and quoted option values with spaces make a check fail, never pass.
