@@ -21,9 +21,51 @@ on:
       - 'handcheck/**'
 permissions:
   contents: read
+# Two jobs per OS, side by side. Neither depends on the other, so both are part
+# of the run from the start, and a failed or cancelled job fails the run.
 jobs:
+  # The workspace tests stay one unsplit command, so new packages, new targets
+  # and doc tests are included without a list to maintain. This job keeps its
+  # id (part of the Rust cache key) and its name.
   check:
     name: Rust checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    timeout-minutes: 25
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: apps/polyclave-app/ui/package-lock.json
+      - name: Install UI development dependencies
+        working-directory: apps/polyclave-app/ui
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build local UI for the desktop shell
+        working-directory: apps/polyclave-app/ui
+        run: npm run build
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      # Reuse compiled dependencies across runs (Swatinem/rust-cache v2.9.3,
+      # pinned by commit). Only main saves; lead branches restore main's cache,
+      # so branch pushes do not fill the repository's cache quota. The job id is
+      # in the key, so the two jobs never write the same entry.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked --workspace
+
+  static:
+    name: UI and static checks (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -58,15 +100,11 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
-      # Reuse compiled dependencies across runs (Swatinem/rust-cache v2.9.3,
-      # pinned by commit). Only main saves; lead branches restore main's cache,
-      # so branch pushes do not fill the repository's cache quota.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
       - name: Verify committed proto.ts
         shell: bash
         run: |
