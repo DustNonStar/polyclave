@@ -110,6 +110,7 @@ All calls send `Authorization: Bearer <token>` and JSON.
    - Stop only when: a change would weaken an assertion already in main; the work needs paths outside the Ticket's allowed paths, or a dependency the plan does not authorize; or a direction question comes up. For any other ambiguity, take the safer reading, write it in the report, and continue.
    - Local git between scratch repositories in tests (fetch, push, clone over file paths) is allowed. Production code must not fetch, push or use the network unless the work list says so.
    - Complete means the code is committed and every sandbox-runnable check passed. List host-only tests (loopback, nested sandbox-exec, test_hub, boot identity, CI) in the report; they do not make the Run incomplete.
+   - No committed file except Cargo.lock may exceed 400,000 bytes, because the privacy scan refuses the push. Put new tests for a file near the limit into a new file under its tests/ folder.
    - Report test counts per command as "<command>: N passed, M failed".
    - Review Runs: include ## Callers, ## Safety constraints, ## Frequency claims and ## Findings, check every test change for weakening, and end with exactly one line: VERDICT: APPROVE, VERDICT: APPROVE WITH NITS or VERDICT: REQUEST CHANGES.
    ```

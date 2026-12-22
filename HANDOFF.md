@@ -121,7 +121,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
-| Stage 0: notification recovery, build cache reclaim | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
+| Stage 0: notification recovery, build cache reclaim, CI speed | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 
 ## Current state (2026-12-22)
 
@@ -133,39 +133,31 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 14 | 18 |
-| Review | 7 | 12 |
+| Worker | 16 | 18 |
+| Review | 8 | 12 |
 | Infrastructure faults | 0 | 3 |
-| All | 21 | 30 |
+| All | 24 | 30 |
 
-- Jobs A `s0-cache-reclaim` and C `s0-notify-recovery`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). They act on this machine only after the daemon is rebuilt and restarted.
-- Job D `s0-ci-speed`, ticket t771ac49e: merged, see below. The ticket is still open in the ledger.
-- Job B `s0-maintenance-effect`, ticket tedcc7a1f: B1 and B2 written (rf0bc71fd), rework after review r56562bcf (REQUEST CHANGES).
-- Jobs E, F and G: paths and tests written in the work list, not started.
-- t771ac49e stays open although its work is merged. The merge evidence route and a plain close both refuse it, because moving the large test file changed two Worker commits, so their patches no longer match. Nothing was forced. It goes into the stage 0 report as an open item.
+- Jobs A `s0-cache-reclaim`, C `s0-notify-recovery` and D `s0-ci-speed`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
+- Job B `s0-maintenance-effect`, ticket tedcc7a1f: merged, see below.
+- Job E `s0-remove-weekly-suggestions`: dispatched, with a repair of two flaky timeout tests. F and G follow one after the other.
+- A, B and C act on this machine only after the daemon is rebuilt and restarted.
+- t771ac49e and tedcc7a1f stay open although their work is merged. New tests had to move out of files at the 400 KB limit of the privacy scan, so the Worker patches no longer match and both the merge evidence route and a plain close refuse. Nothing was forced. This goes into the stage 0 report.
+- Flaky on macOS CI, unrelated to stage 0 code: `mcode_one_shot_reviewer_times_out_and_reaps_process_group` and `agy_one_shot_reviewer_times_out_and_cancels_stalled_child` give their fake 250 ms to start. Seen on 12-21 and in [51061587371](https://github.com/DustNonStar/polyclave/actions/runs/51061587371), green on the rerun.
 - r13596b78 and rd5f23c2e were cancelled by the lead after about two minutes, because they ran at effort high instead of the user's medium. They count as Worker Runs and left no work.
 
 ## Recent jobs
 
-## Stage 0 job D · s0-ci-speed
+## Stage 0 job B · s0-maintenance-effect
 
-- 4919679b ci: shorten the check job without dropping tests
-- 4a2d9c44 test(hub): move the workflow comparison into its own file
-- 003ee905 fix(gate): fail a named test check that ran nothing
-- 3219eb11 ci: test the polyclaved package in its own job
-- 5f8d5ecb fix(gate): close the named test check gaps found in review
+- a2248eb7 feat(store): keep the last result of each maintenance job
+- ca0912d4 feat(daemon): schedule by the ledger and report ineffective maintenance
+- bb144767 fix(daemon): count maintenance honestly and survive a rollback
 
-CI runs three jobs per OS side by side: UI and static checks, the tests of `polyclaved`, and the tests of everything else. The two test commands are complementary by construction, so no package list can go stale. A check that names a test now fails when no test ran, in the host gate and in CI. Passed, failed and ignored counts are stored with each host check, unknown as NULL.
-
-| Longest job | Before, 51030288865 | 51049964807 | 51057604416 |
-|---|---:|---:|---:|
-| macOS | 1187 s | 504 s | 660 s |
-| Windows | 1008 s | 487 s | 792 s |
-
-The 15 minute trial target is met in both runs. Three consecutive green runs of the final layout: two so far. The three minute limit per test group is missed by `polyclaved` main (about 230 to 285 s) and by the hub library on Windows (about 200 to 250 s). Splitting inside a binary is not done, because no job needs it now.
+The build cache sweep keeps one row with its due time, start, end, eligible and done counts, freed bytes and the number of passes without effect. It runs by that row, not by process uptime. Eligible work without effect, or a failed or unfinished pass, twice in a row raises one attention item and one private notification. A pass that frees something, or a complete pass that finds nothing stuck, closes it. Values that cannot be read are NULL.
 
 ### Merge review verdict — Claude, 2026-12-22
 
-APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r81077fbb, r49f8ba00, r7a0cdb6b, rework r2fc8045d. The lead moved the workflow comparison verbatim into its own file, because `pr_gate/tests.rs` was at the 400 KB limit of the privacy scan. Independent review AGY Gemini Helium high: rc9ae0559 REQUEST CHANGES, then r8440a978 APPROVE WITH NITS, which also confirmed the pure move. Host gate on 5f8d5ecb: format, Clippy, 1488 Rust tests, protocol, TypeScript, build and 46 browser checks, 0 failed. Exact head 5f8d5ecb passed all six jobs in [51057604416](https://github.com/DustNonStar/polyclave/actions/runs/51057604416) and [privacy 51057604332](https://github.com/DustNonStar/polyclave/actions/runs/51057604332). Fast-forward merge.
+APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: rf0bc71fd, rework rfe8204d4. Independent review AGY Gemini Helium high: r56562bcf REQUEST CHANGES (among others, a new change topic would have stopped an older daemon after a rollback), then r2d4fb9cb APPROVE WITH NITS on 86fba83e. The lead found that empty build directories raised a false notice. The lead rebuilt the two unpushed commits so that one new test lives in `hub_api/tests/maintenance_attention.rs`. The test is unchanged, all other files are identical to 86fba83e. Host gate on bb144767: format, Clippy, 1510 Rust tests, protocol, TypeScript, build and 46 browser checks, 0 failed. Exact head bb144767 passed all six jobs in [51065644122](https://github.com/DustNonStar/polyclave/actions/runs/51065644122), longest 528 s, and [privacy 51065643966](https://github.com/DustNonStar/polyclave/actions/runs/51065643966). Fast-forward merge.
 
-A named test that matched nothing is a potential risk. No occurrence is on record. Known limits: forced color on a vt100 terminal and quoted option values with spaces make a check fail, never pass.
+Known limits: the item is in `/api/attention`, which the desktop shell reads, and the web page does not show it. Build directories that hold only empty files can still raise a notice after two passes.
