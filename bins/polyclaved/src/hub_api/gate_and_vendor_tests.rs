@@ -4172,7 +4172,7 @@ for line in sys.stdin:
         reasoning_effort: None,
         prompt: "review".into(),
         events: tx,
-        timeout: Duration::from_millis(250),
+        timeout: Duration::from_secs(2),
     })
     .await;
     assert!(matches!(timed_out, Err(Error::Transport)), "{timed_out:?}");
