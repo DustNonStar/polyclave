@@ -5161,3 +5161,46 @@ fn notification_progress_migration_starts_old_channels_at_the_journal_head() {
     let store = Store::open(&path).unwrap();
     assert_eq!(position(&store), head, "a second open changes nothing");
 }
+
+#[test]
+fn notification_delivery_is_read_from_one_moment() {
+    use polyclave_proto::NotificationChannelKind;
+    use polyclave_store::stage3::NewNotificationChannel;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("db.sqlite")).unwrap();
+    let save = |enabled| {
+        store
+            .upsert_notification_channel(NewNotificationChannel {
+                id: Some("a".into()),
+                kind: NotificationChannelKind::Ntfy,
+                label: "Local".into(),
+                endpoint: "http://127.0.0.1:9".into(),
+                topic: "poly".into(),
+                enabled,
+            })
+            .unwrap();
+    };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..300 {
+                save(true);
+                save(false);
+                save(true);
+                store.delete_notification_channel("a").unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut torn = None;
+        while !done.load(Ordering::Acquire) {
+            match store.notification_delivery("a") {
+                Ok(Some(state)) if !state.channel.enabled => torn = Some("disabled".to_owned()),
+                Ok(_) => {}
+                Err(err) => torn = Some(err.to_string()),
+            }
+        }
+        assert_eq!(torn, None);
+    });
+}

@@ -478,21 +478,33 @@ async fn dispatch_channel(
         match sent {
             Ok(()) => {
                 *delivered += 1;
-                if !store.advance_notification(id, position, ev.seq)? {
+                if !store.advance_notification(&current.channel, position, ev.seq)? {
                     return Ok(Some(position));
                 }
             }
             Err(err) => {
-                if let Some(&delay) = RETRY_DELAYS_SECS.get(current.attempts as usize) {
+                // The stored attempts belong to `position + 1`. If that event
+                // was deleted, this one starts at none.
+                let used = if ev.seq == position + 1 {
+                    current.attempts
+                } else {
+                    0
+                };
+                if let Some(&delay) = RETRY_DELAYS_SECS.get(used as usize) {
                     // Also settle the events before this one that need no wakeup.
                     let before = ev.seq - 1;
-                    let attempts = current.attempts + 1;
-                    let held = store.delay_notification(id, position, before, attempts, delay)?;
+                    let held = store.delay_notification(
+                        &current.channel,
+                        position,
+                        before,
+                        used + 1,
+                        delay,
+                    )?;
                     return Ok(Some(if held { before } else { position }));
                 }
                 let (class, _) = classify_notification_error(&err);
                 if !store.fail_notification(
-                    id,
+                    &current.channel,
                     position,
                     ev.seq,
                     &meta.topic,
@@ -505,7 +517,7 @@ async fn dispatch_channel(
         }
         position = ev.seq;
     }
-    if head > position && store.advance_notification(id, position, head)? {
+    if head > position && store.advance_notification(&state.channel, position, head)? {
         position = head;
     }
     Ok(Some(position))
@@ -1246,5 +1258,194 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert!(seen.iter().all(|m| m.key == Some(seq)));
+    }
+
+    fn empty_journal(store: &Store) {
+        store
+            .write(|db| {
+                db.execute_batch("DELETE FROM change_log")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn emptied_journal_reports_one_gap_and_skips_nothing_after_it() {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("notify.sqlite");
+            let mut store = Store::open(&path).unwrap();
+            channel(&store, "a", ENDPOINT, true);
+            attention(&store, "lost");
+            empty_journal(&store);
+            let provider = FakeProvider::default();
+            let mut cursor = 0;
+            tick(&store, &provider, &mut cursor).await;
+            tick(&store, &provider, &mut cursor).await;
+            attention(&store, "after");
+            if restart {
+                drop(store);
+                store = Store::open(&path).unwrap();
+            }
+            tick(&store, &provider, &mut cursor).await;
+            assert_eq!(provider.take(), ["after"], "restart: {restart}");
+            let failures = store.notification_failures("a").unwrap();
+            assert_eq!(failures.len(), 1, "restart: {restart}");
+            assert_eq!(failures[0].error_class, "journal_gap");
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_on_an_emptied_journal_keeps_later_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sqlite");
+        let store = Store::open(&path).unwrap();
+        channel(&store, "a", ENDPOINT, true);
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "ALTER TABLE notification_channels DROP COLUMN position;
+                     ALTER TABLE notification_channels DROP COLUMN attempts;
+                     ALTER TABLE notification_channels DROP COLUMN retry_at;
+                     DELETE FROM change_log;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        attention(&store, "after");
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let provider = FakeProvider::default();
+        let mut cursor = 0;
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["after"]);
+        assert!(store.notification_failures("a").unwrap().is_empty());
+    }
+
+    const NEW_ENDPOINT: &str = "http://127.0.0.1:10";
+
+    #[tokio::test]
+    async fn only_a_new_target_clears_the_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("notify.sqlite")).unwrap();
+        channel(&store, "a", ENDPOINT, true);
+        attention(&store, "r1");
+        let provider = FakeProvider::default();
+        provider.reject.lock().unwrap().push("r1");
+        let mut cursor = 0;
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["r1"]);
+        provider.reject.lock().unwrap().clear();
+
+        store
+            .upsert_notification_channel(polyclave_store::stage3::NewNotificationChannel {
+                id: Some("a".into()),
+                kind: NotificationChannelKind::Ntfy,
+                label: "Renamed".into(),
+                endpoint: ENDPOINT.into(),
+                topic: "poly".into(),
+                enabled: true,
+            })
+            .unwrap();
+        let state = store.notification_delivery("a").unwrap().unwrap();
+        assert_eq!((state.attempts, state.due), (1, false));
+
+        channel(&store, "a", NEW_ENDPOINT, true);
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["r1"]);
+    }
+
+    /// Moves the channel to another endpoint while a send to the old one is in
+    /// flight, then answers that send.
+    struct MovingProvider<'a> {
+        store: &'a Store,
+        accept: bool,
+        sent: Mutex<Vec<String>>,
+    }
+
+    impl PrivateNotifier for MovingProvider<'_> {
+        fn notify<'a>(
+            &'a self,
+            target: &'a NotificationChannelDto,
+            _meta: &'a NotificationMetadata,
+        ) -> NotifyFuture<'a> {
+            Box::pin(async move {
+                self.sent.lock().unwrap().push(target.endpoint.clone());
+                if target.endpoint != ENDPOINT {
+                    return Ok(());
+                }
+                channel(self.store, "a", NEW_ENDPOINT, true);
+                if self.accept {
+                    Ok(())
+                } else {
+                    Err(Error::Transport)
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn send_in_flight_to_the_old_target_does_not_count_against_the_new_one() {
+        // A first rejection, the last one before giving up, and an acceptance.
+        for (attempts, accept) in [(0, false), (4, false), (0, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path().join("notify.sqlite")).unwrap();
+            channel(&store, "a", ENDPOINT, true);
+            attention(&store, "r1");
+            store
+                .write(move |db| {
+                    db.execute("UPDATE notification_channels SET attempts=?1", [attempts])?;
+                    Ok(())
+                })
+                .unwrap();
+            let provider = MovingProvider {
+                store: &store,
+                accept,
+                sent: Mutex::default(),
+            };
+            let mut cursor = 0;
+            tick(&store, &provider, &mut cursor).await;
+            let state = store.notification_delivery("a").unwrap().unwrap();
+            assert_eq!(
+                (state.attempts, state.due),
+                (0, true),
+                "{attempts} {accept}"
+            );
+            tick(&store, &provider, &mut cursor).await;
+            assert_eq!(
+                *provider.sent.lock().unwrap(),
+                [ENDPOINT, NEW_ENDPOINT],
+                "{attempts} {accept}"
+            );
+            assert!(store.notification_failures("a").unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn next_event_does_not_inherit_the_attempts_of_a_deleted_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("notify.sqlite")).unwrap();
+        channel(&store, "a", ENDPOINT, true);
+        let deleted = attention(&store, "r1");
+        let provider = FakeProvider::default();
+        provider.reject.lock().unwrap().extend(["r1", "r2"]);
+        let mut cursor = 0;
+        tick(&store, &provider, &mut cursor).await;
+        // What a project deletion does to the pending event.
+        store
+            .write(move |db| {
+                db.execute("DELETE FROM change_log WHERE seq=?1", [deleted])?;
+                Ok(())
+            })
+            .unwrap();
+        attention(&store, "r2");
+        end_backoff(&store);
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["r1", "r2"]);
+        let state = store.notification_delivery("a").unwrap().unwrap();
+        assert_eq!(state.attempts, 1);
     }
 }

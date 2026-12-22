@@ -60,10 +60,14 @@ CREATE TABLE IF NOT EXISTS notification_channels (
 );
 ";
 
+/// The last `change_log.seq` ever assigned, also when the rows are gone.
+const JOURNAL_HEAD: &str = "COALESCE((SELECT seq FROM sqlite_sequence WHERE name='change_log'),0)";
+
 /// Per-channel delivery state. `position` is the last `change_log.seq` settled
-/// for the channel; `attempts` and `retry_at` belong to the next wakeup after
-/// it. Position 0 means never positioned: the channel predates the columns, or
-/// an older binary added it after a rollback. Both start at the journal head.
+/// for the channel; `attempts` and `retry_at` belong to the wakeup at
+/// `position + 1`. A NULL position means never positioned: the channel predates
+/// the columns, or an older binary added it after a rollback. Both start at the
+/// journal head.
 pub(crate) fn upgrade_notification_progress(db: &Connection) -> Result<()> {
     let present: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notification_channels') WHERE name='position')",
@@ -72,15 +76,14 @@ pub(crate) fn upgrade_notification_progress(db: &Connection) -> Result<()> {
     )?;
     if !present {
         db.execute_batch(
-            "ALTER TABLE notification_channels ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+            "ALTER TABLE notification_channels ADD COLUMN position INTEGER;
              ALTER TABLE notification_channels ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE notification_channels ADD COLUMN retry_at TEXT;",
         )?;
     }
-    db.execute_batch(
-        "UPDATE notification_channels SET position=(SELECT COALESCE(MAX(seq),0) FROM change_log)
-         WHERE position=0;",
-    )?;
+    db.execute_batch(&format!(
+        "UPDATE notification_channels SET position={JOURNAL_HEAD} WHERE position IS NULL;"
+    ))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS notification_failures (
            channel_id  TEXT NOT NULL,
@@ -338,23 +341,26 @@ pub(crate) fn read_mesh_node(db: &Connection, id: &str) -> Result<MeshNodeDto> {
     .ok_or(Error::NotFound)
 }
 
+/// Maps the columns `id, kind, label, endpoint, topic, enabled, created_at`.
+fn channel_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationChannelDto> {
+    let kind: String = r.get(1)?;
+    Ok(NotificationChannelDto {
+        id: r.get(0)?,
+        kind: decode_enum(&kind)?,
+        label: r.get(2)?,
+        endpoint: r.get(3)?,
+        topic: r.get(4)?,
+        enabled: r.get::<_, i64>(5)? != 0,
+        created_at: r.get(6)?,
+    })
+}
+
 fn read_channel(db: &Connection, id: &str) -> Result<NotificationChannelDto> {
     db.query_row(
         "SELECT id, kind, label, endpoint, topic, enabled, created_at
          FROM notification_channels WHERE id=?1",
         [id],
-        |r| {
-            let kind: String = r.get(1)?;
-            Ok(NotificationChannelDto {
-                id: r.get(0)?,
-                kind: decode_enum(&kind)?,
-                label: r.get(2)?,
-                endpoint: r.get(3)?,
-                topic: r.get(4)?,
-                enabled: r.get::<_, i64>(5)? != 0,
-                created_at: r.get(6)?,
-            })
-        },
+        channel_from_row,
     )
     .optional()?
     .ok_or(Error::NotFound)
@@ -894,16 +900,23 @@ impl Store {
         self.write(move |db| {
             let ts = now(db)?;
             // A new channel, or one being enabled again, starts at the journal
-            // head so that it is not flooded with what happened before.
+            // head so that it is not flooded with what happened before. Retry
+            // state belongs to the target, so a new target starts afresh.
             db.execute(
                 "INSERT INTO notification_channels (id, kind, label, endpoint, topic, enabled, created_at, position)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)
                  ON CONFLICT(id) DO UPDATE SET
                    position=CASE WHEN notification_channels.enabled=0 AND excluded.enabled=1
                      THEN excluded.position ELSE notification_channels.position END,
-                   attempts=CASE WHEN notification_channels.enabled=0 AND excluded.enabled=1
+                   attempts=CASE WHEN (notification_channels.enabled=0 AND excluded.enabled=1)
+                     OR notification_channels.kind!=excluded.kind
+                     OR notification_channels.endpoint!=excluded.endpoint
+                     OR notification_channels.topic!=excluded.topic
                      THEN 0 ELSE notification_channels.attempts END,
-                   retry_at=CASE WHEN notification_channels.enabled=0 AND excluded.enabled=1
+                   retry_at=CASE WHEN (notification_channels.enabled=0 AND excluded.enabled=1)
+                     OR notification_channels.kind!=excluded.kind
+                     OR notification_channels.endpoint!=excluded.endpoint
+                     OR notification_channels.topic!=excluded.topic
                      THEN NULL ELSE notification_channels.retry_at END,
                    kind=excluded.kind,
                    label=excluded.label,
@@ -919,10 +932,9 @@ impl Store {
                 &dto.id,
                 &serde_json::to_value(&dto)?,
             )?;
-            // Position 0 (new or re-enabled above) starts after this change, so
-            // a row written here never keeps 0, even on an empty journal.
+            // A new or re-enabled channel starts after this change.
             db.execute(
-                "UPDATE notification_channels SET position=?2 WHERE id=?1 AND position=0",
+                "UPDATE notification_channels SET position=?2 WHERE id=?1 AND position IS NULL",
                 params![dto.id, seq],
             )?;
             Ok(dto)
@@ -973,41 +985,48 @@ impl Store {
         })
     }
 
-    /// `None` when the channel was disabled or removed.
+    /// `None` when the channel was disabled or removed. One query, so the
+    /// channel and its progress are from the same moment.
     pub fn notification_delivery(&self, id: &str) -> Result<Option<NotificationDelivery>> {
         self.read(|db| {
-            let state: Option<(i64, u32, bool)> = db
-                .query_row(
-                    "SELECT position, attempts,
-                            retry_at IS NULL OR retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                     FROM notification_channels WHERE id=?1 AND enabled=1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            let Some((position, attempts, due)) = state else {
-                return Ok(None);
-            };
-            Ok(Some(NotificationDelivery {
-                channel: read_channel(db, id)?,
-                position,
-                attempts,
-                due,
-            }))
+            db.query_row(
+                "SELECT id, kind, label, endpoint, topic, enabled, created_at, position, attempts,
+                        retry_at IS NULL OR retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 FROM notification_channels
+                 WHERE id=?1 AND enabled=1 AND position IS NOT NULL",
+                [id],
+                |r| {
+                    Ok(NotificationDelivery {
+                        channel: channel_from_row(r)?,
+                        position: r.get(7)?,
+                        attempts: r.get(8)?,
+                        due: r.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Error::from)
         })
     }
 
-    // The writers below apply only while the channel is enabled and still at
-    // `from`, so a send in flight cannot undo a disable or re-enable.
+    // The writers below apply only while the channel is enabled, still at `from`
+    // and still has the target of `channel`, so a send in flight cannot undo a
+    // disable or re-enable, or count against a new target.
 
     /// Settles everything up to `to` and clears the retry state.
-    pub fn advance_notification(&self, id: &str, from: i64, to: i64) -> Result<bool> {
-        let id = id.to_owned();
+    pub fn advance_notification(
+        &self,
+        channel: &NotificationChannelDto,
+        from: i64,
+        to: i64,
+    ) -> Result<bool> {
+        let (channel, kind) = (channel.clone(), enum_value(channel.kind)?);
         self.write(move |db| {
             Ok(db.execute(
                 "UPDATE notification_channels SET position=?3, attempts=0, retry_at=NULL
-                 WHERE id=?1 AND enabled=1 AND position=?2",
-                params![id, from, to],
+                 WHERE id=?1 AND enabled=1 AND position=?2
+                   AND kind=?4 AND endpoint=?5 AND topic=?6",
+                params![channel.id, from, to, kind, channel.endpoint, channel.topic],
             )? == 1)
         })
     }
@@ -1015,19 +1034,29 @@ impl Store {
     /// Settles up to `to` and holds the next wakeup back for `delay_secs`.
     pub fn delay_notification(
         &self,
-        id: &str,
+        channel: &NotificationChannelDto,
         from: i64,
         to: i64,
         attempts: u32,
         delay_secs: u64,
     ) -> Result<bool> {
-        let id = id.to_owned();
+        let (channel, kind) = (channel.clone(), enum_value(channel.kind)?);
         self.write(move |db| {
             Ok(db.execute(
                 "UPDATE notification_channels SET position=?3, attempts=?4,
                         retry_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?5)
-                 WHERE id=?1 AND enabled=1 AND position=?2",
-                params![id, from, to, attempts, format!("+{delay_secs} seconds")],
+                 WHERE id=?1 AND enabled=1 AND position=?2
+                   AND kind=?6 AND endpoint=?7 AND topic=?8",
+                params![
+                    channel.id,
+                    from,
+                    to,
+                    attempts,
+                    format!("+{delay_secs} seconds"),
+                    kind,
+                    channel.endpoint,
+                    channel.topic
+                ],
             )? == 1)
         })
     }
@@ -1035,24 +1064,26 @@ impl Store {
     /// Records the wakeup at `seq` as given up and moves past it.
     pub fn fail_notification(
         &self,
-        id: &str,
+        channel: &NotificationChannelDto,
         from: i64,
         seq: i64,
         topic: &str,
         entity_id: &str,
         error_class: &'static str,
     ) -> Result<bool> {
-        let (id, topic, entity_id) = (id.to_owned(), topic.to_owned(), entity_id.to_owned());
+        let (channel, kind) = (channel.clone(), enum_value(channel.kind)?);
+        let (topic, entity_id) = (topic.to_owned(), entity_id.to_owned());
         self.write(move |db| {
             let moved = db.execute(
                 "UPDATE notification_channels SET position=?3, attempts=0, retry_at=NULL
-                 WHERE id=?1 AND enabled=1 AND position=?2",
-                params![id, from, seq],
+                 WHERE id=?1 AND enabled=1 AND position=?2
+                   AND kind=?4 AND endpoint=?5 AND topic=?6",
+                params![channel.id, from, seq, kind, channel.endpoint, channel.topic],
             )? == 1;
             if moved {
                 db.execute(
                     "INSERT INTO notification_failures VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![id, seq, topic, entity_id, error_class, now(db)?],
+                    params![channel.id, seq, topic, entity_id, error_class, now(db)?],
                 )?;
             }
             Ok(moved)
@@ -1064,14 +1095,16 @@ impl Store {
     pub fn record_notification_gap(&self, id: &str, from: i64) -> Result<Option<i64>> {
         let id = id.to_owned();
         self.write(move |db| {
-            let (min, max): (Option<i64>, Option<i64>) =
-                db.query_row("SELECT MIN(seq), MAX(seq) FROM change_log", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-            let max = max.unwrap_or(0);
+            let (min, head): (Option<i64>, i64) = db.query_row(
+                &format!("SELECT MIN(seq), {JOURNAL_HEAD} FROM change_log"),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let to = match min {
-                _ if from > max => max,
+                _ if from > head => head,
                 Some(min) if from < min - 1 => min - 1,
+                // Emptied journal: the next event is `head + 1`.
+                None if from < head => head,
                 _ => return Ok(None),
             };
             let moved = db.execute(
