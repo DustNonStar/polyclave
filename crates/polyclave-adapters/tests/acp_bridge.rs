@@ -2607,7 +2607,8 @@ fn mcode_acp_bridge_cancel_and_timeout_kill_and_reap_group_including_helper() {
         None,
         &mut out,
         BridgeControl {
-            timeout: Some(Duration::from_millis(800)),
+            // Long enough for the fake to start on a busy host.
+            timeout: Some(Duration::from_secs(2)),
             cancel: None,
         },
     );
