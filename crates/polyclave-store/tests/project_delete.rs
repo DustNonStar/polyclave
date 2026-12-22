@@ -136,6 +136,7 @@ fn all_project_tables_are_classified_and_deleted() {
         "scm_review_cursors",
         "host_codex_settings",
         "host_stall_settings",
+        "maintenance_jobs",
         "local_run_settings",
         "local_run_disk_settings",
     ];

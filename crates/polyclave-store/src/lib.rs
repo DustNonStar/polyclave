@@ -3,6 +3,7 @@ mod attempts;
 mod control_mode;
 mod hidden_projects;
 mod hub;
+pub mod maintenance;
 mod memory;
 pub mod mesh_limits;
 mod project_delete;

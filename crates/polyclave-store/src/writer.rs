@@ -172,6 +172,7 @@ impl Store {
         crate::control_mode::upgrade(&migration)?;
         crate::scm_cursors::upgrade(&migration)?;
         crate::test_results::upgrade(&migration)?;
+        crate::maintenance::upgrade(&migration)?;
         crate::stage3::upgrade_device_access(&migration)?;
         crate::stage3::upgrade_notification_progress(&migration)?;
         migration.execute_batch("CREATE TABLE IF NOT EXISTS host_codex_settings (singleton INTEGER PRIMARY KEY CHECK(singleton=1), service_tier TEXT); INSERT OR IGNORE INTO host_codex_settings(singleton, service_tier) VALUES(1, NULL);")?;
