@@ -72,6 +72,21 @@ impl Fixture {
         self.runs.disk_limit().unwrap().usage.unwrap().total_bytes
     }
 
+    fn stored(&self) -> crate::runs::DiskUsage {
+        let mut usage = self.runs.disk_limit().unwrap().usage.unwrap();
+        // Not the time of the walk.
+        usage.measured_at = 0;
+        usage
+    }
+
+    /// What a new walk stores. It raises the limit so far that nothing is
+    /// removed.
+    fn fresh(&self) -> crate::runs::DiskUsage {
+        self.runs.set_disk_limit(Some(1 << 50)).unwrap();
+        self.pass();
+        self.stored()
+    }
+
     fn check(&self) -> Result<()> {
         self.runs.check_disk_limit(SystemTime::now())
     }
@@ -289,13 +304,37 @@ fn what_was_built_after_the_walk_is_not_taken_from_the_total() {
         fs::write(artifact.with_file_name("late"), vec![1u8; 4 * MIB as usize]).unwrap();
     });
     assert!(sweep.bytes >= 5 * MIB, "{sweep:?}");
-    let usage = f.runs.disk_limit().unwrap().usage.unwrap();
+    let usage = f.stored();
     assert_eq!(usage.attempt_build_bytes, 0, "{usage:?}");
+    assert!(usage.worktrees_bytes >= 2 * MIB, "{usage:?}");
     assert_eq!(
         usage.total_bytes,
         usage.worktrees_bytes + usage.cache_owners_bytes + usage.shared_cache_bytes,
         "{usage:?}"
     );
+    assert_eq!(usage, f.fresh());
+}
+
+#[test]
+fn growth_after_the_walk_does_not_hide_what_another_directory_holds() {
+    let f = fixture();
+    let older = f.built("r1", 120);
+    let newer = f.built("r2", 60);
+    f.runs.set_disk_limit(Some(1 << 50)).unwrap();
+    f.pass();
+    // By the walk, both directories have to go to meet this limit.
+    let limit = f.total() - 3 * MIB / 2;
+    f.runs.set_disk_limit(Some(limit)).unwrap();
+    let sweep = f.pass_with(0, || {
+        fs::write(older.with_file_name("late"), vec![1u8; 4 * MIB as usize]).unwrap();
+    });
+    // What the older one freed seemed enough, so the newer one is still there.
+    assert_eq!(sweep.removed, 1, "{sweep:?}");
+    assert!(!older.exists() && newer.exists());
+    let usage = f.stored();
+    f.refusal();
+    assert!(usage.total_bytes > limit, "{limit} {usage:?}");
+    assert_eq!(usage, f.fresh());
 }
 
 #[test]

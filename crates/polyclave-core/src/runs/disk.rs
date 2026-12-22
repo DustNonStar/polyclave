@@ -307,10 +307,20 @@ impl RunManager {
         })
     }
 
+    /// Walks and stores what was found, also a failure.
+    fn measure_and_store(&self, now: SystemTime) -> Result<DiskUsage> {
+        let measured = self.measure_disk(now);
+        self.store_measurement(&measured)?;
+        measured.map_err(|why| {
+            eprintln!("disk measurement failed: {why}");
+            Error::Invalid("disk measurement failed")
+        })
+    }
+
     /// The disk pass: measures, and over the limit removes finished build
-    /// directories before their 24 hours, oldest first. The user may change
-    /// the limit at any time, so it is read again after the walk and before
-    /// each removal. Tests change it in `before_read`.
+    /// directories before their 24 hours, oldest first, then measures again.
+    /// The user may change the limit at any time, so it is read again after
+    /// the walk and before each removal. Tests change it in `before_read`.
     pub(crate) fn enforce_disk_limit(
         &self,
         now: SystemTime,
@@ -321,12 +331,7 @@ impl RunManager {
         if self.disk_limit()?.max_bytes.is_none() {
             return Ok(BuildDirSweep::default());
         }
-        let measured = self.measure_disk(now);
-        self.store_measurement(&measured)?;
-        let mut usage = measured.map_err(|why| {
-            eprintln!("disk measurement failed: {why}");
-            Error::Invalid("disk measurement failed")
-        })?;
+        let usage = self.measure_and_store(now)?;
         before_read();
         let Some(max) = self.disk_limit()?.max_bytes else {
             return Ok(BuildDirSweep::default());
@@ -335,20 +340,19 @@ impl RunManager {
             return Ok(BuildDirSweep::default());
         }
         let sweep = self.trim_attempt_builds(now, boot, jobs, max, &usage, before_read)?;
+        // What was freed may include output written after the walk, so only a
+        // new walk knows the total. If it fails, the earlier one stays.
         if sweep.bytes > 0 {
-            // What was built after the walk is not part of the total.
-            let freed = sweep.bytes.min(usage.attempt_build_bytes);
-            usage.total_bytes = usage.total_bytes.saturating_sub(freed);
-            usage.attempt_build_bytes -= freed;
-            self.store_measurement(&Ok(usage))?;
+            self.measure_and_store(SystemTime::now())?;
         }
         Ok(sweep)
     }
 
-    /// Removes finished build directories, oldest first, until the measured
-    /// total is at 90 % of `max`, or the limit was cleared, or raised so far
-    /// that it is met. Every protection of [`RunManager::sweep_attempt_builds`]
-    /// holds except the 24 hours.
+    /// Removes finished build directories, oldest first, until what it freed
+    /// brings the measured total to 90 % of `max`, or the limit was cleared,
+    /// or raised so far that it is met. Output written after the walk can end
+    /// this early; the next pass then goes on. Every protection of
+    /// [`RunManager::sweep_attempt_builds`] holds except the 24 hours.
     fn trim_attempt_builds(
         &self,
         now: SystemTime,
@@ -383,15 +387,14 @@ impl RunManager {
                 .then_with(|| a.1.attempt_no().cmp(&b.1.attempt_no()))
         });
         for (_, receipt) in ordered {
-            let freed = sweep.bytes.min(usage.attempt_build_bytes);
-            if freed >= need || self.ensure_accepting().is_err() {
+            if sweep.bytes >= need || self.ensure_accepting().is_err() {
                 break;
             }
             before_read();
             let Some(current) = self.disk_limit()?.max_bytes else {
                 break;
             };
-            if current > max && usage.total_bytes.saturating_sub(freed) <= current {
+            if current > max && usage.total_bytes.saturating_sub(sweep.bytes) <= current {
                 break;
             }
             let (claim, empty) = {
