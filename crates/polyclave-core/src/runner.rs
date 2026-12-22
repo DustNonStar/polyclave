@@ -18,6 +18,7 @@ use polyclave_proto::{
     AgentEvent, ChangeTopic, EndReason, ReasoningEffort, RunDto, RunStatus, TurnDto, TurnMode,
     TurnStatus, Vendor, WriterCheck,
 };
+use polyclave_store::maintenance::MaintenanceResult;
 use polyclave_store::{decode_enum, enum_value, now, Error, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
@@ -186,22 +187,40 @@ impl TurnRunner {
             stall_config: Arc::new(crate::stall::StallWatchConfig::default),
         }
     }
-    /// The daemon's hourly entry. A failed pass is logged as failed.
-    pub fn sweep_build_caches(&self) {
+    /// The daemon's sweep. A failed pass is logged as failed and returns
+    /// nothing: what it achieved is unknown.
+    pub fn sweep_build_caches(&self) -> Option<MaintenanceResult> {
         let start = Instant::now();
-        match self.run_build_cache_sweep() {
-            (Ok((worktrees, bytes)), Ok(build_dirs)) => eprintln!(
-                "build cache sweep complete: duration_ms={} worktrees={worktrees} bytes={bytes} build_dirs_eligible={} build_dirs_removed={} build_dir_bytes={} build_dirs_kept={:?}",
-                start.elapsed().as_millis(),
-                build_dirs.eligible,
-                build_dirs.removed,
-                build_dirs.bytes,
-                build_dirs.kept,
-            ),
-            (worktrees, build_dirs) => eprintln!(
-                "build cache sweep failed: duration_ms={} worktrees={worktrees:?} build_dirs={build_dirs:?}",
-                start.elapsed().as_millis()
-            ),
+        let mut retained = 0;
+        match self.run_sweep_passes(&mut retained) {
+            (Ok((worktrees, bytes)), Ok(build_dirs)) => {
+                eprintln!(
+                    "build cache sweep complete: duration_ms={} worktrees={worktrees} bytes={bytes} build_dirs_eligible={} build_dirs_removed={} build_dir_bytes={} build_dirs_kept={:?}",
+                    start.elapsed().as_millis(),
+                    build_dirs.eligible,
+                    build_dirs.removed,
+                    build_dirs.bytes,
+                    build_dirs.kept,
+                );
+                let mut kept = build_dirs.kept;
+                if retained > 0 {
+                    kept.insert("cache_retained", retained);
+                }
+                let kept: Vec<_> = kept.iter().map(|(why, n)| format!("{why}={n}")).collect();
+                Some(MaintenanceResult {
+                    eligible: (worktrees + retained + build_dirs.eligible) as u64,
+                    done: (worktrees + build_dirs.removed) as u64,
+                    effect: bytes.saturating_add(build_dirs.bytes),
+                    reason: (!kept.is_empty()).then(|| kept.join(",")),
+                })
+            }
+            (worktrees, build_dirs) => {
+                eprintln!(
+                    "build cache sweep failed: duration_ms={} worktrees={worktrees:?} build_dirs={build_dirs:?}",
+                    start.elapsed().as_millis()
+                );
+                None
+            }
         }
     }
 
@@ -209,12 +228,23 @@ impl TurnRunner {
     /// directories. A failure of either does not stop the other. The first
     /// result is the count and bytes of the exact-content caches.
     pub fn run_build_cache_sweep(&self) -> (Result<(usize, u64)>, Result<BuildDirSweep>) {
+        self.run_sweep_passes(&mut 0)
+    }
+
+    /// `retained` counts the claimed exact-content caches that stayed.
+    fn run_sweep_passes(
+        &self,
+        retained: &mut usize,
+    ) -> (Result<(usize, u64)>, Result<BuildDirSweep>) {
         let worktrees = self
             .active
             .lock()
             .map(|active| active.keys().cloned().collect::<Vec<_>>())
             .map_err(|_| Error::Closed)
-            .and_then(|ids| self.runs.sweep_build_caches_excluding(&ids, &self.active));
+            .and_then(|ids| {
+                self.runs
+                    .sweep_build_caches_excluding(&ids, &self.active, retained)
+            });
         let build_dirs = self.runs.sweep_attempt_builds(
             std::time::SystemTime::now(),
             &self.boot,

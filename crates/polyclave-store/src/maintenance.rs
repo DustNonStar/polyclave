@@ -6,7 +6,9 @@
 //! effect, no eligible work and eligible work without effect apart. Times are
 //! Unix seconds; `due_at` is when the next pass may start.
 use crate::{Result, Store};
+use polyclave_proto::ChangeTopic;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::json;
 
 pub const BUILD_CACHE_SWEEP: &str = "build_cache_sweep";
 
@@ -42,6 +44,20 @@ pub struct MaintenanceJob {
     pub reason: Option<String>,
     /// Consecutive passes without a demonstrated effect.
     pub ineffective: u32,
+}
+
+impl MaintenanceJob {
+    /// The state that needs attention, from the second consecutive pass without
+    /// an effect until one has an effect.
+    pub fn notice(&self) -> Option<&'static str> {
+        (self.ineffective >= MAINTENANCE_NOTICE_AFTER).then(|| {
+            if self.reason.as_deref() == Some(FAILED) {
+                "failing"
+            } else {
+                "ineffective"
+            }
+        })
+    }
 }
 
 pub(crate) fn upgrade(db: &Connection) -> Result<()> {
@@ -134,7 +150,8 @@ impl Store {
         })
     }
 
-    /// Records the end of the started pass. `None` is a failed pass.
+    /// Records the end of the started pass. `None` is a failed pass. The same
+    /// write journals a raised or closed notice, so each is sent once.
     pub fn finish_maintenance(
         &self,
         job: &'static str,
@@ -143,7 +160,9 @@ impl Store {
         result: Option<MaintenanceResult>,
     ) -> Result<()> {
         self.write(move |db| {
-            let ineffective = ineffective_after(load(db, job)?.as_ref(), result.as_ref());
+            let previous = load(db, job)?;
+            let ineffective = ineffective_after(previous.as_ref(), result.as_ref());
+            let raised = previous.is_some_and(|p| p.ineffective >= MAINTENANCE_NOTICE_AFTER);
             let known = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
             db.execute(
                 "UPDATE maintenance_jobs SET due_at=?2, finished_at=?3, eligible=?4, done=?5,
@@ -159,6 +178,12 @@ impl Store {
                     ineffective,
                 ],
             )?;
+            let notice = load(db, job)?.and_then(|row| row.notice());
+            if notice.is_some() != raised {
+                let status = notice.unwrap_or("recovered");
+                let payload = json!({ "status": status });
+                Store::append_change(db, ChangeTopic::Maintenance, job, &payload)?;
+            }
             Ok(())
         })
     }

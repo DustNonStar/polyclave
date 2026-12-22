@@ -40,6 +40,15 @@ pub fn council_needs_attention(status: CouncilStatus) -> Option<&'static str> {
     }
 }
 
+/// `status` is the state of a maintenance job, as its change event carries it.
+pub fn maintenance_needs_attention(status: &str) -> Option<&'static str> {
+    match status {
+        "ineffective" => Some("Build cache cleanup is freeing no space"),
+        "failing" => Some("Build cache cleanup keeps failing"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod awaiting_checks_tests {
     use super::*;

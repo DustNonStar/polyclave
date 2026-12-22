@@ -10200,6 +10200,7 @@ impl polyclave_hub::pr_gate::ReviewerExecutor for ApprovingB2Reviewer {
 mod job_branch_tests;
 
 mod device_access;
+mod maintenance_attention;
 mod mesh_admission;
 
 #[tokio::test]

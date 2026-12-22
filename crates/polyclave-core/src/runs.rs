@@ -274,8 +274,10 @@ impl RunManager {
         &self,
         active: &[String],
         jobs: &Mutex<crate::runner::Active>,
+        retained: &mut usize,
     ) -> Result<(usize, u64)> {
-        self.sweep_build_caches_with_hook(std::time::SystemTime::now(), active, Some(jobs), || {})
+        let now = std::time::SystemTime::now();
+        self.sweep_exact_caches(now, active, Some(jobs), || {}, retained)
     }
 
     #[cfg(test)]
@@ -287,12 +289,24 @@ impl RunManager {
         self.sweep_build_caches_with_hook(now, active, None, || {})
     }
 
+    #[cfg(test)]
     fn sweep_build_caches_with_hook(
         &self,
         now: std::time::SystemTime,
         active: &[String],
         jobs: Option<&Mutex<crate::runner::Active>>,
         after_rename: impl Fn(),
+    ) -> Result<(usize, u64)> {
+        self.sweep_exact_caches(now, active, jobs, after_rename, &mut 0)
+    }
+
+    fn sweep_exact_caches(
+        &self,
+        now: std::time::SystemTime,
+        active: &[String],
+        jobs: Option<&Mutex<crate::runner::Active>>,
+        after_rename: impl Fn(),
+        retained: &mut usize,
     ) -> Result<(usize, u64)> {
         let active: std::collections::HashSet<_> = active.iter().collect();
         let timestamp = now
@@ -364,6 +378,7 @@ impl RunManager {
             }
             after_rename();
             let mut removed = false;
+            let found = !claimed.is_empty();
             for cache in claimed {
                 match cache.remove() {
                     Ok(freed) => {
@@ -374,6 +389,7 @@ impl RunManager {
                 }
             }
             count += usize::from(removed);
+            *retained += usize::from(found && !removed);
         }
         let cargo_root = crate::worktree::shared_cargo_target_root(&self.cache_dir);
         if std::fs::symlink_metadata(&cargo_root).is_ok_and(|m| m.file_type().is_dir()) {
@@ -411,7 +427,10 @@ impl RunManager {
                         bytes = bytes.saturating_add(freed);
                         count += 1;
                     }
-                    Err(e) => eprintln!("shared cargo cache retained: {e}"),
+                    Err(e) => {
+                        *retained += 1;
+                        eprintln!("shared cargo cache retained: {e}");
+                    }
                 }
             }
         }

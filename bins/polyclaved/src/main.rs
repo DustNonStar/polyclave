@@ -6,6 +6,7 @@ mod lead_mcp;
 #[cfg(test)]
 mod lead_mcp_tests;
 mod lead_mcp_tools;
+mod maintenance;
 mod routes;
 mod service;
 mod setup;
@@ -121,17 +122,9 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     }));
     runner.recover().map_err(io::Error::other)?;
     let sweep_runner = runner.clone();
-    let sweep_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
-        loop {
-            interval.tick().await;
-            let runner = sweep_runner.clone();
-            match tokio::task::spawn_blocking(move || runner.sweep_build_caches()).await {
-                Ok(()) => {}
-                Err(err) => eprintln!("build cache sweep task failed: {err}"),
-            }
-        }
-    });
+    let sweep_task = tokio::spawn(maintenance::schedule(store.clone(), move || {
+        sweep_runner.sweep_build_caches()
+    }));
     store.hub_recover_inputs().map_err(io::Error::other)?;
     let _ = polyclave_hub::pr_gate::recover_stalled_pr_gates(&store);
     tokio::task::spawn_blocking(polyclave_hub::pr_gate::host_check_sandbox_available);

@@ -3,7 +3,10 @@
 //! metadata-only wakeups (never conversation text, code, or secrets).
 use crate::{Error, Result};
 use polyclave_proto::{
-    attention::{council_needs_attention, pr_gate_needs_attention, run_needs_attention},
+    attention::{
+        council_needs_attention, maintenance_needs_attention, pr_gate_needs_attention,
+        run_needs_attention,
+    },
     CouncilStatus, NotificationChannelDto, NotificationChannelKind,
     NotificationChannelTestResultDto, NotificationTestResultDto, PrGateStatus, RunStatus,
 };
@@ -303,6 +306,7 @@ pub fn classify_attention_change(
             council_needs_attention(parsed)?
         }
         "ticket" if status == "blocked_on_user" => "Ticket awaiting your input",
+        "maintenance" => maintenance_needs_attention(status)?,
         _ => return None,
     };
     Some(NotificationMetadata::sanitized(topic, entity_id, title, 1))

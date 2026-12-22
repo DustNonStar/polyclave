@@ -2021,9 +2021,21 @@ async fn pr_gates(State(hub): State<Hub>) -> Reply {
 async fn attention_items(State(hub): State<Hub>) -> Reply {
     let items = run_blocking(move || {
         use polyclave_proto::attention::{
-            council_needs_attention, pr_gate_needs_attention, run_needs_attention,
+            council_needs_attention, maintenance_needs_attention, pr_gate_needs_attention,
+            run_needs_attention,
         };
+        use polyclave_store::maintenance::BUILD_CACHE_SWEEP;
         let mut out = Vec::new();
+        let sweep = hub
+            .store
+            .maintenance_job(BUILD_CACHE_SWEEP)
+            .map_err(HttpError::from)?;
+        if let Some(title) = sweep
+            .and_then(|job| job.notice())
+            .and_then(maintenance_needs_attention)
+        {
+            out.push(json!({"topic": "maintenance", "id": BUILD_CACHE_SWEEP, "title": title}));
+        }
         for run in hub.runs.list().map_err(HttpError::from)? {
             if let Some(title) = run_needs_attention(run.status) {
                 out.push(json!({"topic": "run", "id": run.id, "title": title}));
