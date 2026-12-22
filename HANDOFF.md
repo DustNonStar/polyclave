@@ -121,6 +121,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
+| Stage 0: notification recovery | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 
 ## Current state (2026-12-22)
 
@@ -132,27 +133,30 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 7 | 18 |
-| Review | 2 | 12 |
+| Worker | 13 | 18 |
+| Review | 5 | 12 |
 | Infrastructure faults | 0 | 3 |
-| All | 9 | 30 |
+| All | 18 | 30 |
 
-- Job A `s0-cache-reclaim`, ticket t71a83578: A1 (f913c490, r693aa2b8) and A2 (461180cc, r0dcfafe5) written, merge review running.
-- Job C `s0-notify-recovery`, ticket t065c54a3: merged, see below. It acts on this machine only after the daemon is rebuilt and restarted.
+- Job A `s0-cache-reclaim`, ticket t71a83578: merged, see below.
+- Job C `s0-notify-recovery`, ticket t065c54a3: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
+- Job D `s0-ci-speed`, ticket t771ac49e: CI split measured, small rework after review rc9ae0559.
+- Job B `s0-maintenance-effect`: Task B1 dispatched.
+- Jobs A and C act on this machine only after the daemon is rebuilt and restarted.
 - r13596b78 and rd5f23c2e were cancelled by the lead after about two minutes, because they ran at effort high instead of the user's medium. They count as Worker Runs and left no work.
 
 ## Recent jobs
 
-## Stage 0 job C · s0-notify-recovery
+## Stage 0 job A · s0-cache-reclaim
 
-- 2edd035c fix(store,hub): persist notification progress per channel
-- a4f3a794 fix(daemon): resume notifications from the saved position
-- 4fdc042c fix(store,hub): keep pending notifications on empty journals and channel edits
+- 70020fbc fix(core): give each Attempt a host-owned build directory
+- 7c3cf379 fix(core): sweep whole host-owned build directories
+- 4709c1eb fix(core): let cargo recreate its target and harden the build sweep
 
-Each private channel stores its own delivery position, attempts and retry time. The position moves only after the provider accepts, or after five sends over about 13 minutes, which are then recorded as failed and listed with the channel. A daemon restart resumes from the stored position. New and re-enabled channels start at the journal head, a trimmed or emptied journal records one gap, and a changed target starts with fresh retries. Wakeups carry the journal sequence as a stable key, so repeats can be recognized.
+Every writable Attempt builds in a directory the host created and registered outside the worktree. `CARGO_TARGET_DIR` points one level below the single writable path, so Cargo can recreate its target after `cargo clean`. The hourly sweep moves the directory of a Run finished for 24 hours into quarantine, deletes it without following links and drops the receipt last. A stopped deletion is finished by the next pass. A failed pass is logged as failed and no longer as complete with zeros. Old worktrees and their `target/` folders are not touched.
 
 ### Merge review verdict — Claude, 2026-12-22
 
-APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r8b527f0d, rcf48e114, rework rae321d1a. Independent review AGY Gemini Helium high: r4d73d156 REQUEST CHANGES (position 0 dropped events after an emptied journal, edits did not reset retry state), then rd6be5a2b APPROVE WITH NITS on 0ff6d0c7. Host gate on 0ff6d0c7: format, Clippy, 1458 Rust tests, protocol, TypeScript, build and 46 browser checks, 0 failed. The real daemon restart test in `notification_restart.rs` fails on the old dispatcher (3cde62c5) and passes on the candidate. Exact head 0ff6d0c7 passed Windows and macOS in [51030288865](https://github.com/DustNonStar/polyclave/actions/runs/51030288865) and [privacy 51030288612](https://github.com/DustNonStar/polyclave/actions/runs/51030288612). Rebased onto main, which had only documentation commits. The code is identical to the tested tree.
+APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r693aa2b8, r0dcfafe5, rework r1ac12884. Independent review AGY Gemini Helium high: rd44bbec0 on 7c3cf379 and r10164fcd on 4709c1eb, both APPROVE WITH NITS. The lead's host probe found a defect that tests and review had missed: under the real sandbox rule, a build after `cargo clean` failed. Fixed in 4709c1eb and probed again with real Cargo (build, clean, build). Host gate on 4709c1eb: format, Clippy, 1482 Rust tests, protocol, TypeScript, build and 46 browser checks, 0 failed. Exact head 4709c1eb passed Windows and macOS in [51046058086](https://github.com/DustNonStar/polyclave/actions/runs/51046058086) and [privacy 51046058077](https://github.com/DustNonStar/polyclave/actions/runs/51046058077). Fast-forward merge.
 
-Checked with local receivers and fake providers only, not with a real ntfy or UnifiedPush server. Known limits: failure rows are not pruned, a slow receiver can get repeats with the same key, the page does not show the recorded failures yet, and a target changed away and back during one send can take the old result.
+Not verified: a real vendor Worker under the new build, which needs the daemon update, and a real reboot. Known limits: a Run left in needs_review or interrupted keeps its directory, reported as in_use_or_recent. A directory of a deleted project is freed only after another boot. Four review nits about another process of the same user changing the quarantine during a deletion are accepted.
