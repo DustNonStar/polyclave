@@ -127,6 +127,19 @@ Development resumed by the user on 2026-12-22, stage 0 only. Claude is planner, 
 
 Baseline before stage 0: `main` code at c0e08461, running daemon on the D36 build. D35 Batch 1, D36, delivery preview (93999ac), trusted privacy gate (f01f223), native candidate push (9232b31), CI evidence (dd3a7aaf) and ticket-bound CI status (c0e08461) are merged and settled. Historical cloud reviews and historical active tickets stay untouched.
 
+Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The historical cache list has 76 folders and 197.9 GiB and waits for the user's separate approval. Nothing was deleted.
+
+| Stage 0 budget | Started | Trial limit |
+|---|---:|---:|
+| Worker | 4 | 18 |
+| Review | 0 | 12 |
+| Infrastructure faults | 0 | 3 |
+| All | 4 | 30 |
+
+- Job A `s0-cache-reclaim`, ticket t71a83578: Task A1 running (r693aa2b8).
+- Job C `s0-notify-recovery`, ticket t065c54a3: Task C1 running (r8b527f0d).
+- r13596b78 and rd5f23c2e were cancelled by the lead after about two minutes, because they ran at effort high instead of the user's medium. They count as Worker Runs and left no work.
+
 ## Recent jobs
 
 ## D35 ticket-bound CI status

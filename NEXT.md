@@ -6,7 +6,7 @@ Claude is the planner, development manager and merge reviewer. Record: [HANDOFF.
 
 ## Models (user, 2026-12-22)
 
-- Worker: `claude` / `claude-sonnet-5-6`, effort `medium`, `high` for hard items.
+- Worker: `claude` / `claude-sonnet-5-6`, effort `medium` as the user set it.
 - Independent review: `agy` / `gemini-helium-high`, effort `high`, `review_only=true`.
 - The AGY account had about 5% of its weekly quota left. When it is exhausted, pause reviews and tell the user, who switches the account. Never switch vendor, model or account without the user.
 
