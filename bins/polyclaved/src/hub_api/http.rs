@@ -2021,17 +2021,24 @@ async fn attention_items(State(hub): State<Hub>) -> Reply {
             council_needs_attention, maintenance_needs_attention, pr_gate_needs_attention,
             run_needs_attention,
         };
-        use polyclave_store::maintenance::BUILD_CACHE_SWEEP;
+        use polyclave_store::maintenance::{BUILD_CACHE_SWEEP, WORKTREE_RECLAIM};
         let mut out = Vec::new();
-        let sweep = hub
-            .store
-            .maintenance_job(BUILD_CACHE_SWEEP)
-            .map_err(HttpError::from)?;
-        if let Some(title) = sweep
-            .and_then(|job| job.notice())
-            .and_then(maintenance_needs_attention)
-        {
+        let notice = |job| {
+            hub.store
+                .maintenance_job(job)
+                .map(|row| row.and_then(|row| row.notice()))
+                .map_err(HttpError::from)
+        };
+        if let Some(title) = notice(BUILD_CACHE_SWEEP)?.and_then(maintenance_needs_attention) {
             out.push(json!({"topic": "maintenance", "id": BUILD_CACHE_SWEEP, "title": title}));
+        }
+        if let Some(status) = notice(WORKTREE_RECLAIM)? {
+            let title = if status == "failing" {
+                "Worktree cleanup keeps failing"
+            } else {
+                "Worktree cleanup is freeing no space"
+            };
+            out.push(json!({"topic": "maintenance", "id": WORKTREE_RECLAIM, "title": title}));
         }
         for run in hub.runs.list().map_err(HttpError::from)? {
             if let Some(title) = run_needs_attention(run.status) {

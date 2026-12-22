@@ -7,11 +7,40 @@
 //! What cannot be shown to be in the mirror keeps the worktree.
 
 use super::*;
+use crate::worktree::BuildReceipt;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     process::Output,
+    sync::MutexGuard,
 };
+
+// Retention periods, trial values (D13, D19). Both count from times the ledger
+// stores, so a restart does not move them.
+
+/// Every worktree is kept this long after its Ticket ended. An open Ticket
+/// keeps all of its worktrees.
+const RETAIN_AFTER_TICKET_SECS: i64 = 24 * 3600;
+/// Failed, interrupted, cancelled and superseded work is also kept this long
+/// after its Run ended.
+const RETAIN_UNSUCCESSFUL_SECS: i64 = 7 * 24 * 3600;
+
+/// The scheduling gate and the activity lock, released in that order.
+type Locks<'a> = (
+    MutexGuard<'a, ()>,
+    Option<MutexGuard<'a, crate::runner::Active>>,
+);
+
+/// Where a pass can be interrupted, for tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Proven, not yet moved.
+    Proven,
+    /// Moved aside, not yet proven there.
+    Moved,
+    /// Marked for deletion, not yet deleted.
+    Marked,
+}
 
 /// Why a worktree stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,5 +481,272 @@ impl RunManager {
             }
         };
         Ok(self.git.prove_checkout(checkout, mirror, &commits))
+    }
+
+    /// Removes the marked worktrees whose retention ended and that are proven
+    /// recoverable.
+    ///
+    /// Each is proven, moved aside under the locks of the build directory
+    /// sweep, proven again where no path leads a writer to it, and only then
+    /// marked for deletion. Until that mark, a failed check or a restart puts it
+    /// back. An Attempt worktree is a checkout of its own, not a linked worktree
+    /// of the mirror, so the mirror holds no registration of it to remove.
+    pub(crate) fn reclaim_worktrees(
+        &self,
+        now: std::time::SystemTime,
+        jobs: Option<&Mutex<crate::runner::Active>>,
+        reached: &dyn Fn(Step),
+    ) -> Result<BuildDirSweep> {
+        let io = |_| Error::Invalid("cannot read the cache registry");
+        let now = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("invalid sweep time"))?
+            .as_secs() as i64;
+        let mut sweep = BuildDirSweep::default();
+        let (receipts, invalid) = BuildReceipt::worktrees(&self.git.root).map_err(io)?;
+        for _ in 0..invalid {
+            sweep.keep("invalid_receipt");
+        }
+        let mut marked = HashSet::new();
+        for receipt in receipts {
+            marked.insert((receipt.run_id().to_owned(), receipt.attempt_no()));
+            if self.ensure_accepting().is_err() {
+                break;
+            }
+            let kept = self
+                .reclaim_one(&receipt, now, jobs, reached)
+                .unwrap_or_else(|e| {
+                    eprintln!("worktree retained: {e}");
+                    Some("unreadable")
+                });
+            if let Some(reason) = kept {
+                // These are failures of the job, not protected worktrees.
+                sweep.eligible += usize::from(matches!(
+                    reason,
+                    "unreadable" | "claim_failed" | "restore_failed"
+                ));
+                sweep.keep(reason);
+            }
+        }
+        // This pass's claims and any an earlier one did not finish.
+        let (claims, invalid) = BuildReceipt::claimed_worktrees(&self.git.root).map_err(io)?;
+        for _ in 0..invalid {
+            sweep.keep("invalid_receipt");
+        }
+        for claim in claims {
+            marked.insert((claim.run_id().to_owned(), claim.attempt_no()));
+            let gone = claim.only_receipt_left();
+            let mut freed = 0;
+            let removed = claim.remove(&mut freed);
+            sweep.eligible += 1;
+            sweep.bytes = sweep.bytes.saturating_add(freed);
+            match removed {
+                Ok(()) => {
+                    sweep.removed += 1;
+                    sweep.gone += usize::from(gone);
+                }
+                Err(e) => {
+                    eprintln!("worktree retained: {e}");
+                    sweep.keep("removal_failed");
+                }
+            }
+        }
+        let unmarked = self.unmarked_worktrees(&marked)?;
+        if !unmarked.is_empty() {
+            eprintln!("worktrees that need approval: {}", unmarked.join(" "));
+        }
+        for _ in unmarked {
+            sweep.keep("needs_approval");
+        }
+        Ok(sweep)
+    }
+
+    /// The Attempts with a worktree that no host marked at its creation. Their
+    /// removal is the user's decision.
+    fn unmarked_worktrees(&self, marked: &HashSet<(String, u32)>) -> Result<Vec<String>> {
+        let attempts: Vec<(String, u32)> = self.store.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT run_id,attempt_no FROM attempts WHERE status NOT IN ('running','prepared')
+                 ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        let parent = self.git.root.join("worktrees");
+        Ok(attempts
+            .into_iter()
+            .filter(|attempt| !marked.contains(attempt))
+            .map(|(run, number)| format!("{run}-a{number}"))
+            .filter(|name| std::fs::symlink_metadata(parent.join(name)).is_ok())
+            .collect())
+    }
+
+    /// Why one marked worktree stays. `None` means it is marked for deletion,
+    /// or was already gone.
+    fn reclaim_one(
+        &self,
+        receipt: &BuildReceipt,
+        now: i64,
+        jobs: Option<&Mutex<crate::runner::Active>>,
+        reached: &dyn Fn(Step),
+    ) -> Result<Option<&'static str>> {
+        let io = |_| Error::Invalid("cannot inspect the worktree");
+        let (run, number) = (receipt.run_id(), receipt.attempt_no());
+        let (path, aside) = (receipt.path(), receipt.quarantine());
+        let present = |path: &Path| match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io(e)),
+        };
+        match (present(path)?, present(&aside)?) {
+            // Removed with its project, or by hand.
+            (false, false) => {
+                receipt.forget().map_err(io)?;
+                return Ok(None);
+            }
+            (true, true) => return Ok(Some("replaced")),
+            (true, false) => {
+                if let Some(why) = self.retention(run, number, path, now)? {
+                    return Ok(Some(why));
+                }
+                if !receipt.holds(path) {
+                    return Ok(Some("replaced"));
+                }
+                if let Err(kept) = self.prove_attempt_at(run, number, path)? {
+                    return Ok(Some(kept.as_str()));
+                }
+                reached(Step::Proven);
+                let _held = match self.reclaim_locks(jobs, run)? {
+                    Ok(locks) => locks,
+                    Err(why) => return Ok(Some(why)),
+                };
+                if let Some(why) = self.retention(run, number, path, now)? {
+                    return Ok(Some(why));
+                }
+                if !receipt.holds(path) {
+                    return Ok(Some("replaced"));
+                }
+                if receipt.move_aside().is_err() {
+                    return Ok(Some("claim_failed"));
+                }
+            }
+            // Moved aside by this pass or a stopped one, and not yet proven.
+            (false, true) => {}
+        }
+        reached(Step::Moved);
+        if !receipt.holds(&aside) {
+            return Ok(Some("replaced"));
+        }
+        // The check right before the deletion mark.
+        let mut kept = match self.retention(run, number, path, now)? {
+            Some(why) => Some(why),
+            None => self
+                .prove_attempt_at(run, number, &aside)?
+                .err()
+                .map(Kept::as_str),
+        };
+        let locks = match self.reclaim_locks(jobs, run)? {
+            Ok(locks) => locks,
+            Err(why) => return Ok(Some(why)),
+        };
+        if kept.is_none() {
+            kept = self.retention(run, number, path, now)?;
+        }
+        if kept.is_some() {
+            if receipt.restore().is_err() {
+                return Ok(Some("restore_failed"));
+            }
+            return Ok(kept);
+        }
+        if receipt.promote().is_err() {
+            return Ok(Some("claim_failed"));
+        }
+        drop(locks);
+        reached(Step::Marked);
+        Ok(None)
+    }
+
+    /// The locks of the build directory sweep, in its order: activity, then the
+    /// scheduling gate, which is never waited for.
+    fn reclaim_locks<'a>(
+        &'a self,
+        jobs: Option<&'a Mutex<crate::runner::Active>>,
+        run: &str,
+    ) -> Result<std::result::Result<Locks<'a>, &'static str>> {
+        let jobs = jobs
+            .map(|jobs| jobs.lock().map_err(|_| Error::Closed))
+            .transpose()?;
+        if jobs.as_ref().is_some_and(|m| m.contains_key(run)) {
+            return Ok(Err("live"));
+        }
+        Ok(match self.gate.try_lock() {
+            Ok(gate) => Ok((gate, jobs)),
+            Err(_) => Err("busy"),
+        })
+    }
+
+    /// Why the ledger still needs a worktree, if it does.
+    fn retention(
+        &self,
+        run_id: &str,
+        attempt_no: u32,
+        path: &Path,
+        now: i64,
+    ) -> Result<Option<&'static str>> {
+        type Row = (String, String, String, String, bool, bool, bool, bool, bool);
+        let row: Option<Row> = self.store.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT a.worktree_path, r.status, t.status, a.status,
+                        COALESCE(julianday(t.updated_at)<=julianday(?3,'unixepoch'),0),
+                        COALESCE(julianday(r.updated_at)<=julianday(?4,'unixepoch'),0),
+                        EXISTS(SELECT 1 FROM runs o WHERE o.ticket_id=r.ticket_id AND o.status IN ('pending','running')),
+                        EXISTS(SELECT 1 FROM attempts b WHERE b.run_id=r.id AND b.status IN ('running','prepared')),
+                        EXISTS(SELECT 1 FROM turns u WHERE u.run_id=r.id AND (u.status='running' OR u.writer_check='possible'))
+                     FROM runs r JOIN attempts a ON a.run_id=r.id JOIN tickets t ON t.id=r.ticket_id
+                     WHERE r.id=?1 AND a.attempt_no=?2",
+                    params![
+                        run_id,
+                        attempt_no,
+                        now - RETAIN_AFTER_TICKET_SECS,
+                        now - RETAIN_UNSUCCESSFUL_SECS
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        })?;
+        let Some((stored, run, ticket, attempt, ticket_old, run_old, sibling, unsettled, possible)) =
+            row
+        else {
+            return Ok(Some("run_missing"));
+        };
+        let unsuccessful = run == "failed" || ticket == "cancelled" || attempt != "completed";
+        Ok(if Path::new(&stored) != path {
+            Some("replaced")
+        } else if !matches!(ticket.as_str(), "done" | "cancelled") || sibling {
+            Some("open_ticket")
+        } else if !matches!(run.as_str(), "done" | "failed") || unsettled {
+            Some(Kept::NotFinished.as_str())
+        } else if possible {
+            Some(Kept::WriterPossible.as_str())
+        } else if !ticket_old || (unsuccessful && !run_old) {
+            Some("not_due")
+        } else {
+            None
+        })
     }
 }

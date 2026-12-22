@@ -1,9 +1,6 @@
-//! Runs the build cache sweep by its ledger row instead of process uptime.
+//! Runs each maintenance job by its ledger row instead of process uptime.
 
-use polyclave_store::{
-    maintenance::{MaintenanceResult, BUILD_CACHE_SWEEP},
-    Store,
-};
+use polyclave_store::{maintenance::MaintenanceResult, Store};
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -22,50 +19,67 @@ const POLL: i64 = 60;
 /// Never returns. The ledger and the pass both run off the async threads.
 pub(crate) async fn schedule(
     store: Store,
+    job: &'static str,
     pass: impl Fn() -> Option<MaintenanceResult> + Clone + Send + 'static,
 ) {
     loop {
         let (store, pass) = (store.clone(), pass.clone());
-        let wait = tokio::task::spawn_blocking(move || run_if_due(&store, unix_now, pass))
+        let wait = tokio::task::spawn_blocking(move || run_job_if_due(&store, job, unix_now, pass))
             .await
             .unwrap_or_else(|err| {
-                eprintln!("build cache sweep task failed: {err}");
+                eprintln!("{job} task failed: {err}");
                 Duration::from_secs(POLL as u64)
             });
         tokio::time::sleep(wait).await;
     }
 }
 
-/// Runs `pass` if the ledger says it is due and returns how long to wait before
-/// looking again. A pass that returns `None` or panics is recorded as failed.
-pub(crate) fn run_if_due(
+/// Runs `pass` if the ledger says `job` is due and returns how long to wait
+/// before looking again. A pass that returns `None` or panics is recorded as
+/// failed.
+fn run_job_if_due(
     store: &Store,
+    job: &'static str,
     clock: impl Fn() -> i64,
     pass: impl FnOnce() -> Option<MaintenanceResult>,
 ) -> Duration {
     let run = || -> polyclave_store::Result<i64> {
         let now = clock();
-        if let Some(job) = store.maintenance_job(BUILD_CACHE_SWEEP)? {
-            let left = job.due_at.saturating_sub(now);
+        if let Some(row) = store.maintenance_job(job)? {
+            let left = row.due_at.saturating_sub(now);
             if left > 0 && left <= INTERVAL + CLOCK_SLACK {
                 return Ok(left.min(POLL));
             }
-            if job.finished_at.is_none() {
-                eprintln!("the previous build cache sweep did not finish");
+            if row.finished_at.is_none() {
+                eprintln!("the previous {job} did not finish");
             }
         }
         // Without a record of the start, a crash would repeat the pass at once.
-        store.start_maintenance(BUILD_CACHE_SWEEP, "bytes", now, now + RETRY)?;
+        store.start_maintenance(job, "bytes", now, now + RETRY)?;
         let result = catch_unwind(AssertUnwindSafe(pass)).unwrap_or(None);
         let end = clock();
-        store.finish_maintenance(BUILD_CACHE_SWEEP, end, end + INTERVAL, result)?;
+        store.finish_maintenance(job, end, end + INTERVAL, result)?;
         Ok(POLL)
     };
     let wait = run().unwrap_or_else(|err| {
-        eprintln!("build cache sweep ledger unavailable: {err}");
+        eprintln!("{job} ledger unavailable: {err}");
         POLL
     });
     Duration::from_secs(wait as u64)
+}
+
+#[cfg(test)]
+pub(crate) fn run_if_due(
+    store: &Store,
+    clock: impl Fn() -> i64,
+    pass: impl FnOnce() -> Option<MaintenanceResult>,
+) -> Duration {
+    run_job_if_due(
+        store,
+        polyclave_store::maintenance::BUILD_CACHE_SWEEP,
+        clock,
+        pass,
+    )
 }
 
 fn unix_now() -> i64 {
@@ -81,7 +95,11 @@ mod tests {
         dispatch_pending_notifications, NotificationMetadata, NotifyFuture, PrivateNotifier,
     };
     use polyclave_proto::{ChangeTopic, NotificationChannelDto, NotificationChannelKind};
-    use polyclave_store::{stage3::NewNotificationChannel, Changes};
+    use polyclave_store::{
+        maintenance::{BUILD_CACHE_SWEEP, WORKTREE_RECLAIM},
+        stage3::NewNotificationChannel,
+        Changes,
+    };
     use std::{path::Path, sync::Mutex};
 
     #[derive(Default)]
@@ -230,6 +248,29 @@ mod tests {
         let store = restart(dir.path());
         assert!(!tick(&store, 1_001, Some((0, 0))));
         assert!(tick(&store, 1_000 + RETRY, Some((0, 0))));
+    }
+
+    #[test]
+    fn worktree_reclaim_has_its_own_row_and_is_not_reported_as_the_cache_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = restart(dir.path());
+        assert!(tick(&store, 0, Some((0, 0))));
+        let sweep = row(&store);
+        for window in 0..2 {
+            run_job_if_due(&store, WORKTREE_RECLAIM, || window * INTERVAL, || None);
+        }
+        assert_eq!(row(&store), sweep);
+        let job = store.maintenance_job(WORKTREE_RECLAIM).unwrap().unwrap();
+        assert_eq!(job.notice(), Some("failing"));
+        let Changes::Events(events) = store.changes(Some(0)).unwrap() else {
+            panic!("journal trimmed");
+        };
+        let statuses: Vec<_> = events
+            .iter()
+            .filter(|e| e.entity_id == WORKTREE_RECLAIM)
+            .map(|e| e.payload["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, ["worktree_reclaim:failing"]);
     }
 
     #[test]

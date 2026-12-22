@@ -192,6 +192,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cleanup_accepts_a_reclaimed_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = polyclave_os::canonical_real_path(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("worktrees")).unwrap();
+        let deleted = DeletedProject {
+            run_ids: vec!["r1".into()],
+            session_ids: vec![],
+            worktree_paths: vec![root.join("worktrees/r1-a1").to_string_lossy().into()],
+        };
+        assert!(cleanup(&root, &root.join("mirrors/a.git"), &deleted).is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn cleanup_accepts_symlinked_state_root() {

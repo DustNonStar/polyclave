@@ -1,4 +1,4 @@
-mod reclaim;
+pub(crate) mod reclaim;
 pub(crate) mod reservation;
 
 pub use reclaim::Kept;

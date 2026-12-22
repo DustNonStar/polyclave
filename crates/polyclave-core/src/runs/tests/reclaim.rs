@@ -1,5 +1,6 @@
 use super::*;
-use std::{fs, process::Command};
+use crate::runs::reclaim::Step;
+use std::{fs, process::Command, time::SystemTime};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -393,4 +394,295 @@ fn a_missing_or_damaged_mirror_keeps_the_worktree() {
     fs::set_permissions(&loose, permissions).unwrap();
     fs::write(&loose, "damaged").unwrap();
     assert_eq!(f.proof(), Err(Kept::MirrorIncomplete));
+}
+
+impl Finished {
+    fn pass_with(&self, runs: &RunManager, reached: &dyn Fn(Step)) -> BuildDirSweep {
+        runs.reclaim_worktrees(SystemTime::now(), None, reached)
+            .unwrap()
+    }
+
+    fn pass(&self) -> BuildDirSweep {
+        self.pass_with(&self.runs, &|_| {})
+    }
+
+    /// The receipts the host holds for worktrees.
+    fn receipts(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.state.join("cache-owners"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".tree"))
+            .collect()
+    }
+
+    fn quarantines(&self) -> usize {
+        self.receipts().iter().filter(|p| p.is_dir()).count()
+    }
+
+    fn restarted(&self) -> RunManager {
+        RunManager::new(
+            Store::open(self.state.join("db")).unwrap(),
+            Arc::new(MirrorManager::new(&self.state).unwrap()),
+        )
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.runs.get(&self.run).unwrap().repo_cwd.into()
+    }
+}
+
+fn kept(sweep: &BuildDirSweep) -> Vec<(&str, usize)> {
+    sweep.kept.iter().map(|(k, v)| (*k, *v)).collect()
+}
+
+/// `hours` before now, as the ledger writes a time.
+fn ago(table: &str, hours: u32) -> String {
+    format!("UPDATE {table} SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-{hours} hours')")
+}
+
+#[test]
+fn a_due_worktree_is_removed_with_its_receipt_and_the_rows_stay() {
+    let f = finished();
+    let mirror = f.mirror();
+    f.sql(&format!(
+        "UPDATE runs SET result_source='agent';
+         INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+         SELECT run_id,attempt_id,id,1,json_object('sha','{}'),'now' FROM turns",
+        f.result
+    ));
+    let sweep = f.pass();
+    assert_eq!((sweep.eligible, sweep.removed), (1, 1), "{sweep:?}");
+    assert!(sweep.bytes > 0 && sweep.kept.is_empty(), "{sweep:?}");
+    assert!(!f.worktree.exists() && f.receipts().is_empty());
+    assert_eq!(f.runs.get(&f.run).unwrap().status, RunStatus::Done);
+    assert_eq!(git(&mirror, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(f.pass(), BuildDirSweep::default());
+
+    // A revision needs the mirror only.
+    f.sql("UPDATE tickets SET status='active',max_runs=4");
+    let revision = f.runs.begin_revision(&f.run).unwrap();
+    assert_eq!(
+        fs::read_to_string(revision.workspace.cwd.join("added")).unwrap(),
+        "added\n"
+    );
+}
+
+#[test]
+fn retention_counts_from_the_ticket_and_run_ends() {
+    let f = finished();
+    for (changes, reason) in [
+        (
+            vec!["UPDATE tickets SET status='active'".into()],
+            "open_ticket",
+        ),
+        (
+            vec!["UPDATE tickets SET status='blocked_on_user'".into()],
+            "open_ticket",
+        ),
+        (vec![ago("tickets", 23)], "not_due"),
+        (
+            vec![
+                "UPDATE runs SET status='failed'".into(),
+                ago("runs", 6 * 24),
+            ],
+            "not_due",
+        ),
+        (
+            vec![
+                "UPDATE tickets SET status='cancelled'".into(),
+                ago("runs", 6 * 24),
+            ],
+            "not_due",
+        ),
+        (
+            vec![
+                "UPDATE attempts SET status='superseded'".into(),
+                ago("runs", 6 * 24),
+            ],
+            "not_due",
+        ),
+        (
+            vec!["UPDATE runs SET status='needs_review'".into()],
+            "not_finished",
+        ),
+        (
+            vec!["UPDATE turns SET writer_check='possible'".into()],
+            "writer_possible",
+        ),
+    ] {
+        for change in &changes {
+            f.sql(change);
+        }
+        let sweep = f.pass();
+        assert_eq!(kept(&sweep), [(reason, 1)], "{changes:?}");
+        assert_eq!((sweep.eligible, sweep.removed), (0, 0), "{changes:?}");
+        assert!(f.worktree.join("added").exists());
+        f.sql(
+            "UPDATE tickets SET status='done',updated_at='2001-01-01';
+             UPDATE runs SET status='done',updated_at='2001-01-01';
+             UPDATE attempts SET status='completed';
+             UPDATE turns SET writer_check='excluded'",
+        );
+    }
+    // Unsuccessful work is due a week after its Run ended.
+    f.sql("UPDATE runs SET status='failed'");
+    f.sql(&ago("runs", 8 * 24));
+    assert_eq!(f.pass().removed, 1);
+}
+
+#[test]
+fn an_unmarked_worktree_needs_approval() {
+    let f = finished();
+    for receipt in f.receipts() {
+        fs::remove_file(receipt).unwrap();
+    }
+    let sweep = f.pass();
+    assert_eq!(kept(&sweep), [("needs_approval", 1)]);
+    assert_eq!((sweep.eligible, sweep.removed), (0, 0));
+    assert!(f.worktree.join("added").exists());
+}
+
+#[test]
+fn a_live_run_or_a_busy_gate_keeps_the_worktree() {
+    let f = finished();
+    let jobs = Mutex::new(crate::runner::Active::from([(
+        f.run.clone(),
+        Arc::new(AtomicBool::new(false)),
+    )]));
+    let live = f
+        .runs
+        .reclaim_worktrees(SystemTime::now(), Some(&jobs), &|_| {})
+        .unwrap();
+    assert_eq!(kept(&live), [("live", 1)]);
+    let busy = f.runs.with_project_delete(|| Ok(f.pass())).unwrap();
+    assert_eq!(kept(&busy), [("busy", 1)]);
+    assert!(f.worktree.join("added").exists());
+}
+
+/// Before the move, and after it through a directory a writer still holds.
+#[test]
+fn a_file_written_after_the_first_proof_keeps_the_worktree() {
+    for at in [Step::Proven, Step::Moved] {
+        let f = finished();
+        let sweep = f.pass_with(&f.runs, &|step| {
+            if step != at {
+                return;
+            }
+            let dir = match step {
+                Step::Proven => f.worktree.clone(),
+                _ => f.receipts().into_iter().find(|p| p.is_dir()).unwrap(),
+            };
+            fs::write(dir.join("late"), "only copy").unwrap();
+        });
+        assert_eq!(kept(&sweep), [("extra_file", 1)], "{at:?}");
+        assert_eq!(sweep.removed, 0, "{at:?}");
+        assert_eq!(
+            fs::read_to_string(f.worktree.join("late")).unwrap(),
+            "only copy"
+        );
+        assert_eq!(f.quarantines(), 0, "{at:?}");
+    }
+}
+
+#[test]
+fn a_replaced_worktree_is_kept() {
+    let f = finished();
+    let original = f.state.join("original");
+    fs::rename(&f.worktree, &original).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&original, &f.worktree).unwrap();
+        assert_eq!(kept(&f.pass()), [("replaced", 1)]);
+        assert!(f.worktree.is_symlink() && original.join("added").exists());
+        fs::remove_file(&f.worktree).unwrap();
+    }
+    // Another directory with the same content is not the marked one.
+    git(
+        &f.state,
+        &[
+            "clone",
+            "-q",
+            original.to_str().unwrap(),
+            f.worktree.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(kept(&f.pass()), [("replaced", 1)]);
+    assert!(f.worktree.join("added").exists() && original.join("added").exists());
+}
+
+/// A stop between each pair of steps, and what a new daemon makes of it.
+#[test]
+fn a_stopped_removal_is_finished_or_undone_after_a_restart() {
+    for (stopped, dirty) in [
+        ("proven", false),
+        ("moved", false),
+        ("moved", true),
+        ("marked", false),
+        ("mid_deletion", false),
+        ("before_receipt", false),
+    ] {
+        let f = finished();
+        let at = match stopped {
+            "proven" => Step::Proven,
+            "moved" => Step::Moved,
+            _ => Step::Marked,
+        };
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.pass_with(&f.runs, &|step| assert!(step != at, "stop"))
+        }));
+        assert!(interrupted.is_err(), "{stopped}");
+        let quarantine = f.receipts().into_iter().find(|p| p.is_dir());
+        assert_eq!(quarantine.is_some(), stopped != "proven", "{stopped}");
+        if let Some(dir) = &quarantine {
+            match stopped {
+                "mid_deletion" => fs::remove_file(dir.join("added")).unwrap(),
+                "before_receipt" => fs::remove_dir_all(dir).unwrap(),
+                _ => {}
+            }
+            if dirty {
+                fs::write(dir.join("late"), "only copy").unwrap();
+            }
+        }
+        let sweep = f.pass_with(&f.restarted(), &|_| {});
+        if dirty {
+            assert_eq!(kept(&sweep), [("extra_file", 1)]);
+            assert!(f.worktree.join("late").exists());
+        } else {
+            assert_eq!(sweep.removed, 1, "{stopped}: {sweep:?}");
+            assert!(!f.worktree.exists() && f.receipts().is_empty(), "{stopped}");
+        }
+        assert_eq!(f.quarantines(), 0, "{stopped}");
+    }
+}
+
+#[test]
+fn another_run_of_the_same_ticket_is_judged_on_its_own() {
+    let f = finished();
+    f.sql("UPDATE tickets SET status='active',max_runs=4");
+    let ticket = f.runs.get(&f.run).unwrap().ticket_id;
+    let (second, worktree, _) = attempt(&f.runs, &f.store, &f.repo(), "second", Some(ticket));
+    f.sql(&format!(
+        "UPDATE runs SET status='running' WHERE id='{second}'"
+    ));
+    assert_eq!(kept(&f.pass()), [("open_ticket", 2)]);
+
+    // Waiting for a decision keeps its own worktree only.
+    f.sql(&format!(
+        "UPDATE runs SET status='needs_review' WHERE id='{second}'"
+    ));
+    let sweep = f.pass();
+    assert_eq!(kept(&sweep), [("not_finished", 1)]);
+    assert_eq!(sweep.removed, 1);
+    assert!(!f.worktree.exists() && worktree.join("added").exists());
+}
+
+#[test]
+fn an_uncommitted_change_and_a_missing_mirror_commit_keep_a_due_worktree() {
+    let f = finished();
+    fs::write(f.worktree.join("added"), "uncommitted\n").unwrap();
+    assert_eq!(kept(&f.pass()), [("changed", 1)]);
+    fs::write(f.worktree.join("added"), "added\n").unwrap();
+    f.sql("UPDATE runs SET result_sha='0123456789012345678901234567890123456789'");
+    assert_eq!(kept(&f.pass()), [("missing_commit", 1)]);
+    assert!(f.worktree.join("added").exists());
 }

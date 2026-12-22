@@ -171,6 +171,9 @@ pub fn create_build_cache(
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum WholeKind {
+    /// An Attempt worktree. Its receipt marks it as created by a host that
+    /// can reclaim it, see `runs::reclaim`.
+    Worktree,
     WholeDirectory,
 }
 
@@ -192,6 +195,8 @@ struct WholeDirectoryOwner {
 /// moved into the registry and still has to delete.
 const RECEIPT: &str = ".whole.json";
 const CLAIM: &str = ".reclaim.json";
+const TREE_RECEIPT: &str = ".tree.json";
+const TREE_CLAIM: &str = ".tree-reclaim.json";
 
 /// [`directory_id`], with the macOS device number, which can change across a
 /// restart, replaced by the volume UUID.
@@ -218,9 +223,12 @@ fn missing(path: &Path) -> std::io::Result<bool> {
 /// claimed directory has the same name without `.json`.
 fn claim_record(record: &Path, directory_id: &str) -> PathBuf {
     let name = record.file_name().unwrap_or_default().to_string_lossy();
-    let stem = name.strip_suffix(RECEIPT).unwrap_or(&name);
+    let (stem, claim) = match name.strip_suffix(TREE_RECEIPT) {
+        Some(stem) => (stem, TREE_CLAIM),
+        None => (name.strip_suffix(RECEIPT).unwrap_or(&name), CLAIM),
+    };
     let tag = format!("{:x}", Sha256::digest(directory_id.as_bytes()));
-    record.with_file_name(format!("{stem}.{}{CLAIM}", &tag[..16]))
+    record.with_file_name(format!("{stem}.{}{claim}", &tag[..16]))
 }
 
 /// Nothing is at the registered path: finish a claim that stopped between its
@@ -314,6 +322,29 @@ pub(crate) fn prepare_attempt_build(
     private_dir_if_missing(&target)
 }
 
+/// Marks a worktree that this host has just created. Only a marked one is ever
+/// reclaimed, and only while it is still this directory.
+pub(crate) fn mark_worktree(
+    state: &Path,
+    worktree: &Path,
+    run_id: &str,
+    attempt_no: u32,
+) -> std::io::Result<()> {
+    private_dir_if_missing(&state.join("cache-owners"))?;
+    let (path, record) = cache_record(state, worktree)?;
+    register_whole_directory(
+        &record.with_extension("tree.json"),
+        &WholeDirectoryOwner {
+            kind: WholeKind::Worktree,
+            run_id: run_id.to_owned(),
+            attempt_no,
+            directory_id: whole_directory_id(&path)?,
+            path,
+            boot_epoch: String::new(),
+        },
+    )
+}
+
 fn register_whole_directory(record: &Path, proof: &WholeDirectoryOwner) -> std::io::Result<()> {
     // Rename, so a crash cannot leave a truncated receipt.
     let staged = record.with_extension("tmp");
@@ -323,7 +354,8 @@ fn register_whole_directory(record: &Path, proof: &WholeDirectoryOwner) -> std::
 }
 
 /// One whole-directory receipt, registered ([`BuildReceipt::registered`]) or
-/// claimed ([`BuildReceipt::claimed`]). The registry is listed, not the Run
+/// claimed ([`BuildReceipt::claimed`]). Attempt worktrees use the same receipts
+/// under their own names. The registry is listed, not the Run
 /// rows, so that the receipts of deleted projects are found too.
 pub(crate) struct BuildReceipt {
     record: PathBuf,
@@ -346,7 +378,13 @@ impl BuildReceipt {
             return Ok((Vec::new(), 0));
         }
         directory_id(&registry)?;
-        let builds = canonical_real_path(state)?.join("attempt-build");
+        let claimed = matches!(suffix, CLAIM | TREE_CLAIM);
+        let (kind, parent, registered) = if matches!(suffix, TREE_RECEIPT | TREE_CLAIM) {
+            (WholeKind::Worktree, "worktrees", TREE_RECEIPT)
+        } else {
+            (WholeKind::WholeDirectory, "attempt-build", RECEIPT)
+        };
+        let parent = canonical_real_path(state)?.join(parent);
         let (mut receipts, mut invalid) = (Vec::new(), 0);
         for entry in std::fs::read_dir(&registry)? {
             let entry = entry?;
@@ -364,15 +402,16 @@ impl BuildReceipt {
                     let leaf = format!("{}-a{}", proof.run_id, proof.attempt_no);
                     let hash = Sha256::digest(proof.path.as_os_str().as_encoded_bytes());
                     // Exactly the name the host writes for this proof.
-                    let receipt = PathBuf::from(format!("{hash:x}{RECEIPT}"));
-                    let written = if suffix == CLAIM {
+                    let receipt = PathBuf::from(format!("{hash:x}{registered}"));
+                    let written = if claimed {
                         claim_record(&receipt, &proof.directory_id)
                     } else {
                         receipt
                     };
-                    !proof.run_id.is_empty()
+                    proof.kind == kind
+                        && !proof.run_id.is_empty()
                         && proof.run_id.bytes().all(|c| c.is_ascii_alphanumeric())
-                        && proof.path == builds.join(leaf)
+                        && proof.path == parent.join(leaf)
                         && written.as_os_str() == name
                 });
             match proof {
@@ -417,6 +456,58 @@ impl BuildReceipt {
         &self.record
     }
 
+    pub(crate) fn worktrees(state: &Path) -> std::io::Result<(Vec<Self>, usize)> {
+        Self::list(state, TREE_RECEIPT)
+    }
+
+    pub(crate) fn claimed_worktrees(state: &Path) -> std::io::Result<(Vec<Self>, usize)> {
+        Self::list(state, TREE_CLAIM)
+    }
+
+    /// The registered path.
+    pub(crate) fn path(&self) -> &Path {
+        &self.proof.path
+    }
+
+    /// Where a registered directory is moved to.
+    pub(crate) fn quarantine(&self) -> PathBuf {
+        claim_record(&self.record, &self.proof.directory_id).with_extension("")
+    }
+
+    /// Whether `path` is the registered directory itself, under a real parent.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        path.parent().is_some_and(|p| directory_id(p).is_ok())
+            && whole_directory_id(path).is_ok_and(|id| id == self.proof.directory_id)
+    }
+
+    // A worktree is proven again between the two renames of `claim`, so they
+    // are separate steps. Until `promote`, nothing may delete it. All three run
+    // only under the scheduling locks.
+
+    pub(crate) fn move_aside(&self) -> std::io::Result<()> {
+        std::fs::rename(&self.proof.path, self.quarantine())
+    }
+
+    pub(crate) fn restore(&self) -> std::io::Result<()> {
+        if !missing(&self.proof.path)? {
+            return Err(std::io::Error::other("the path is taken"));
+        }
+        std::fs::rename(self.quarantine(), &self.proof.path)
+    }
+
+    /// Marks the moved directory for deletion by [`BuildReceipt::remove`].
+    pub(crate) fn promote(&self) -> std::io::Result<()> {
+        std::fs::rename(
+            &self.record,
+            claim_record(&self.record, &self.proof.directory_id),
+        )
+    }
+
+    /// Drops the receipt of a directory that is nowhere.
+    pub(crate) fn forget(&self) -> std::io::Result<()> {
+        std::fs::remove_file(&self.record)
+    }
+
     /// Whether a claimed directory is already gone and only its receipt is left.
     pub(crate) fn only_receipt_left(&self) -> bool {
         missing(&self.record.with_extension("")).unwrap_or(false)
@@ -427,8 +518,7 @@ impl BuildReceipt {
     /// the claim receipt of a directory without any file in it.
     pub(crate) fn claim(&self) -> Result<Option<PathBuf>, &'static str> {
         let path = &self.proof.path;
-        let real_parent = path.parent().is_some_and(|p| directory_id(p).is_ok());
-        if !real_parent || !whole_directory_id(path).is_ok_and(|id| id == self.proof.directory_id) {
+        if !self.holds(path) {
             return Err("replaced");
         }
         // The Worker can write only below `target`, so anything beside it is
@@ -914,6 +1004,10 @@ impl MirrorManager {
                 // A reservation made by older code could have a Worker-writable
                 // Git configuration. Only freshly prepared staging is brokered.
                 create_private_dir(&self.commit_stage_dir(a))?;
+                if let Err(e) = mark_worktree(&self.root, cwd, &a.run.id, a.number) {
+                    // It stays until the user approves its removal.
+                    eprintln!("worktree of {} not marked: {e}", a.name());
+                }
                 Ok(workspace)
             })
         })

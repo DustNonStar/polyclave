@@ -21,7 +21,10 @@ use polyclave_os::{
     create_private_dir, is_supervisor_argument, resolve_cli_binary, supervisor_exec_entry,
     write_private_file,
 };
-use polyclave_store::Store;
+use polyclave_store::{
+    maintenance::{BUILD_CACHE_SWEEP, WORKTREE_RECLAIM},
+    Store,
+};
 use std::{
     ffi::OsString,
     io,
@@ -122,9 +125,17 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     }));
     runner.recover().map_err(io::Error::other)?;
     let sweep_runner = runner.clone();
-    let sweep_task = tokio::spawn(maintenance::schedule(store.clone(), move || {
-        sweep_runner.sweep_build_caches()
-    }));
+    let sweep_task = tokio::spawn(maintenance::schedule(
+        store.clone(),
+        BUILD_CACHE_SWEEP,
+        move || sweep_runner.sweep_build_caches(),
+    ));
+    let reclaim_runner = runner.clone();
+    let reclaim_task = tokio::spawn(maintenance::schedule(
+        store.clone(),
+        WORKTREE_RECLAIM,
+        move || reclaim_runner.reclaim_worktrees(),
+    ));
     store.hub_recover_inputs().map_err(io::Error::other)?;
     let _ = polyclave_hub::pr_gate::recover_stalled_pr_gates(&store);
     tokio::task::spawn_blocking(polyclave_hub::pr_gate::host_check_sandbox_available);
@@ -182,6 +193,7 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     )
     .await;
     sweep_task.abort();
+    reclaim_task.abort();
     mcp.abort();
     result
 }

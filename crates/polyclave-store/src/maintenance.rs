@@ -15,6 +15,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
 pub const BUILD_CACHE_SWEEP: &str = "build_cache_sweep";
+pub const WORKTREE_RECLAIM: &str = "worktree_reclaim";
 
 /// This many consecutive passes without a demonstrated effect need attention
 /// (trial value, D43 §8).
@@ -130,7 +131,13 @@ fn journal_notice(db: &Connection, job: &str, previous: Option<&MaintenanceJob>)
     let raised = previous.is_some_and(|p| p.notice().is_some());
     let notice = load(db, job)?.and_then(|row| row.notice());
     if notice.is_some() != raised {
-        let payload = json!({ "status": notice.unwrap_or("recovered") });
+        // A push notification words the statuses of the build cache sweep only.
+        // Another job names itself, so that it is not reported as that sweep.
+        let status = match notice {
+            Some(notice) if job != BUILD_CACHE_SWEEP => format!("{job}:{notice}"),
+            notice => notice.unwrap_or("recovered").to_owned(),
+        };
+        let payload = json!({ "status": status });
         Store::append_change(db, ChangeTopic::Notification, job, &payload)?;
     }
     Ok(())

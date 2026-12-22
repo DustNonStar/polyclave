@@ -232,6 +232,52 @@ impl TurnRunner {
         }
     }
 
+    /// The daemon's removal of finished worktrees. A failed pass returns
+    /// nothing: what it achieved is unknown.
+    pub fn reclaim_worktrees(&self) -> Option<MaintenanceResult> {
+        self.reclaim_worktrees_at(std::time::SystemTime::now())
+    }
+
+    /// [`Self::reclaim_worktrees`] with the time that retention is counted to.
+    pub fn reclaim_worktrees_at(&self, now: std::time::SystemTime) -> Option<MaintenanceResult> {
+        let start = Instant::now();
+        match self
+            .runs
+            .reclaim_worktrees(now, Some(&self.active), &|_| {})
+        {
+            Ok(sweep) => {
+                eprintln!(
+                    "worktree reclaim complete: duration_ms={} eligible={} removed={} bytes={} kept={:?}",
+                    start.elapsed().as_millis(),
+                    sweep.eligible,
+                    sweep.removed,
+                    sweep.bytes,
+                    sweep.kept,
+                );
+                let partial = sweep.kept.contains_key("busy");
+                let kept: Vec<_> = sweep
+                    .kept
+                    .iter()
+                    .map(|(why, n)| format!("{why}={n}"))
+                    .collect();
+                Some(MaintenanceResult {
+                    eligible: (sweep.eligible - sweep.gone) as u64,
+                    done: (sweep.removed - sweep.gone) as u64,
+                    effect: sweep.bytes,
+                    reason: (!kept.is_empty()).then(|| kept.join(",")),
+                    partial,
+                })
+            }
+            Err(e) => {
+                eprintln!(
+                    "worktree reclaim failed: duration_ms={} {e:?}",
+                    start.elapsed().as_millis()
+                );
+                None
+            }
+        }
+    }
+
     /// One pass over the exact-content caches and one over the Attempt build
     /// directories. A failure of either does not stop the other. The first
     /// result is the count and bytes of the exact-content caches.
