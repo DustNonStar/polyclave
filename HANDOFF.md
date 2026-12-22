@@ -139,10 +139,10 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 | All | 21 | 30 |
 
 - Jobs A `s0-cache-reclaim` and C `s0-notify-recovery`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). They act on this machine only after the daemon is rebuilt and restarted.
-- Job D `s0-ci-speed`, ticket t771ac49e: merged, see below.
+- Job D `s0-ci-speed`, ticket t771ac49e: merged, see below. The ticket is still open in the ledger.
 - Job B `s0-maintenance-effect`, ticket tedcc7a1f: B1 and B2 written (rf0bc71fd), rework after review r56562bcf (REQUEST CHANGES).
 - Jobs E, F and G: paths and tests written in the work list, not started.
-- t771ac49e was closed as done by hand. The merge evidence route refused it, because moving the large test file changed two Worker commits.
+- t771ac49e stays open although its work is merged. The merge evidence route and a plain close both refuse it, because moving the large test file changed two Worker commits, so their patches no longer match. Nothing was forced. It goes into the stage 0 report as an open item.
 - r13596b78 and rd5f23c2e were cancelled by the lead after about two minutes, because they ran at effort high instead of the user's medium. They count as Worker Runs and left no work.
 
 ## Recent jobs
