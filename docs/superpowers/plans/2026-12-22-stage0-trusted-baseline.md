@@ -80,6 +80,8 @@ One Run, commit `refactor: remove the weekly suggestion job`. The user approved 
 - Tests in `main` that cover only the removed creation may be deleted. The commit body names each one with this line as the reason. Assertions about skills, drafts, redaction, reading and rollback stay.
 - **Real-path test:** a daemon on a database with an applied and a proposed row starts, creates no new row, lists both, and rolls back the applied one. In the browser the settings page works at 1440 and 375 px with and without rows.
 
+**Second commit of the same Run, `test(daemon): give the stalled reviewer fakes time to start`.** `mcode_one_shot_reviewer_times_out_and_reaps_process_group` and `agy_one_shot_reviewer_times_out_and_cancels_stalled_child` time out after 250 ms, and on a slow macOS CI host the fake has not started by then, so its PID file is missing. The time limit of the fixture may change. Every assertion stays, including the elapsed bound, the timeout result and the proof that the processes are gone.
+
 Paths: `bins/polyclaved/`, `crates/polyclave-hub/`, `crates/polyclave-store/`, `crates/polyclave-proto/`, `apps/polyclave-app/ui/`, `DESIGN.md`.
 
 ## Job F · reclaim finished worktrees
