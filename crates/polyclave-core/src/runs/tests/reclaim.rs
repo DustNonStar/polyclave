@@ -15,6 +15,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
             "user.name=Test",
             "-c",
             "user.email=test@example.invalid",
+            // After a commit Git starts maintenance in the background. Its lock
+            // file in the worktree would keep that worktree in some passes.
+            "-c",
+            "maintenance.auto=false",
         ])
         .args(args)
         .output()
