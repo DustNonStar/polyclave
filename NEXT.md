@@ -2,7 +2,9 @@
 
 The user requested a stop after [D35 CI status](docs/superpowers/plans/2026-12-21-d35-ci-status.md). Ticket tc744c718 is done. All three results were verified against main at c0e08461. No next job, polling or deployment is authorized. Do not restart the daemon or dispatch work until the user resumes development.
 
-Claude is the intended next planner and merge reviewer. Start with [REVIEWER.md](REVIEWER.md) and the last verdict in [HANDOFF.md](HANDOFF.md). The running service remains on D36. The proposed next slice is read-only failure inspection after the user decides direction.
+Claude is the intended next planner and merge reviewer. Start with [REVIEWER.md](REVIEWER.md) and the last verdict in [HANDOFF.md](HANDOFF.md). The running service remains on D36. Read-only failure inspection remains a candidate after explicit resumption and a read-only inventory of D35.
+
+2026-12-22 00:01-05:00 · Round 11, docs only, paused. [Feature gates](docs/superpowers/plans/v5/59-audit.md) and [53 findings](docs/superpowers/plans/v5/59-findings.csv) at 95fd452b supplement the original 414 tracks. Use the [roadmap](docs/superpowers/plans/v5/58-roadmap.md) by feature. No activation, controller change or runtime delivery.
 
 ## Operating mode & model roster for a future resume
 

@@ -121,7 +121,9 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 
-## Current state (2026-12-21)
+## Current state (2026-12-22)
+
+2026-12-22 00:01-05:00 · Round 11, docs only, paused. [Feature gates](docs/superpowers/plans/v5/59-audit.md) and [53 findings](docs/superpowers/plans/v5/59-findings.csv) at 95fd452b supplement the original 414 tracks. Use the [roadmap](docs/superpowers/plans/v5/58-roadmap.md) by feature. No activation, controller change or runtime delivery.
 
 Development is paused by user request. Claude is the intended successor. Read [REVIEWER.md](REVIEWER.md) before resumption. See [NEXT.md](NEXT.md). D35 Batch 1 was settled by patch equivalence at 2d42992 and closed (tfb016ede). D36 is merged. The user authorized D36 startup. Codex verified external_hub at epoch 2, settled all three Worker results by patch equivalence and closed t1638f522. Merged delivery and Run branches were cleaned up. D35 delivery preview merged at 93999ac. Ticket t94f02e28 settled and closed. Trusted privacy gate f01f223 is merged and settled. Native candidate push merged at 9232b31. CI evidence merged at dd3a7aaf. Ticket-bound CI status merged at c0e08461. No new job was started. The running daemon remains on D36. Historical cloud reviews remain paused.
 

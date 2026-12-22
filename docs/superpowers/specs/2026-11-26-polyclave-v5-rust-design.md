@@ -1,5 +1,7 @@
 # Polyclave v5 设计规范：全栈 Rust 守护进程 + Tauri v2 轻量中枢控制台
 
+**第十一轮 · 2026-12-22 00:01-05:00 · 基线 `95fd452b`**　[D37](v5/37-host-autonomous-scheduling.md) 按事实解锁依赖，[D40](v5/40-delivery-recovery.md) 按组交付，[D50](v5/50-durable-execution.md) 逐级验证后移交职责。[审查台账](../plans/v5/59-audit.md) 随功能验收。以下同步旧条款，未变更运行版本或授权。
+
 - 日期：2026-11-26
 - 状态：2026-12-19 设计同步。M00 与 A 类五组复审已合入，零散缺口按 NEXT.md 推进。下列目标按模块实施，实际能力以当前候选的验收结果为准。
 - 取代：`docs/superpowers/specs/2026-11-25-agent-console-design-v4.md` 中的 Node.js 26 后端、Capacitor 手机壳、纯外部 CLI 托管总主会话模式，以及“点取消即冻结整个会话”的旧交互。
@@ -247,7 +249,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - MiniMax 使用 OpenAI 兼容 API，推迟到最后的“agent 与 API 扩容支持”阶段再接入（修订第 27 条中的示例）。2026-12-14 已由 [D31](v5/31-minimax.md) 取代：最小模型通路前移到 M00，完整角色能力留在 M09。
 40. **主控是会话不是模型；上下文压缩与记事本**（2026-12-04 用户决定）：
     - **主控是会话。** 主控会话（`role='hub'`）的全部消息留在 `polyclave.sqlite`（第 4 条），驱动它的模型可以替换。替换后，新模型按“记事本 → 最新摘要 → 摘要之后的消息”接手，不依赖旧模型的原生线程。
-    - **额度用完自动换主控模型。** 主控也使用第 32 条的模型优先列表：当前模型额度不足（`/api/usage` 低于阈值，或上一次调用返回额度错误）时，宿主按列表换下一个可用模型，写一条宿主消息说明“从谁换到谁、为什么”，并通知用户。用户也可以随时手动换。
+    - **额度耗尽时遵循 [D32 §3](v5/32-task-workflows.md)。** 默认保持指定模型并提示。只有明确授权自动选择或替补且符合型号、强度、入口和计费边界时才可切换。入口匹配不授权额外付费。以下仅适用于获准自动切换的范围。 主控也使用第 32 条的模型优先列表：当前模型额度不足（`/api/usage` 低于阈值，或上一次调用返回额度错误）时，宿主按列表换下一个可用模型，写一条宿主消息说明“从谁换到谁、为什么”，并通知用户。用户也可以随时手动换。
     - **主控同样有模型下限。** 主控模型适用第 39 条的下限（OpenAI 至少 Luna，Anthropic 至少 Sonnet，Google 至少 Neon，DeepSeek 两者皆可）；低于下限的模型不能做主控，也不会被自动替补选中。
     - **上下文压缩（宿主触发，原始消息永不删除）：**
       - 触发条件：待发送上下文的估算 token 超过目标模型上下文窗口的 60%（阈值可在设置中调整）；或者换模型、重建原生线程之前。
@@ -630,7 +632,7 @@ CREATE TABLE change_log (
 
 1. **宿主托管的只追加本地裸镜像（R1/R3 在真实项目上的统一落地）**：
    - 无论 `repo_cwd` 的上游 `origin` 是 GitHub HTTPS/SSH URL 还是本地路径，宿主都自动在 `<state-dir>/mirrors/<sha256(real_repo_cwd)[..16]>.git` 初始化并维护一个裸仓，强制设置 `receive.denyDeletes=true` 与 `receive.denyNonFastForwards=true`。
-   - **不可变基线引用推送**：派发任务前，宿主在 `repo_cwd` 解析 `base_branch` 对应的 `base_sha`，统一执行 `git -C <repo_cwd> push <mirror_remote> <base_sha>:refs/bases/<runId>`（写入每个 `Run` 独占的不可变 `refs/bases/<runId>`，绝不往镜像推送易因用户本地 `rebase` / `amend` / `reset --hard` 触发非快进拒收的可变分支名）。Worker 沙箱只能将提交推至 `<mirror_remote>` 的 `refs/heads/agent/<runId>/a<n>`。
+   - **不可变基线引用推送**：派发任务前，宿主在 `repo_cwd` 解析 `base_branch` 对应的 `base_sha`，统一执行 `git -C <repo_cwd> push <mirror_remote> <base_sha>:refs/bases/<runId>`（写入每个 `Run` 独占的不可变 `refs/bases/<runId>`，绝不往镜像推送易因用户本地 `rebase` / `amend` / `reset --hard` 触发非快进拒收的可变分支名）。Worker 仅向本 Attempt 暂存区提交。宿主校验后单独发布到权威镜像的 `refs/heads/agent/<runId>/a<n>`，在镜像核对 R1。共享 Git 元数据、最终镜像均只由宿主管理。
    - **分支引用回拉与非回滚语义**：当某个 `Run` 经 R1 核证通过进入 `done` 后，宿主执行 `git -C <repo_cwd> fetch <mirror_remote> refs/heads/agent/<runId>/a<n>:refs/heads/polyclave/<runId>` 并校验本地分支等于 `result_sha`；若因用户在 `repo_cwd` 并发操作 git 导致回拉短暂失败，仅记录可重试警告并支持幂等重同步，**绝不回滚已生效的 `done` 状态**（阶段 2 再由宿主用独立 Bot Token 推送到 GitHub 开 PR）。
    - **进程内每仓库异步互斥锁**：`polyclave-core` 的 `MirrorManager / WorktreeManager` 按规范化 `real_repo_cwd` 维护进程内互斥锁，串行化所有针对主仓库 `.git` 元数据的 `worktree add/prune`、镜像基线推送与 `done` 后回拉操作，杜绝并发任务互相踩坏 `.git` 锁。
 2. **三类会话的取消、直聊与 Attempt 世代边界**：
@@ -651,7 +653,7 @@ CREATE TABLE change_log (
 | `excluded` | 无 | 缺失 (`absent`) | `retryable` (`interrupted`) | 安全：可自动或由主控决定开启 `attempt + 1` |
 | `excluded` | 无 | 存在 (`present`) | `needs_review` | 推送了但未签收，展示全区间 `commit_summary` 等待人工 `accept` / `fail` / `allow_retry` |
 | `excluded` | 有 (`sha = S`) | 存在且 `tip == S` 且全区间合法 | **`done`** | 核证通过，同步 `polyclave/<runId>` 引用、自动写入 `verified` `progress`/`receipt` 记忆并回传主控 |
-| `excluded` | 有 (`sha = S`) | 缺失 / `tip != S` / 缺 Trailer | `needs_review` | 状态不一致，禁止自动标完成，交 `Needs you` 裁决（人工 `resolve` 同样落盘一条 `verified` 记忆） |
+| `excluded` | 有 (`sha = S`) | 缺失 / `tip != S` / 缺 Trailer | `needs_review` | 状态不一致，禁止自动标完成，交 `Needs you` 裁决（人工 `resolve` 单记操作者、所见版本与处置，不生成技术核证） |
 | 任意 | 任意 | 镜像读取失败 (`error`) | `check_failed` (`interrupted`) | 记录错误详情待重试核查 |
 
 （注：已被取代的旧世代 `a<k>` 若事后收到滞后推送，宿主仅写入事件日志留痕，不改变现行 Attempt 状态。）
@@ -681,7 +683,7 @@ CREATE TABLE change_log (
   - 全部角色（`hub` / `manager` / `worker` / `reviewer`）经宿主 HTTP MCP 接入 `memory_brief({ repo_cwd? })`（传仓库路径返回该项目的活体档案，缺省则返回全部进行中项目的全局进度总览）与 `memory_search({ scope?, repo_cwd?, query, kinds?, limit? })`（SQLite FTS5 全文 + 结构化过滤检索，带溯源 `source_run_id` / `sha`）。
   - 启动 `hub` / `manager` / `worker` 轮次时，宿主将受控长度（≤ 2,000 tokens，按 `constraint → decision → pitfall → progress` 排序）的 `<project_memory_brief>` 拼入静态前缀，确保任意新派入的模型第 1 秒即掌握项目设计与当前进度。
 - **分权写入防幻觉与防注入**：
-  - **宿主自动固化（`verified`）**：`Run` 过 R1 进入 `done`、用户完成 `resolve` 或 `Ticket` 结单时，宿主代码自动写入带真实 `result_sha` 溯源的 `progress` / `receipt` 记忆；
+  - **宿主自动固化（`verified`）**：`Run` 过 R1 进入 `done`、且具备对应核证证据时，宿主代码自动写入带真实 `result_sha` 溯源的 `progress` / `receipt` 记忆；
   - **下层 `worker` / `manager` 仅可提案（`memory_propose`）**：只能写入 `status = 'candidate'` 候选记录（强制绑定 `created_by`、`source_run_id`、`source_turn_id`），**绝无权限修改或覆盖既有 `verified` 决策与红线**；
   - **主控 `hub` 与用户审核晋升（`memory_commit` / `memory_supersede` / `memory_archive`）**：在讨论或验收后将 `candidate` 晋升为 `verified`；更新既有结论时必须走 `supersede`（以 `supersedes_id` 串起版本链），永不物理覆写，支持随时回滚。
   - **一键纠偏入库（One-Correction Memory UX，阶段 1B 界面支持）**：当用户在主控对话中或 `Needs you` 核查裁决卡片（`Mark failed` / `Allow retry` 备注）中纠正 Agent 错误时，界面提供一键 **“记住这条规则”** 操作，自动起草带溯源的 `preference` / `constraint` / `pitfall` 记忆草案，经用户确认后直接作为 `verified`（或 `supersede` 旧规则）落库并跨厂商、跨会话立即生效。
@@ -708,7 +710,7 @@ CREATE TABLE change_log (
 #### 下层编码 Worker（Codex / Claude）
 
 - **阶段 1A 统一采用每轮有界流式进程（保证轮次 Token 轮换与四步握手）**：
-  - **Codex Worker**：每轮启动 `codex exec --json` / `codex exec resume` + `--ignore-user-config`，`CODEX_HOME = <state-dir>/isolated-homes/codex`（持久保留对话与原生记忆），`sandbox_mode = "workspace-write"`、`network_access = false`（当前实现；2026-12-14 起按 [D22](v5/22-worker-network.md) 改为默认开放公网，待 M02 实施）、`writable_roots = [worktree_path, git_common_dir, mirror_remote]`，通过环境变量传入每轮一次性 `POLYCLAVE_MCP_TOKEN`。
+  - **Codex Worker**：每轮启动 `codex exec --json` / `codex exec resume` + `--ignore-user-config`，`CODEX_HOME = <state-dir>/isolated-homes/codex`（持久保留对话与原生记忆），`sandbox_mode = "workspace-write"`、`network_access = false`（当前实现；2026-12-14 起按 [D22](v5/22-worker-network.md) 改为默认开放公网，待 M02 实施）、`writable_roots 仅含核准工作区及本 Attempt 专用暂存范围`，通过环境变量传入每轮一次性 `POLYCLAVE_MCP_TOKEN`。
   - **Claude Code Worker**：每轮启动 `claude -p --verbose --output-format stream-json --include-partial-messages --session-id <uuid>`（同一 Attempt 内续接与直聊使用 `--resume <uuid>`），挂载 `--strict-mcp-config --mcp-config <state-dir>/tmp/mcp-turn-<id>.json --setting-sources ""`，使用在 `POLYCLAVE_REAL_CLAUDE=1` 实机门禁中核准的非交互工具放行参数（保留代码读写与 Shell 工具，**不传 `--tools ""`**；订阅登录模式下**不传 `--bare`**），`CLAUDE_CONFIG_DIR = <state-dir>/isolated-homes/claude`（持久保留项目上下文与自动记忆）。
   - **令牌隔离与垃圾清理**：每次 Worker 轮次结束、取消或守护进程重启恢复时，宿主必须**立即删除 `<state-dir>/tmp/mcp-turn-<id>.json`**；而 `<state-dir>/isolated-homes/` 下的原生对话历史与记忆永久留存。
 - **Worker MCP 工具权限边界**：仅暴露 `submit_result`、`report_progress`、`consult`（单层只读，深度=1）、`memory_brief`、`memory_search`、`memory_propose`；**物理不提供 `dispatch_task`、`create_or_update_ticket`、`memory_commit`、`memory_supersede`**。
@@ -892,7 +894,7 @@ CLI 型 manager 运行在宿主沙箱中：可写范围为其临时目录、隔�
 - 里程碑审核开关（随方案生成）。
 - “模型 → 厂商与档位”对照表的用户补充项（新模型要先补充档位，才能被选为 manager）。
 - manager 临时目录占用与清理。
-- 主控模型：当前模型、手动切换，以及额度用完时是否按优先列表自动切换（默认开）。
+- 主控模型：当前模型、手动切换，以及额度耗尽时是否在预授权范围自动切换（默认关）。
 - 上下文压缩阈值（默认上下文窗口的 60%）与记事本上限（默认 8000 字符）；每个会话的摘要版本与记事本历史可查看，记事本可直接编辑。
 
 ---

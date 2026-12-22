@@ -1,5 +1,7 @@
 # 37　宿主自动调度与确定性执行引擎
 
+2026-12-22 00:01-05:00 · 第十一轮 · 基线 `95fd452b` · 修订 §2–3、§8 的依赖、联合交付和检查判据。设计约束，运行验收待补。
+
 2026-12-21 14:07-05:00 · 第六轮 · [D53 分级验证](53-verification-levels.md) · 待验。按风险选择属性与模型检查，宿主执行受控预设，主控切换与批量改图保留反例。
 
 2026-12-21 13:21-05:00 · 第四轮 · [D50](50-durable-execution.md) 持久执行与阶段授权，新增范围待验。项目授权、分级暂停、版本迁移与检查点由下述规范统一。
@@ -29,7 +31,7 @@
 1. **TaskPlan（任务计划）：** 主控创建并持久化的阶段性计划，包含 `plan_id`、`project_id`、`control_epoch`、`base_ref`、任务节点列表（DAG）、共享总预算（遵循 [D19](19-budget.md) 的 $N + \lceil N/2 \rceil$ 规则）、全局默认模型配置、合并策略引用与阶段完成通知规则。
 2. **Ticket（工单）：** 沿用现有工单表作为仓库级授权与预算执行边界（`allowed_paths`、`forbidden_actions`、`acceptance_criteria`、`max_runs`）。一个 `TaskPlan` 可映射为单张多任务工单，或跨仓/大任务拆分为多张关联工单（保持 [D19](19-budget.md) 总额不因拆单放大）。
 3. **PlanTask（计划子任务）：** 挂接在 `TaskPlan` 与 `Ticket` 之下的最小可调度单元，包含：
-   - `task_id`、`ticket_id`、`repo_cwd`、`depends_on: Vec<TaskId>`（必须为无环 DAG，写入时做环路检测）
+   - `task_id`、`ticket_id`、`repo_cwd`、`depends_on: Vec<Dependency>`（必须为无环 DAG，写入时做环路检测）
    - `goal`、`allowed_paths`、`acceptance_criteria`
    - `worker_profile`（厂商/模型/推理强度）、`reviewer_profiles`（单席或多席独立 Reviewer，适用 D47 §6 及是否触发重大里程碑审查）
    - `verification_policy`（宿主检查预设、隐私扫描、CI 模式 A/B、是否要求 Manager 功能验收 [D34](34-manager-acceptance.md)）
@@ -38,12 +40,12 @@
 
 ## 3　任务执行状态机与状态转换
 
-每个 `PlanTask` 在宿主内严格按以下状态机流转，每次转换在同一 SQLite 事务中原子写入审计日志与变更事件：
+下图表示需要合并的代码任务主路径。联合交付时，组内节点各自产出，组合候选统一经过适用检查和交付。文档、研究及本地任务按已批准模板定义终点，不伪造 Git、CI 或 Manager 结果。每次本地转换与审计事件在同一 SQLite 事务写入，外部动作按 D50 对账。
 
 ```mermaid
 stateDiagram-v2
   [*] --> Pending
-  Pending --> Ready : 所有前置依赖已交付且计划未暂停
+  Pending --> Ready : 各边所需事实成立且获准继续
   Ready --> WorkerRunning : 前置检查通过 & 预留预算/并发名额
   WorkerRunning --> DependencyHold : 报告缺失依赖，冻结相关推进并保全成果
   DependencyHold --> Pending : 已批准修订，旧写入者已隔离，按新计划重算
@@ -51,18 +53,19 @@ stateDiagram-v2
   DependencyHold --> Cancelled : 获准取消并保留恢复证据
   WorkerRunning --> SelfCheck : Worker 提交受验回执 (R1 SHA)
   SelfCheck --> ReviewAndVerify : 自检通过 & 候选校验有效
-  ReviewAndVerify --> ReworkQueued : 独立审查退回 / 宿主检查失败 / CI 失败 (未超返工上限)
+  ReviewAndVerify --> ReworkQueued : D40 判定需改动且未超返工上限
   ReworkQueued --> WorkerRunning : 预留返工预算 & 注入审查报告
   ReviewAndVerify --> EscalatedToManager : 2轮普通返工耗尽且配置责任 Manager (限1次)
   EscalatedToManager --> ReviewAndVerify : 负责人修正产出新 SHA
-  ReviewAndVerify --> ManagerAcceptance : 技术审查+宿主检查+CI 全绿 & 需功能验收
-  ReviewAndVerify --> AwaitingApproval : 技术审查+宿主检查+CI 全绿 & 无需功能验收
+  ReviewAndVerify --> ManagerAcceptance : 验收前必需技术证据齐备且通过 & 需功能验收
+  ReviewAndVerify --> AwaitingApproval : 验收前必需技术证据齐备且通过 & 无需功能验收
   ManagerAcceptance --> AwaitingApproval : 必验交互全部通过
   ManagerAcceptance --> ReworkQueued : 交互验收发现偏差 (未超上限)
   AwaitingApproval --> Merging : direct/by_risk(低风险)自动放行 或 收到精确SHA人工批准
-  Merging --> Settling : 合并成功并确认目标引用 SHA
-  Settling --> Cleaning : 结算工单 & 归档证据与记忆
-  Cleaning --> Completed : 安全清理已合入分支与临时工作区，解锁下游依赖
+  WaitingController --> AwaitingApproval : 已收到批准，按原对象重核
+  Merging --> Settling : 已核对目标落点和候选关系
+  Settling --> Cleaning : 本节点结算且清理安全
+  Cleaning --> Completed : 记录清理结果
   WorkerRunning --> WaitingController : 超预算 / 停滞 / 不可自动解决异常 / 需决策
   ReviewAndVerify --> WaitingController : 超返工上限 / 架构冲突 / 权限不足 / 主控检查点
   AwaitingApproval --> WaitingController : 需人工批准或主控确认
@@ -75,12 +78,29 @@ stateDiagram-v2
 
 ### 3.1　关键状态转换前置条件
 
-- **`Pending → Ready`：** 全部 `depends_on` 处于 `Completed`（或跨仓交付组已满足联合验证前置）；项目未全局暂停；`control_epoch` 有效。
+- **`Pending → Ready`：** 逐边核对 §3.2 的有效事实；项目未全局暂停；`control_epoch` 有效。
 - **`Ready → WorkerRunning`：** 仓库基线有效且工作区干净；工单剩余预算与账号额度充足；宿主并发名额（[D07](07-scheduling.md) 轻/重队列）可用；稳定 `request_id` 幂等准入。
-- **`SelfCheck → ReviewAndVerify`：** Worker 完成自检并经 `commit_and_stage` + `submit_result` 产出有效 R1 SHA，改动路径严格落在 `allowed_paths` 内。宿主随即**并行**启动符合 [D47 §6](47-review-pipeline.md) 的独立 Reviewer（`review_only=true`）与完整隔离宿主检查（[D35 §5](35-external-reviewer.md)）。
+- **`SelfCheck → ReviewAndVerify`：** Worker 完成自检并经 `commit_and_stage` + `submit_result` 产出有效 R1 SHA，改动路径严格落在 `allowed_paths` 内。宿主随即**并行**启动符合 [D47 §6](47-review-pipeline.md) 的独立审查会话（正式门禁席位与 Hub 额外派出的 `review_only=true` Run 按 [D19](19-budget.md) 分账，只有后者实际启动占工单次数，不重复派发）与完整隔离宿主检查（[D35 §5](35-external-reviewer.md)）。
 - **`ReworkQueued → ReviewAndVerify`（增量复审）：** 返工产生新 SHA 后，按 [D12](12-review.md) 选项 B 判断：同基线且低风险、变更局部可控时走增量复审，否则走完整重审；旧 SHA 的审查与批准全部自动失效。
 - **`ReviewAndVerify → AwaitingApproval / Merging`：** 核对独立审查结论（单/多 Reviewer 与重大里程碑规则）、宿主检查、隐私扫描（退出码 0 且 `clean`）、CI（[D08](08-merge.md) A/B 模式）及必验 Manager 验收（[D34](34-manager-acceptance.md)）。缺项、受阻或过期均不得放行。
-- **`Merging → Settling → Cleaning → Completed`：** 复用 [D35 §6](35-external-reviewer.md) 的受控合并、按真实合入 SHA 结算、归档上下文/审查证据，并仅在确认已合入且无活跃写入者后清理分支与临时工作区，随后自动扫描并激活满足依赖的下游任务。
+- **`Merging → Settling → Cleaning → Completed`：** 复用 [D35 §6](35-external-reviewer.md) 的受控合并、按真实合入 SHA 结算本项并归档证据。释放资源另验保留条件。任一相关事实变化即重算依赖，清理不作为统一放行点。
+
+### 3.2　按依赖使用成果，按交付组核对落点
+
+同一份 [D50 执行历史](50-durable-execution.md) 派生以下事实。每项都记录对象、版本、来源和证据，允许未知、失效或按已批准模板明确不适用。计划状态只表示当前工作位置。查不到记录、超时、人工备注、进度百分比均不构成通过。
+
+| 事实 | 成立条件 | 使用边界 |
+|---|---|---|
+| 产物就绪 | 固定输入、Attempt 与不可变产物摘要，内容可读，代码满足 R1，写入已隔离 | 下游可在独立工作区消费指定输入，禁止共享可变分支或继承写权限 |
+| 验证通过 | 对应候选、环境、策略版本下的技术审查和必需检查有有效证据 | 允许进入约定验证后步骤，缺检与检查失败分流 |
+| 验收通过 | 业务或交互条件逐项有匹配环境的证据，保留验收人及版本 | 不适用须显式记录，不能代签合并或把人工接受升级为技术核验 |
+| 已交付 | 实际目标、候选及其关系经回读确认，非代码按约定核对交付对象 | 跨仓逐个记录，部分交付不能放行要求整组落地的边 |
+| 已结算 | 本节点结果、消耗、回执和未决动作已对账 | 独立计算整票关闭条件，失败处置不产生成功事实 |
+| 已清理 | 确认无写入者、无消费者、无需保留且有清理回执 | 待回收、保留和清理失败均可查，不能抹去已交付事实 |
+
+每条边保存上游节点或组、所需事实集合、产物选择及版本约束。冻结计划时明确条件，旧计划若原本等待完整结束就保守沿用，无法还原的边待确认。将交付组的组合、验证、落地和资源保留关系一起检查循环。不能满足的同组落地前置在派发前退回重拆。条件满足时仅排入可执行集合，领取前重新检查当前计划修订、主控代次、阶段授权、暂停、输入、预算与互斥。
+
+例如 A 定义接口，B 实现调用，二者约定一并合入。B 读取 A 的固定产物，组内验证 A+B，C 发布只等组落地和必要验收。A 变更时冻结受影响消费者，保留旧证据，重算 B 与组合检查，原批准不转移。若只剩清理重试，C 不为此等待，仍引用 A 的资源不得删除。回放重复事件不增派、不重复扣费。
 
 ## 4　确定性执行与唤醒边界（核心规则）
 
@@ -157,10 +177,10 @@ stateDiagram-v2
 ```
 
 1. 宿主从当前 Run 和 Attempt 核验上报者、项目、工单及证据归属。记录报告与已验证工作快照的引用。没有安全快照时保留原工作区并标为待恢复。暂缓 B 及依赖 B 新成果的交付，C 继续。先请求有序停写，确认后释放执行资源；无法确认时沿用 §5 隔离旧代，禁止在原目录重派。
-2. 在执行中的计划上试加 `B.depends_on += A`。校验任务存在、作用域、交付条件、自依赖及全图环路。若 A 已依赖 B，向主控返回最短可解释的环路和冲突证据。若 A 已交付，先核对 B 的实际基线是否包含该产物，不能盲目重跑 A。若 A 已取消或失败且无恢复路径，立即上报。
+2. 在执行中的计划上试加 `B.depends_on += Dependency(A, 所需事实, 产物版本约束)`。校验任务存在、作用域、交付条件、自依赖及全图环路。若 A 已依赖 B，向主控返回最短可解释的环路和冲突证据。若 A 已交付，先核对 B 的实际基线是否包含该产物，不能盲目重跑 A。若 A 已取消或失败且无恢复路径，立即上报。
 3. 默认由当前主控确认。只有计划预先授权、同一计划内已登记任务、可由结构化证据核实、仅增加等待约束且不改变目标、权限、预算、审批或已发布结果时，宿主才可自动追加。移除依赖、引入新任务、放宽验收、改变接口方案或影响已合入内容均需主控决定，越出用户授权时再交用户。无法识别具体前置任务时只记录问题，不猜任务 ID。
 4. 在一次事务内复核 `control_epoch`、计划版本、任务状态与幂等键，保存变更前后差异、证据、决定者、原因和新版本。并发修订只允许一个基于旧版提交，其他请求在新图上重验。相同请求重放返回原回执，过期调度不得启动。已在途的合并或推送先对账，不自动回滚。撤销修订通过新版本完成。
-5. 按受影响范围重算可运行集合。B 回到 `Pending`，直到 A 满足 §3.1 的交付条件。若已完成的节点或其下游证据受影响，保留历史并标记需重验。恢复前核对最新基线、授权、输入版本、剩余预算和旧写入者。复用 B 的工作笔记、有效补丁和已有测试证据，冲突时请求处理。新执行走正常准入，不能重复扣次、免费重派或重置返工上限。单纯报告依赖不算一次审查返工。
+5. 按受影响范围重算可运行集合。B 回到 `Pending`，直到 A 满足 §3.2 中修订后的边条件。若已完成的节点或其下游证据受影响，保留历史并标记需重验。恢复前核对最新基线、授权、输入版本、剩余预算和旧写入者。复用 B 的工作笔记、有效补丁和已有测试证据，冲突时请求处理。新执行走正常准入，不能重复扣次、免费重派或重置返工上限。单纯报告依赖不算一次审查返工。
 
 等待按 §4.1 事件驱动。上游交付、取消、明确失败或授权改变时重新判断。主控离线时保留待确认事项和恢复资料，不阻塞无关节点。重启后从版本和未决请求恢复，不从自然语言聊天推断已批准。
 

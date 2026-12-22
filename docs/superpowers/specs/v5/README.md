@@ -1,5 +1,7 @@
 # Polyclave v5　架构与执行优化设计集
 
+2026-12-22 00:01-05:00 · 第十一轮 · 基线 `95fd452b` · [执行依赖](37-host-autonomous-scheduling.md) · [联合交付](40-delivery-recovery.md) · [恢复与职责移交](50-durable-execution.md) · [53 项独立台账](../../plans/v5/59-audit.md)。本次更新设计和旧口径，未交付运行能力。
+
 [本轮设计复核与处置](../../audits/batch8-9/design-review-disposition.md) · [六项用户决定](11-decisions.md#设计复核后的六项决定)
 
 ## 如何判读实施状态
@@ -63,7 +65,7 @@
 
 2026-12-20 05:45（UTC−05:00） · [D38 代码智能服务与多 Agent 协同分析](38-code-intelligence.md) · Rust 起步，衔接 D37 §8 动态依赖。D37 §9 低成本辅助模型可选，语义查询不依赖该模型。
 
-2026-12-20 05:20（UTC−05:00） · [D36 三种主控模式与统一交接](36-hub-control-modes.md) · [D37 宿主自动调度与确定性执行引擎](37-host-autonomous-scheduling.md) · 同步修订 [D35](35-external-reviewer.md)。用户正式确认 Gemini App Neon 接管并恢复开发，确立内部/外部/混合三种长期主控模式与宿主自动调度架构，暂缓 App 原生 Hub 适配器（保留 M09），不做 Gmail 自动唤醒与单独额度实验。
+2026-12-20 05:20（UTC−05:00） · [D36 三种主控模式与统一交接](36-hub-control-modes.md) · [D37 宿主自动调度与确定性执行引擎](37-host-autonomous-scheduling.md) · 同步修订 [D35](35-external-reviewer.md)。当时用户确认 Gemini App Neon 接管并恢复开发（该授权已结束，现按 [NEXT](../../../../NEXT.md) 暂停），确立内部/外部/混合三种长期主控模式与宿主自动调度架构，暂缓 App 原生 Hub 适配器（保留 M09），不做 Gmail 自动唤醒与单独额度实验。
 
 2026-12-20 04:57（UTC−05:00） · [D35 外部接管与宿主交付](35-external-reviewer.md) · 05:02 修订，Neon 先接手，再核验 App 直连 Hub。五批完善自动化。
 
