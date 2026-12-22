@@ -14,6 +14,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::time::Duration;
+use tokio::time::Instant;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NotificationMetadata {
@@ -203,6 +204,9 @@ pub trait PrivateNotifier: Send + Sync {
     ) -> NotifyFuture<'a>;
 }
 
+/// Limit for one send, and for all the sends to one channel in one tick.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct HttpPrivateNotifier {
     http: reqwest::Client,
 }
@@ -211,7 +215,7 @@ impl HttpPrivateNotifier {
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(5))
+            .timeout(SEND_TIMEOUT)
             .build()
             .map_err(|_| Error::Transport)?;
         Ok(Self { http })
@@ -381,15 +385,14 @@ const RETRY_DELAYS_SECS: [u64; 4] = [5, 30, 120, 600];
 
 /// Sends each enabled channel the metadata-only wakeups after its stored
 /// position, which moves past a wakeup only once the provider accepts it or it
-/// is given up. Delivery may repeat. Events at or before `after_seq` are skipped
-/// for good.
+/// is given up. Delivery may repeat. Channels take turns, and each gets at most
+/// `SEND_TIMEOUT` per call, so a slow one delays the rest by no more than that.
 ///
 /// Returns `(settled_cursor, delivered_count)`. No enabled channel has a wakeup
-/// pending at or before the cursor, so it is safe to pass back as `after_seq`.
+/// pending at or before the cursor.
 pub async fn dispatch_pending_notifications(
     store: &Store,
     notifier: &dyn PrivateNotifier,
-    after_seq: i64,
 ) -> Result<(i64, usize)> {
     // Read before the channel list: a channel added later starts at or after it.
     let mut settled: i64 = store
@@ -405,8 +408,7 @@ pub async fn dispatch_pending_notifications(
         .map_err(|_| Error::Store)?;
     let mut delivered = 0usize;
     for channel in channels.iter().filter(|c| c.enabled) {
-        let position =
-            dispatch_channel(store, notifier, &channel.id, after_seq, &mut delivered).await;
+        let position = dispatch_channel(store, notifier, &channel.id, &mut delivered).await;
         if let Some(position) = position.map_err(|_| Error::Store)? {
             settled = settled.min(position);
         }
@@ -419,18 +421,11 @@ async fn dispatch_channel(
     store: &Store,
     notifier: &dyn PrivateNotifier,
     id: &str,
-    after_seq: i64,
     delivered: &mut usize,
 ) -> polyclave_store::Result<Option<i64>> {
-    let Some(mut state) = store.notification_delivery(id)? else {
+    let Some(state) = store.notification_delivery(id)? else {
         return Ok(None);
     };
-    if state.position < after_seq {
-        if !store.advance_notification(id, state.position, after_seq)? {
-            return Ok(Some(state.position));
-        }
-        (state.position, state.due) = (after_seq, true);
-    }
     let mut position = state.position;
     if !state.due {
         return Ok(Some(position));
@@ -447,6 +442,8 @@ async fn dispatch_channel(
         return Ok(Some(position));
     };
     let head = events.last().map_or(position, |e| e.seq);
+    let deadline = Instant::now() + SEND_TIMEOUT;
+    let mut first = true;
     for ev in events {
         let topic = serde_json::to_value(ev.topic)?;
         let Some(mut meta) = topic
@@ -463,7 +460,22 @@ async fn dispatch_channel(
         if current.position != position {
             return Ok(Some(current.position));
         }
-        match notifier.notify(&current.channel, &meta).await {
+        // The first send has the whole timeout, so its outcome counts. A later
+        // one that outlasts the tick is dropped, uncounted, and sent first next
+        // time.
+        let send = notifier.notify(&current.channel, &meta);
+        let sent = if first {
+            first = false;
+            send.await
+        } else if Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, send).await {
+                Ok(sent) => sent,
+                Err(_) => return Ok(Some(position)),
+            }
+        } else {
+            return Ok(Some(position));
+        };
+        match sent {
             Ok(()) => {
                 *delivered += 1;
                 if !store.advance_notification(id, position, ev.seq)? {
@@ -695,7 +707,7 @@ mod tests {
             })
             .unwrap();
         let notifier = HttpPrivateNotifier::new().unwrap();
-        let (_, delivered) = dispatch_pending_notifications(&store, &notifier, 0)
+        let (_, delivered) = dispatch_pending_notifications(&store, &notifier)
             .await
             .unwrap();
         server.abort();
@@ -808,7 +820,7 @@ mod tests {
             .unwrap();
 
         let notifier = HttpPrivateNotifier::new().unwrap();
-        let (cursor, delivered) = dispatch_pending_notifications(&store, &notifier, 0)
+        let (cursor, delivered) = dispatch_pending_notifications(&store, &notifier)
             .await
             .unwrap();
         assert_eq!(delivered, 1);
@@ -817,7 +829,7 @@ mod tests {
         assert_eq!(seen.lock().unwrap()[0].entity_id, "r777");
 
         // Second tick at the updated cursor does not re-send.
-        let (cursor2, delivered2) = dispatch_pending_notifications(&store, &notifier, cursor)
+        let (cursor2, delivered2) = dispatch_pending_notifications(&store, &notifier)
             .await
             .unwrap();
         assert_eq!(cursor2, cursor);
@@ -999,9 +1011,9 @@ mod tests {
             .unwrap();
     }
 
-    /// One daemon tick: the returned cursor is passed back in.
+    /// One daemon tick, keeping the returned cursor.
     async fn tick(store: &Store, provider: &dyn PrivateNotifier, cursor: &mut i64) {
-        *cursor = dispatch_pending_notifications(store, provider, *cursor)
+        *cursor = dispatch_pending_notifications(store, provider)
             .await
             .unwrap()
             .0;
@@ -1111,6 +1123,91 @@ mod tests {
         attention(&store, "after-removal");
         tick(&store, &provider, &mut cursor).await;
         assert!(provider.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_added_by_an_older_binary_starts_at_the_journal_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sqlite");
+        let store = Store::open(&path).unwrap();
+        let lost = attention(&store, "lost");
+        attention(&store, "retained");
+        // The insert of a binary without the progress columns, on a trimmed journal.
+        store
+            .write(move |db| {
+                db.execute_batch(&format!(
+                    "DELETE FROM change_log WHERE seq <= {lost};
+                     INSERT INTO notification_channels
+                       (id, kind, label, endpoint, topic, enabled, created_at)
+                     VALUES ('old','ntfy','Local','{ENDPOINT}','poly',1,'now');"
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let provider = FakeProvider::default();
+        let mut cursor = 0;
+        tick(&store, &provider, &mut cursor).await;
+        assert!(provider.take().is_empty());
+        assert!(store.notification_failures("old").unwrap().is_empty());
+        attention(&store, "after");
+        tick(&store, &provider, &mut cursor).await;
+        assert_eq!(provider.take(), ["after"]);
+    }
+
+    /// Channel `slow` accepts one wakeup and never answers another.
+    #[derive(Default)]
+    struct StallingProvider(Mutex<Vec<(String, String)>>);
+
+    impl PrivateNotifier for StallingProvider {
+        fn notify<'a>(
+            &'a self,
+            channel: &'a NotificationChannelDto,
+            meta: &'a NotificationMetadata,
+        ) -> NotifyFuture<'a> {
+            Box::pin(async move {
+                let stall = {
+                    let mut sent = self.0.lock().unwrap();
+                    let stall = channel.id == "slow" && sent.iter().any(|(id, _)| id == "slow");
+                    sent.push((channel.id.clone(), meta.entity_id.clone()));
+                    stall
+                };
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_channel_gives_up_its_turn_after_the_send_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("notify.sqlite")).unwrap();
+        // Channels are served newest first, so `slow` goes before `ok`.
+        channel(&store, "ok", ENDPOINT, true);
+        channel(&store, "slow", ENDPOINT, true);
+        let first = attention(&store, "r1");
+        attention(&store, "r2");
+        let provider = StallingProvider::default();
+        let (_, delivered) = tokio::time::timeout(
+            SEND_TIMEOUT * 4,
+            dispatch_pending_notifications(&store, &provider),
+        )
+        .await
+        .expect("the stalled channel held the others back")
+        .unwrap();
+        assert_eq!(delivered, 3);
+        let sent = provider.0.lock().unwrap().clone();
+        let expected = [("slow", "r1"), ("slow", "r2"), ("ok", "r1"), ("ok", "r2")];
+        assert_eq!(
+            sent,
+            expected.map(|(id, entity)| (id.to_owned(), entity.to_owned()))
+        );
+        let slow = store.notification_delivery("slow").unwrap().unwrap();
+        assert_eq!((slow.position, slow.attempts, slow.due), (first, 0, true));
     }
 
     #[tokio::test]

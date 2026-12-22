@@ -2711,15 +2711,6 @@ impl Hub {
         let Ok(notifier) = polyclave_hub::notify::HttpPrivateNotifier::new() else {
             return;
         };
-        let mut cursor: i64 = self
-            .store
-            .read(|db| {
-                db.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
-                    r.get(0)
-                })
-                .map_err(Into::into)
-            })
-            .unwrap_or(0);
         let store = self.store.clone();
         let (tx, mut rx) = watch::channel(false);
         let handle = tokio::spawn(async move {
@@ -2733,15 +2724,12 @@ impl Hub {
                         }
                     }
                     _ = tick.tick() => {
-                        if let Ok((next_seq, _)) = polyclave_hub::notify::dispatch_pending_notifications(
+                        // Progress is stored per channel; an error is retried next tick.
+                        let _ = polyclave_hub::notify::dispatch_pending_notifications(
                             &store,
                             &notifier,
-                            cursor,
                         )
-                        .await
-                        {
-                            cursor = next_seq;
-                        }
+                        .await;
                     }
                 }
             }

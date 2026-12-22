@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS notification_channels (
 
 /// Per-channel delivery state. `position` is the last `change_log.seq` settled
 /// for the channel; `attempts` and `retry_at` belong to the next wakeup after
-/// it. Channels that predate the columns start at the current journal head.
+/// it. Position 0 means never positioned: the channel predates the columns, or
+/// an older binary added it after a rollback. Both start at the journal head.
 pub(crate) fn upgrade_notification_progress(db: &Connection) -> Result<()> {
     let present: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notification_channels') WHERE name='position')",
@@ -73,10 +74,13 @@ pub(crate) fn upgrade_notification_progress(db: &Connection) -> Result<()> {
         db.execute_batch(
             "ALTER TABLE notification_channels ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE notification_channels ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE notification_channels ADD COLUMN retry_at TEXT;
-             UPDATE notification_channels SET position=(SELECT COALESCE(MAX(seq),0) FROM change_log);",
+             ALTER TABLE notification_channels ADD COLUMN retry_at TEXT;",
         )?;
     }
+    db.execute_batch(
+        "UPDATE notification_channels SET position=(SELECT COALESCE(MAX(seq),0) FROM change_log)
+         WHERE position=0;",
+    )?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS notification_failures (
            channel_id  TEXT NOT NULL,
@@ -893,7 +897,7 @@ impl Store {
             // head so that it is not flooded with what happened before.
             db.execute(
                 "INSERT INTO notification_channels (id, kind, label, endpoint, topic, enabled, created_at, position)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT COALESCE(MAX(seq),0) FROM change_log))
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
                  ON CONFLICT(id) DO UPDATE SET
                    position=CASE WHEN notification_channels.enabled=0 AND excluded.enabled=1
                      THEN excluded.position ELSE notification_channels.position END,
@@ -909,11 +913,17 @@ impl Store {
                 params![id, kind_str, input.label, input.endpoint, input.topic, enabled, ts],
             )?;
             let dto = read_channel(db, &id)?;
-            Store::append_change(
+            let seq = Store::append_change(
                 db,
                 ChangeTopic::Notification,
                 &dto.id,
                 &serde_json::to_value(&dto)?,
+            )?;
+            // Position 0 (new or re-enabled above) starts after this change, so
+            // a row written here never keeps 0, even on an empty journal.
+            db.execute(
+                "UPDATE notification_channels SET position=?2 WHERE id=?1 AND position=0",
+                params![dto.id, seq],
             )?;
             Ok(dto)
         })

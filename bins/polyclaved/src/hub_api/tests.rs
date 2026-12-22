@@ -7076,7 +7076,7 @@ async fn notification_dispatcher_delivers_metadata_only_for_attention_changes() 
         .unwrap();
 
     let notifier = HttpPrivateNotifier::new().unwrap();
-    let (_cursor, delivered) = dispatch_pending_notifications(&store, &notifier, 0)
+    let (_cursor, delivered) = dispatch_pending_notifications(&store, &notifier)
         .await
         .unwrap();
     assert_eq!(delivered, 1);
