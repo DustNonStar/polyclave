@@ -3,7 +3,11 @@ use crate::runs::reclaim::Step;
 use std::{fs, process::Command, time::SystemTime};
 
 fn git(dir: &Path, args: &[&str]) -> String {
+    // As in production, no setting of the host applies: Git for Windows would
+    // rewrite line endings.
     let out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
         .arg("-C")
         .arg(dir)
         .args([
@@ -226,6 +230,26 @@ fn each_difference_keeps_the_worktree() {
         }),
         ("a file among the refs", Kept::GitState, |w| {
             fs::write(w.join(".git/refs/notes"), "only copy").unwrap()
+        }),
+        ("a loose object with other content", Kept::GitState, |w| {
+            let loose = |file: &str| {
+                let oid = git(w, &["rev-parse", &format!("HEAD:{file}")]);
+                w.join(".git/objects").join(&oid[..2]).join(&oid[2..])
+            };
+            let (added, other) = (loose("added"), loose("dir/source"));
+            fs::remove_file(&added).unwrap();
+            fs::copy(other, added).unwrap();
+        }),
+        ("objects of another folder", Kept::GitState, |w| {
+            fs::create_dir_all(w.join(".git/objects/info")).unwrap();
+            fs::write(w.join(".git/objects/info/alternates"), "elsewhere\n").unwrap();
+        }),
+        ("an index of a pack without them", Kept::GitState, |w| {
+            fs::create_dir_all(w.join(".git/objects/pack")).unwrap();
+            fs::write(w.join(".git/objects/pack/pack-0.rev"), "only copy").unwrap();
+        }),
+        ("repository spelled .GIT", Kept::GitState, |w| {
+            fs::rename(w.join(".git"), w.join(".GIT")).unwrap();
         }),
         ("gitdir elsewhere", Kept::GitState, |w| {
             fs::rename(w.join(".git"), w.with_extension("gitdir")).unwrap();
@@ -685,4 +709,134 @@ fn an_uncommitted_change_and_a_missing_mirror_commit_keep_a_due_worktree() {
     f.sql("UPDATE runs SET result_sha='0123456789012345678901234567890123456789'");
     assert_eq!(kept(&f.pass()), [("missing_commit", 1)]);
     assert!(f.worktree.join("added").exists());
+}
+
+/// Branch cleanup deletes these refs after a confirmed merge, at any time.
+fn drop_run_refs(f: &Finished) {
+    let mirror = f.mirror();
+    for name in [
+        format!("refs/heads/agent/{}/a1", f.run),
+        format!("refs/bases/{}", f.run),
+    ] {
+        git(&mirror, &["update-ref", "-d", &name]);
+    }
+}
+
+fn prune(mirror: &Path) {
+    git(mirror, &["gc", "--quiet", "--prune=now"]);
+}
+
+#[test]
+fn a_reclaimed_result_outlives_the_refs_of_its_run() {
+    for at in [Step::Proven, Step::Moved, Step::Marked] {
+        let f = finished();
+        let mirror = f.mirror();
+        let sweep = f.pass_with(&f.runs, &|step| {
+            if step == at {
+                drop_run_refs(&f);
+                // Before the ref is written, nothing keeps the commit.
+                if at != Step::Proven {
+                    prune(&mirror);
+                }
+            }
+        });
+        assert_eq!(sweep.removed, 1, "{at:?}: {sweep:?}");
+        let name = format!("refs/reclaimed/{}/a1", f.run);
+        assert_eq!(git(&mirror, &["rev-parse", &name]), f.result);
+        prune(&mirror);
+        let clean = f.state.join("clean");
+        let paths = [mirror.to_str().unwrap(), clean.to_str().unwrap()];
+        git(
+            &f.state,
+            &["clone", "-q", "--no-checkout", paths[0], paths[1]],
+        );
+        git(&clean, &["checkout", "-q", &f.result]);
+        assert_eq!(fs::read_to_string(clean.join("added")).unwrap(), "added\n");
+    }
+}
+
+#[test]
+fn without_the_reclaimed_ref_there_is_no_removal() {
+    // Pruned before the ref is written.
+    let f = finished();
+    let sweep = f.pass_with(&f.runs, &|step| {
+        if step == Step::Proven {
+            drop_run_refs(&f);
+            prune(&f.mirror());
+        }
+    });
+    assert_eq!(kept(&sweep), [("reference_failed", 1)]);
+    assert_eq!((sweep.eligible, sweep.removed), (1, 0));
+    assert!(f.worktree.join("added").exists());
+
+    // Gone before the second proof, though the Run's own refs remain.
+    let f = finished();
+    let name = format!("refs/reclaimed/{}/a1", f.run);
+    let sweep = f.pass_with(&f.runs, &|step| {
+        if step == Step::Moved {
+            git(&f.mirror(), &["update-ref", "-d", &name]);
+        }
+    });
+    assert_eq!(kept(&sweep), [("missing_commit", 1)]);
+    assert!(f.worktree.join("added").exists());
+    assert_eq!(f.quarantines(), 0);
+    assert_eq!(f.pass().removed, 1);
+}
+
+#[test]
+fn a_pass_reads_a_whole_mirror_once() {
+    let f = finished();
+    let (_, second, _) = attempt(&f.runs, &f.store, &f.repo(), "second", None);
+    let mirror = f.mirror();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counted, of) = (reads.clone(), mirror.into_os_string());
+    let git = f.runs.git.with_git_output(move |mut command| {
+        let args: Vec<_> = command.get_args().collect();
+        if args.contains(&of.as_os_str()) && args.contains(&std::ffi::OsStr::new("fsck")) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(command.output()?)
+    });
+    let runs = RunManager::new(f.store.clone(), Arc::new(git));
+    let sweep = f.pass_with(&runs, &|_| {});
+    assert_eq!(sweep.removed, 2, "{sweep:?}");
+    assert!(!f.worktree.exists() && !second.exists());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_busy_worktree_does_not_hide_a_failed_one() {
+    let f = finished();
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.pass_with(&f.runs, &|step| assert!(step != Step::Marked, "stop"))
+    }));
+    assert!(interrupted.is_err());
+    attempt(&f.runs, &f.store, &f.repo(), "second", None);
+    let busy = f.runs.with_project_delete(|| Ok(f.pass())).unwrap();
+    assert_eq!(kept(&busy), [("busy", 1)]);
+    assert!(busy.only_interrupted(), "{busy:?}");
+
+    // Another interrupted removal, of a directory that was replaced.
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.pass_with(&f.runs, &|step| assert!(step != Step::Marked, "stop"))
+    }));
+    assert!(interrupted.is_err());
+    let claimed = f.receipts().into_iter().find(|p| p.is_dir()).unwrap();
+    fs::rename(&claimed, f.state.join("elsewhere")).unwrap();
+    fs::create_dir(&claimed).unwrap();
+    attempt(&f.runs, &f.store, &f.repo(), "third", None);
+    let sweep = f.runs.with_project_delete(|| Ok(f.pass())).unwrap();
+    assert_eq!(kept(&sweep), [("busy", 1), ("removal_failed", 1)]);
+    assert!(!sweep.only_interrupted(), "{sweep:?}");
+}
+
+#[test]
+fn unmarked_names_are_logged_again_only_when_they_change() {
+    let f = finished();
+    let (one, two) = (vec!["a-a1".to_owned()], vec!["b-a1".to_owned()]);
+    assert!(f.runs.unmarked_changed(&one).unwrap());
+    assert!(!f.runs.unmarked_changed(&one).unwrap());
+    assert!(f.runs.unmarked_changed(&two).unwrap());
+    // A new daemon logs them once more.
+    assert!(f.restarted().unmarked_changed(&two).unwrap());
 }

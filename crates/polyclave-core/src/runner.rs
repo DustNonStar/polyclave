@@ -254,7 +254,7 @@ impl TurnRunner {
                     sweep.bytes,
                     sweep.kept,
                 );
-                let partial = sweep.kept.contains_key("busy");
+                let partial = sweep.only_interrupted();
                 let kept: Vec<_> = sweep
                     .kept
                     .iter()

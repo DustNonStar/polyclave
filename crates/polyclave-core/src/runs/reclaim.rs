@@ -5,6 +5,12 @@
 //! bytes (`--no-filters`). The worktree's index is never consulted, so
 //! `assume-unchanged`, `skip-worktree`, ignore rules and filters hide nothing.
 //! What cannot be shown to be in the mirror keeps the worktree.
+//!
+//! Branch cleanup may delete the mirror refs of a delivered Run at any time,
+//! and Git may then prune its commits. Before a worktree is removed, the host
+//! therefore keeps the matched commit under `refs/reclaimed/<run>/a<n>`, a
+//! prefix that no cleanup lists. The ref stays, also when the worktree is put
+//! back, and goes with the mirror when its project is deleted.
 
 use super::*;
 use crate::worktree::BuildReceipt;
@@ -86,6 +92,13 @@ impl Kept {
 
 pub(crate) type Proof = std::result::Result<(), Kept>;
 
+/// The commit of the mirror that a worktree equals, or why it stays.
+type Matched = std::result::Result<String, Kept>;
+
+/// Which mirrors fsck read without fault in one pass. Reading a whole mirror is
+/// slow, so it happens once per pass. Reachability is checked for every proof.
+pub(crate) type Fsck = HashMap<PathBuf, bool>;
+
 fn unreadable<E>(_: E) -> Kept {
     Kept::Unreadable
 }
@@ -139,10 +152,14 @@ fn walk(root: &Path) -> std::result::Result<Files, Kept> {
             let name = bytes_of(&entry.file_name())?;
             path.extend_from_slice(&name);
             if name.eq_ignore_ascii_case(b".git") {
-                if prefix.is_empty() {
-                    continue;
+                if !prefix.is_empty() {
+                    return Err(Kept::NestedRepository);
                 }
-                return Err(Kept::NestedRepository);
+                // Another spelling is not the directory that is checked below.
+                if name != b".git" {
+                    return Err(Kept::GitState);
+                }
+                continue;
             }
             let meta = std::fs::symlink_metadata(entry.path()).map_err(unreadable)?;
             if meta.is_dir() {
@@ -179,12 +196,13 @@ fn relative(path: &[u8]) -> std::result::Result<PathBuf, Kept> {
     }
 }
 
-/// The object IDs stored in a worktree's `.git`, loose and packed. Only what
-/// Git itself writes there may be present.
+/// The object IDs stored in a worktree's `.git`, loose and packed, and one of
+/// the loose ones. Only what Git itself writes there may be present. The content
+/// of packed objects is verified here, that of loose ones is not.
 fn stored_objects(
     git: &dyn Fn(&[&OsStr]) -> std::result::Result<Output, Kept>,
     git_dir: &Path,
-) -> std::result::Result<HashSet<String>, Kept> {
+) -> std::result::Result<(HashSet<String>, Option<String>), Kept> {
     const OWN_FILES: [&str; 7] = [
         "HEAD",
         "config",
@@ -195,6 +213,7 @@ fn stored_objects(
         "COMMIT_EDITMSG",
     ];
     let mut objects = HashSet::new();
+    let mut loose = None;
     let mut packs: HashMap<String, (bool, Option<PathBuf>)> = HashMap::new();
     let mut pending = vec![(git_dir.to_path_buf(), Vec::<String>::new())];
     while let Some((dir, above)) = pending.pop() {
@@ -236,12 +255,17 @@ fn stored_objects(
                         packs.entry(stem.to_owned()).or_default().1 = Some(entry.path());
                         true
                     }
-                    Some((_, "rev")) => true,
+                    // Only beside its pack and index.
+                    Some((stem, "rev")) => {
+                        packs.entry(stem.to_owned()).or_default();
+                        true
+                    }
                     _ => false,
                 },
                 ["objects", start, rest] if start.len() == 2 => {
                     let oid = format!("{start}{rest}");
                     let valid = is_oid(&oid);
+                    loose = Some(oid.clone());
                     objects.insert(oid);
                     valid
                 }
@@ -268,18 +292,57 @@ fn stored_objects(
                 .map(str::to_owned),
         );
     }
-    Ok(objects)
+    Ok((objects, loose))
 }
 
 impl MirrorManager {
+    /// Hashes every object stored below `objects` again, since a loose one is
+    /// only listed by its file name. Git runs in an empty repository of the
+    /// host that borrows them, so that no setting of the worktree applies.
+    fn verify_objects(&self, objects: &Path, one: &str) -> Proof {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let name = format!("fsck-{}", uuid::Uuid::new_v4().simple());
+        let scratch = Scratch(self.root.join("commit-stage").join(name));
+        let git = |dir: &Path, args: &[&OsStr]| self.git(dir, args).map_err(unreadable);
+        let mut init: Vec<&OsStr> = ["init", "--bare", "--template="].map(OsStr::new).into();
+        init.push(scratch.0.as_os_str());
+        if !git(&self.root, &init)?.status.success() {
+            return Err(Kept::Unreadable);
+        }
+        // One path per line.
+        let mut line = objects.as_os_str().as_encoded_bytes().to_vec();
+        if line.contains(&b'\n') {
+            return Err(Kept::Unreadable);
+        }
+        line.push(b'\n');
+        std::fs::write(scratch.0.join("objects/info/alternates"), line).map_err(unreadable)?;
+        let fsck = ["fsck", "--full", "--no-dangling", "--no-progress"].map(OsStr::new);
+        if !git(&scratch.0, &fsck)?.status.success() {
+            return Err(Kept::GitState);
+        }
+        // Git skips a borrowed folder that it cannot use, and fsck then passes.
+        let seen = git(&scratch.0, &["cat-file", "-e", one].map(OsStr::new))?;
+        if !seen.status.success() {
+            return Err(Kept::Unreadable);
+        }
+        Ok(())
+    }
+
     /// Proves that `checkout` holds nothing that the mirror does not: its files
     /// are exactly one of `commits`, and its `.git` stores no other object.
-    pub(crate) fn prove_checkout(
+    /// Returns that commit.
+    fn prove_checkout(
         &self,
         checkout: &Path,
         mirror: &Path,
         commits: &[String],
-    ) -> Proof {
+        fsck: &mut Fsck,
+    ) -> Matched {
         if !std::fs::symlink_metadata(mirror).is_ok_and(|m| m.is_dir()) {
             return Err(Kept::MissingCommit);
         }
@@ -294,7 +357,7 @@ impl MirrorManager {
 
         let mut hashes = HashMap::new();
         let mut first = None;
-        let matched = commits.iter().any(|commit| {
+        let matched = commits.iter().find(|commit| {
             let result = if reachable.contains(commit.as_str()) {
                 self.compare(checkout, mirror, commit, &files, &mut hashes)
             } else {
@@ -308,20 +371,32 @@ impl MirrorManager {
                 }
             }
         });
-        if !matched {
+        let Some(matched) = matched else {
             return Err(first.unwrap_or(Kept::MissingCommit));
-        }
+        };
 
-        let stored = stored_objects(&git, &checkout.join(".git"))?;
+        let git_dir = checkout.join(".git");
+        let (stored, loose) = stored_objects(&git, &git_dir)?;
         if stored.iter().any(|oid| !reachable.contains(oid.as_str())) {
             return Err(Kept::UnsavedObjects);
         }
+        if let Some(one) = loose {
+            self.verify_objects(&git_dir.join("objects"), &one)?;
+        }
         // Reads and re-hashes every object of the mirror, so it comes last.
-        let checked = git(&["fsck", "--full", "--no-dangling", "--no-progress"].map(OsStr::new))?;
-        if !checked.status.success() {
+        let complete = match fsck.get(mirror) {
+            Some(complete) => *complete,
+            None => {
+                let args = ["fsck", "--full", "--no-dangling", "--no-progress"].map(OsStr::new);
+                let complete = git(&args)?.status.success();
+                fsck.insert(mirror.to_path_buf(), complete);
+                complete
+            }
+        };
+        if !complete {
             return Err(Kept::MirrorIncomplete);
         }
-        Ok(())
+        Ok(matched.clone())
     }
 
     /// Whether the files of `checkout` are exactly those of `commit`.
@@ -432,16 +507,21 @@ impl RunManager {
                 |r| r.get(0),
             )?)
         })?;
-        self.prove_attempt_at(run_id, attempt_no, Path::new(&path))
+        let path = Path::new(&path);
+        let proof = self.prove_attempt_at(run_id, attempt_no, path, None, &mut Fsck::new())?;
+        Ok(proof.map(drop))
     }
 
-    /// The proof for one Attempt, with its files at `checkout`.
-    pub(crate) fn prove_attempt_at(
+    /// The proof for one Attempt, with its files at `checkout`. With `held`,
+    /// only that commit, which a ref of the host keeps, can prove it.
+    fn prove_attempt_at(
         &self,
         run_id: &str,
         attempt_no: u32,
         checkout: &Path,
-    ) -> Result<Proof> {
+        held: Option<&str>,
+        fsck: &mut Fsck,
+    ) -> Result<Matched> {
         let run = self.get(run_id)?;
         if !matches!(run.status, RunStatus::Done | RunStatus::Failed) {
             return Ok(Err(Kept::NotFinished));
@@ -471,7 +551,13 @@ impl RunManager {
         // The accepted Attempt must still match its result. Another one may
         // match its own branch in the mirror, or the commit it started from.
         let commits = match &run.result_sha {
-            Some(result) if run.accepted_attempt_id == Some(id) => vec![result.clone()],
+            Some(result) if run.accepted_attempt_id == Some(id) => {
+                if held.is_some_and(|held| held != result) {
+                    return Ok(Err(Kept::MissingCommit));
+                }
+                vec![result.clone()]
+            }
+            _ if held.is_some() => held.map(str::to_owned).into_iter().collect(),
             _ => {
                 let tip = self.git.ref_tip(mirror, &attempt.full_ref()).ok().flatten();
                 tip.into_iter()
@@ -480,7 +566,14 @@ impl RunManager {
                     .collect()
             }
         };
-        Ok(self.git.prove_checkout(checkout, mirror, &commits))
+        Ok(self.git.prove_checkout(checkout, mirror, &commits, fsck))
+    }
+
+    /// The mirror of one Attempt and the ref that keeps its reclaimed commit.
+    fn reclaimed_ref(&self, run_id: &str, attempt_no: u32) -> Result<(PathBuf, String)> {
+        let attempt = self.attempt_git(&self.get(run_id)?, attempt_no)?;
+        let name = format!("refs/reclaimed/{run_id}/a{attempt_no}");
+        Ok((attempt.run.mirror, name))
     }
 
     /// Removes the marked worktrees whose retention ended and that are proven
@@ -508,13 +601,14 @@ impl RunManager {
             sweep.keep("invalid_receipt");
         }
         let mut marked = HashSet::new();
+        let mut fsck = Fsck::new();
         for receipt in receipts {
             marked.insert((receipt.run_id().to_owned(), receipt.attempt_no()));
             if self.ensure_accepting().is_err() {
                 break;
             }
             let kept = self
-                .reclaim_one(&receipt, now, jobs, reached)
+                .reclaim_one(&receipt, now, jobs, &mut fsck, reached)
                 .unwrap_or_else(|e| {
                     eprintln!("worktree retained: {e}");
                     Some("unreadable")
@@ -523,7 +617,7 @@ impl RunManager {
                 // These are failures of the job, not protected worktrees.
                 sweep.eligible += usize::from(matches!(
                     reason,
-                    "unreadable" | "claim_failed" | "restore_failed"
+                    "unreadable" | "reference_failed" | "claim_failed" | "restore_failed"
                 ));
                 sweep.keep(reason);
             }
@@ -552,13 +646,24 @@ impl RunManager {
             }
         }
         let unmarked = self.unmarked_worktrees(&marked)?;
-        if !unmarked.is_empty() {
+        if self.unmarked_changed(&unmarked)? && !unmarked.is_empty() {
             eprintln!("worktrees that need approval: {}", unmarked.join(" "));
         }
         for _ in unmarked {
             sweep.keep("needs_approval");
         }
         Ok(sweep)
+    }
+
+    /// Whether these are other names than the last pass of this process saw, so
+    /// that the hourly pass does not log them again.
+    pub(crate) fn unmarked_changed(&self, names: &[String]) -> Result<bool> {
+        let mut logged = self.unmarked_logged.lock().map_err(|_| Error::Closed)?;
+        let changed = *logged != names;
+        if changed {
+            *logged = names.to_vec();
+        }
+        Ok(changed)
     }
 
     /// The Attempts with a worktree that no host marked at its creation. Their
@@ -590,6 +695,7 @@ impl RunManager {
         receipt: &BuildReceipt,
         now: i64,
         jobs: Option<&Mutex<crate::runner::Active>>,
+        fsck: &mut Fsck,
         reached: &dyn Fn(Step),
     ) -> Result<Option<&'static str>> {
         let io = |_| Error::Invalid("cannot inspect the worktree");
@@ -614,9 +720,10 @@ impl RunManager {
                 if !receipt.holds(path) {
                     return Ok(Some("replaced"));
                 }
-                if let Err(kept) = self.prove_attempt_at(run, number, path)? {
-                    return Ok(Some(kept.as_str()));
-                }
+                let matched = match self.prove_attempt_at(run, number, path, None, fsck)? {
+                    Ok(matched) => matched,
+                    Err(kept) => return Ok(Some(kept.as_str())),
+                };
                 reached(Step::Proven);
                 let _held = match self.reclaim_locks(jobs, run)? {
                     Ok(locks) => locks,
@@ -627,6 +734,14 @@ impl RunManager {
                 }
                 if !receipt.holds(path) {
                     return Ok(Some("replaced"));
+                }
+                // From here on the commit outlives the refs that branch cleanup
+                // deletes. This fails if Git has pruned it since the proof.
+                let (mirror, name) = self.reclaimed_ref(run, number)?;
+                let keep = ["update-ref", "--no-deref", &name, &matched];
+                let kept = self.git.git(&mirror, keep);
+                if !kept.is_ok_and(|out| out.status.success()) {
+                    return Ok(Some("reference_failed"));
                 }
                 if receipt.move_aside().is_err() {
                     return Ok(Some("claim_failed"));
@@ -642,10 +757,17 @@ impl RunManager {
         // The check right before the deletion mark.
         let mut kept = match self.retention(run, number, path, now)? {
             Some(why) => Some(why),
-            None => self
-                .prove_attempt_at(run, number, &aside)?
-                .err()
-                .map(Kept::as_str),
+            // Without the ref there is no removal.
+            None => {
+                let (mirror, name) = self.reclaimed_ref(run, number)?;
+                match self.git.ref_tip(&mirror, &name).ok().flatten() {
+                    Some(held) => self
+                        .prove_attempt_at(run, number, &aside, Some(&held), fsck)?
+                        .err()
+                        .map(Kept::as_str),
+                    None => Some(Kept::MissingCommit.as_str()),
+                }
+            }
         };
         let locks = match self.reclaim_locks(jobs, run)? {
             Ok(locks) => locks,

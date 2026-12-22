@@ -153,6 +153,12 @@ impl BuildDirSweep {
     fn keep(&mut self, reason: &'static str) {
         *self.kept.entry(reason).or_default() += 1;
     }
+
+    /// Whether a busy gate left work over and nothing eligible failed. A pass
+    /// with a failure is not partial, so that the failure is counted.
+    pub(crate) fn only_interrupted(&self) -> bool {
+        self.kept.contains_key("busy") && self.eligible == self.removed
+    }
 }
 
 /// What the exact-content pass left, skipped or found without content.
@@ -181,6 +187,8 @@ pub struct RunManager {
     cache_dir: PathBuf,
     gate: Arc<Mutex<()>>,
     closing: Arc<AtomicBool>,
+    /// The unmarked worktrees that were logged last.
+    unmarked_logged: Arc<Mutex<Vec<String>>>,
 }
 
 enum AdmissionPath {
@@ -679,6 +687,7 @@ impl RunManager {
             cache_dir,
             gate: Arc::new(Mutex::new(())),
             closing,
+            unmarked_logged: Arc::default(),
         }
     }
 

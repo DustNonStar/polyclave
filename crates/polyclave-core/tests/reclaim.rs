@@ -104,6 +104,14 @@ sleep 30 >/dev/null 2>&1 &
     assert!(!worktree.exists());
 
     let mirror = manager.git.mirror_path(std::path::Path::new(&run.repo_cwd));
+    // Branch cleanup deletes the refs of a delivered Run, and Git then prunes.
+    for name in [
+        format!("refs/heads/agent/{}/a1", run.id),
+        format!("refs/bases/{}", run.id),
+    ] {
+        git(&mirror, &["update-ref", "-d", &name]);
+    }
+    git(&mirror, &["gc", "--quiet", "--prune=now"]);
     let clean = root.join("clean");
     git(
         &root,
