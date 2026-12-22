@@ -117,3 +117,7 @@ The lead prepares a list of the old `target/` folders with ownership checks. Not
 ## Stage 0 report
 
 Bytes freed by a real Attempt, notices raised and missed, CI times per job before and after, test totals, Runs used per budget line, open actions, and what remains unverified. Then stop.
+
+Stage 1 candidates to list in the report. Listing them starts nothing, the user decides after the report:
+
+- Wake the external lead by vendor capability, confirmed as a candidate by the user on 2026-12-22, see [D37 §4.1](../specs/v5/37-host-autonomous-scheduling.md). The host stores the pending item first and then wakes the client if it can. Clients without an entry, such as the Gemini App, only get a notification. The first step is a small trial with Claude Code.
