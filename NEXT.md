@@ -14,7 +14,7 @@ Claude is the planner, development manager and merge reviewer. Record: [HANDOFF.
 
 - Order: real build cache reclaim, maintenance effect, notification recovery, CI time. Then the rest of the work list. Small jobs that merge on their own.
 - Code is written by Polyclave Runs. Independent review, exact-head CI on macOS and Windows, privacy scan and merge gates stay unchanged.
-- The lead checks progress every 20 minutes and decides ordinary rework, dispatch within the budget and CI reruns.
+- The lead checks progress every 20 minutes and decides ordinary rework, dispatch, CI reruns and raises of the Run budget (user, 2026-12-22). It records each raise and its reason in HANDOFF.md.
 - Historical caches: list and ownership check only. Deletion needs separate approval from the user.
 - CI and test-time numbers are trial targets, never a reason to remove tests.
 - Do not build on parts that are about to be replaced. Reopen the design only for a major architecture problem.

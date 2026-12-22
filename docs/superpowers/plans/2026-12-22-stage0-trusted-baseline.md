@@ -12,7 +12,7 @@
 
 ## Budget (trial values, D19)
 
-Planned Tasks N = 12. Worker 18, review 12, infrastructure faults 3, tidying 0 in this stage. Overall limit 30 started Runs. The lead records each count in HANDOFF.md. Ticket `max_runs` is a per-ticket guard, not permission to exceed these limits.
+Planned Tasks N = 12. Worker 20, review 16, infrastructure faults 3, tidying 0 in this stage. Overall limit 36 started Runs. The first limits were 18, 12 and 30. The user approved the raise on 2026-12-22 and lets the lead raise Run limits itself from now on. The lead records each raise with its reason, and each count, in HANDOFF.md. Ticket `max_runs` is a per-ticket guard, not permission to exceed these limits.
 
 | Job | Tasks | Depends on |
 |---|---:|---|

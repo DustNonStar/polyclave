@@ -133,14 +133,15 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 17 | 18 |
-| Review | 12 | 12 |
+| Worker | 17 | 20 |
+| Review | 13 | 16 |
 | Infrastructure faults | 0 | 3 |
-| All | 29 | 30 |
+| All | 30 | 36 |
 
 - Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery` and D `s0-ci-speed`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
 - Job E `s0-remove-weekly-suggestions`, ticket t3992a082: merged, see below.
-- Job F `s0-worktree-reclaim`, ticket tc58748fa: **not merged, waits for the user's decision on the budget.** Worker r4aef9e0e, review r635ff03d REQUEST CHANGES, rework r0a180cd9. Candidate f49e063f on `lead/s0-worktree-reclaim`: host gate green (1533 Rust tests, 47 browser checks), all six CI jobs green in [51096066258](https://github.com/DustNonStar/polyclave/actions/runs/51096066258). It deletes folders, so it is not merged without an independent re-review, and the Review line is used up. Asked for: Worker 20, Review 16, All 36.
+- Job F `s0-worktree-reclaim`, ticket tc58748fa: not merged, re-review r4946f86f is running. Worker r4aef9e0e, review r635ff03d REQUEST CHANGES, rework r0a180cd9. Candidate f49e063f on `lead/s0-worktree-reclaim`: host gate green (1533 Rust tests, 47 browser checks), all six CI jobs green in [51096066258](https://github.com/DustNonStar/polyclave/actions/runs/51096066258). It deletes folders, so it is not merged without an independent re-review.
+- Budget raised from 18, 12 and 30 to 20, 16 and 36 (user, 2026-12-22): F needed a rework and a re-review, and one Review Run was wasted. The user lets the lead decide such raises itself from now on.
 - Job G: not started.
 - A, B and C act on this machine only after the daemon is rebuilt and restarted.
 - t771ac49e and tedcc7a1f stay open although their work is merged. New tests had to move out of files at the 400 KB limit of the privacy scan, so the Worker patches no longer match and both the merge evidence route and a plain close refuse. Nothing was forced. This goes into the stage 0 report.
