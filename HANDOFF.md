@@ -133,14 +133,14 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 16 | 18 |
+| Worker | 15 | 18 |
 | Review | 8 | 12 |
 | Infrastructure faults | 0 | 3 |
-| All | 24 | 30 |
+| All | 23 | 30 |
 
 - Jobs A `s0-cache-reclaim`, C `s0-notify-recovery` and D `s0-ci-speed`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
 - Job B `s0-maintenance-effect`, ticket tedcc7a1f: merged, see below.
-- Job E `s0-remove-weekly-suggestions`: dispatched, with a repair of two flaky timeout tests. F and G follow one after the other.
+- Job E `s0-remove-weekly-suggestions`, ticket t3992a082: dispatched as r52942322, with a repair of two flaky timeout tests. F and G follow one after the other.
 - A, B and C act on this machine only after the daemon is rebuilt and restarted.
 - t771ac49e and tedcc7a1f stay open although their work is merged. New tests had to move out of files at the 400 KB limit of the privacy scan, so the Worker patches no longer match and both the merge evidence route and a plain close refuse. Nothing was forced. This goes into the stage 0 report.
 - Flaky on macOS CI, unrelated to stage 0 code: `mcode_one_shot_reviewer_times_out_and_reaps_process_group` and `agy_one_shot_reviewer_times_out_and_cancels_stalled_child` give their fake 250 ms to start. Seen on 12-21 and in [51061587371](https://github.com/DustNonStar/polyclave/actions/runs/51061587371), green on the rerun.
