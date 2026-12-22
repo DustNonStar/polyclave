@@ -120,6 +120,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 trusted candidate privacy gate | 2026-12-20 | [Privacy gate](docs/handoff/d35-push-privacy-2026-12-20.md) |
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
+| D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
 
 ## Current state (2026-12-22)
 
@@ -131,23 +132,27 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 4 | 18 |
-| Review | 0 | 12 |
+| Worker | 7 | 18 |
+| Review | 2 | 12 |
 | Infrastructure faults | 0 | 3 |
-| All | 4 | 30 |
+| All | 9 | 30 |
 
-- Job A `s0-cache-reclaim`, ticket t71a83578: Task A1 running (r693aa2b8).
-- Job C `s0-notify-recovery`, ticket t065c54a3: Task C1 running (r8b527f0d).
+- Job A `s0-cache-reclaim`, ticket t71a83578: A1 (f913c490, r693aa2b8) and A2 (461180cc, r0dcfafe5) written, merge review running.
+- Job C `s0-notify-recovery`, ticket t065c54a3: merged, see below. It acts on this machine only after the daemon is rebuilt and restarted.
 - r13596b78 and rd5f23c2e were cancelled by the lead after about two minutes, because they ran at effort high instead of the user's medium. They count as Worker Runs and left no work.
 
 ## Recent jobs
 
-## D35 ticket-bound CI status
+## Stage 0 job C · s0-notify-recovery
 
-AGY Helium xhigh delivered 6b47f683 (r5593a8a7, authenticated ticket endpoint), 049d0f2f (r1d4fe3de, get_ci_status and redaction) and c0e08461 (r5f9ceeef, denial fixtures). The MCP annotation test retains the 26 previous tools and adds the 27th. Both platforms in 50765914807 and the host reproduced the incorrect JSON expectation. The corrected test distinguishes an empty middleware 403 for ReadOnly from the structured Legacy denial and checks zero SCM reads after each. No production authorization change in the correction.
+- 2edd035c fix(store,hub): persist notification progress per channel
+- a4f3a794 fix(daemon): resume notifications from the saved position
+- 4fdc042c fix(store,hub): keep pending notifications on empty journals and channel edits
 
-### Merge review verdict — Codex, 2026-12-21
+Each private channel stores its own delivery position, attempts and retry time. The position moves only after the provider accepts, or after five sends over about 13 minutes, which are then recorded as failed and listed with the channel. A daemon restart resumes from the stored position. New and re-enabled channels start at the journal head, a trimmed or emptied journal records one gap, and a changed target starts with fresh retries. Wakeups carry the journal sequence as a stable key, so repeats can be recognized.
 
-APPROVE WITH NITS. AGY Claude Sonnet 5.5 Medium r9d031507 and incremental rdc8da3d9. Host targeted tests 4/4. Isolated gate d35-c0e0846 passed format, Clippy, 1442 Rust tests including loopback, generated protocol, TypeScript, build and 46 browser checks. No UI changes. Candidate c0e084613c235eb921c38ddec7856541b21aac09 passed Windows and macOS in [50769451959](https://github.com/DustNonStar/polyclave/actions/runs/50769451959) attempt 2 and [privacy 50769452565](https://github.com/DustNonStar/polyclave/actions/runs/50769452565). First macOS job 156668233809 failed reading parent.pid after the fake MiniMax timeout at acp_bridge.rs:2620, then five shared-lock failures. The unchanged SHA passed on retry. Timing is suspected, not confirmed. No adapter changes or follow-up ticket.
+### Merge review verdict — Claude, 2026-12-22
 
-Privacy scan clean. Fast-forward verified on origin/main. Three results verified by ancestry, tc744c718 closed done at 5/5. Removed the job branch, three merged Run branches and three isolated worktrees. No active Runs. Synthetic SCM and loopback evidence only. No deployment, live vendor acceptance, automatic approval or controller transfer. A full reason list can lose a detail when a tip mismatch is appended, while still reporting incomplete. Do not infer live MCP availability from the source tool count.
+APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r8b527f0d, rcf48e114, rework rae321d1a. Independent review AGY Gemini Helium high: r4d73d156 REQUEST CHANGES (position 0 dropped events after an emptied journal, edits did not reset retry state), then rd6be5a2b APPROVE WITH NITS on 0ff6d0c7. Host gate on 0ff6d0c7: format, Clippy, 1458 Rust tests, protocol, TypeScript, build and 46 browser checks, 0 failed. The real daemon restart test in `notification_restart.rs` fails on the old dispatcher (3cde62c5) and passes on the candidate. Exact head 0ff6d0c7 passed Windows and macOS in [51030288865](https://github.com/DustNonStar/polyclave/actions/runs/51030288865) and [privacy 51030288612](https://github.com/DustNonStar/polyclave/actions/runs/51030288612). Rebased onto main, which had only documentation commits. The code is identical to the tested tree.
+
+Checked with local receivers and fake providers only, not with a real ntfy or UnifiedPush server. Known limits: failure rows are not pruned, a slow receiver can get repeats with the same key, the page does not show the recorded failures yet, and a target changed away and back during one send can take the old result.
