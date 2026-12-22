@@ -2,6 +2,10 @@ use super::*;
 
 const NAMED_TEST_TEE: &str = r#" | tee "$RUNNER_TEMP/named-test.log""#;
 const NAMED_TEST_GUARD: &str = r#"grep -qE '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/named-test.log" || { echo "no test ran: the named test matched nothing, or its summary could not be read"; exit 1; }"#;
+const SPLIT_TEST_PAIR: [&str; 2] = [
+    "cargo test --locked --workspace --exclude polyclaved",
+    "cargo test --locked -p polyclaved",
+];
 
 fn compare_workflow_and_host_checks(
     check_yml: &str,
@@ -73,6 +77,14 @@ fn compare_workflow_and_host_checks(
             return Err(format!("named test step has no guard: {command:?}"));
         }
         commands.push(command);
+    }
+    // CI runs the workspace tests as two jobs. Only the exact complementary pair
+    // reduces to the workspace command; a lone or altered half is compared as is.
+    if let [Some(rest), Some(one)] =
+        SPLIT_TEST_PAIR.map(|half| commands.iter().position(|command| command == half))
+    {
+        commands[rest] = "cargo test --locked --workspace".to_owned();
+        commands.remove(one);
     }
     let mut expected_from_workflows = commands;
     if !privacy_yml.contains("scripts/privacy-scan.sh") {
@@ -220,5 +232,25 @@ fn ci_aligned_host_checks_match_github_workflows() {
         )
         .unwrap_err();
         assert!(drift.contains(reason), "{drift}");
+    }
+
+    // Mutation tests: the split test jobs must stay complementary and unfiltered.
+    // No newline in the needles: a Windows checkout may end lines with CRLF.
+    let [rest, one] = SPLIT_TEST_PAIR.map(|half| format!("- run: {half}"));
+    for (half, replacement) in [
+        (&rest, String::new()),
+        (&one, String::new()),
+        (&rest, rest.replace("polyclaved", "polyclave-hub")),
+        (&one, one.replace("polyclaved", "polyclave-hub")),
+        (&rest, format!("{rest} some_filter")),
+        (&one, format!("{one} some_filter")),
+        (&rest, format!("{rest} --lib")),
+        (&one, format!("{one} --lib")),
+        (&one, format!("{one}\n      {one}")),
+    ] {
+        let mutated = check_yml.replacen(half.as_str(), &replacement, 1);
+        assert_ne!(mutated, check_yml);
+        compare_workflow_and_host_checks(&mutated, &privacy_yml, &runner_sandboxed, &skipped_refs)
+            .expect_err(&replacement);
     }
 }
