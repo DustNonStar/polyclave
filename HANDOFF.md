@@ -121,7 +121,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
-| Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
+| Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 
 ## Current state (2026-12-22)
 
@@ -138,12 +138,11 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 | Infrastructure faults | 0 | 3 |
 | All | 30 | 36 |
 
-- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery` and D `s0-ci-speed`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
-- Job E `s0-remove-weekly-suggestions`, ticket t3992a082: merged, see below.
-- Job F `s0-worktree-reclaim`, ticket tc58748fa: not merged, re-review r4946f86f is running. Worker r4aef9e0e, review r635ff03d REQUEST CHANGES, rework r0a180cd9. Candidate f49e063f on `lead/s0-worktree-reclaim`: host gate green (1533 Rust tests, 47 browser checks), all six CI jobs green in [51096066258](https://github.com/DustNonStar/polyclave/actions/runs/51096066258). It deletes folders, so it is not merged without an independent re-review.
+- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery`, D `s0-ci-speed` and E `s0-remove-weekly-suggestions`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
+- Job F `s0-worktree-reclaim`, ticket tc58748fa: merged, see below.
 - Budget raised from 18, 12 and 30 to 20, 16 and 36 (user, 2026-12-22): F needed a rework and a re-review, and one Review Run was wasted. The user lets the lead decide such raises itself from now on.
-- Job G: not started.
-- A, B and C act on this machine only after the daemon is rebuilt and restarted.
+- Job G `s0-disk-limit`: next.
+- A, B, C, E and F act on this machine only after the daemon is rebuilt and restarted.
 - t771ac49e and tedcc7a1f stay open although their work is merged. New tests had to move out of files at the 400 KB limit of the privacy scan, so the Worker patches no longer match and both the merge evidence route and a plain close refuse. Nothing was forced. This goes into the stage 0 report.
 - Known UI gap, older than stage 0: the devices, mesh, notification, suggestion and skill lists in an open settings window do not redraw after an action. Close and reopen the window to see the result.
 - r475938f8 is a wasted Review Run. The lead dispatched it before the local lead branch had moved to the commit under review.
@@ -151,16 +150,18 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 ## Recent jobs
 
-## Stage 0 job E · s0-remove-weekly-suggestions
+## Stage 0 job F · s0-worktree-reclaim
 
-- 3678133b refactor: remove the weekly suggestion job
-- 86a7ecc5 test(daemon): give the stalled reviewer fakes time to start
-- 0bb614da test(ui): reopen settings to see a rolled back suggestion
+- 43e5d811 feat(core): prove a finished worktree is recoverable
+- c9d7de66 feat(core): remove recoverable worktrees after their retention
+- 5c1f069f fix(core): keep a reference to reclaimed work and tighten the proof
 
-Nothing creates or applies a suggestion any more: the seven day scheduler, the generator, `POST /evolution/distill`, `POST /evolution/suggestions/{id}/apply` and both buttons are gone, and the removed routes answer 404. Stored rows stay listed, an applied one still reaches the Hub prompt, and rollback works. Local skills, community drafts and redaction are unchanged. Two timeout tests that failed on slow macOS CI hosts give their fake 2 s instead of 250 ms to start, with every assertion kept.
-
-Hand check: settings at 1440 and 375 px, with stored rows, after a rollback and without rows, in `handcheck/s0-remove-weekly-suggestions/`. No overflow. Without rows the section shows only the skill form.
+The hourly maintenance removes the worktree of a finished Attempt when the host mirror provably holds everything in it: 24 hours after the Ticket ended, for unsuccessful work also 7 days after the Run. Files, links, modes and every Git object are compared by the host, and no command runs in the worktree. The host first keeps the commit under `refs/reclaimed/<run>/a<n>`, moves the folder aside, proves it again and only then deletes it. A failed check puts it back. Worktrees from before this version have no mark. They are only counted under `needs_approval`.
 
 ### Merge review verdict — Claude, 2026-12-22
 
-APPROVE. Worker Claude Sonnet 5.6 medium: r52942322. Independent review AGY Gemini Helium high: r9e604a90 APPROVE on the Worker result. The host then found that the new browser test, which the Worker could not run, expected an open settings window to redraw. The lead changed only that test. rc0541dca reviewed the change: APPROVE. The test fails when a rolled back row still offers a rollback. Host gate: format, Clippy, 1508 Rust tests, protocol, TypeScript and build passed on the Worker result, and all 47 browser checks on the final head. Exact head d999d8c2 passed all six jobs in [51075329919](https://github.com/DustNonStar/polyclave/actions/runs/51075329919), longest 504 s, and [privacy 51075329904](https://github.com/DustNonStar/polyclave/actions/runs/51075329904). [51073838100](https://github.com/DustNonStar/polyclave/actions/runs/51073838100) on the commit before failed only in that browser test. Ported onto main by cherry-pick. Only this file differs from the tested tree.
+APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r4aef9e0e, rework r0a180cd9. Independent review AGY Gemini Helium high: r635ff03d REQUEST CHANGES (above all, branch cleanup could delete the last mirror ref of a removed worktree), then r4946f86f APPROVE WITH NITS on f49e063f. Host gate on f49e063f: format, Clippy, 1533 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. The real-path test cannot start in a Worker sandbox. On the host it passes, and it fails when the removal or the ref is disabled. Exact head f49e063f passed all six jobs in [51096066258](https://github.com/DustNonStar/polyclave/actions/runs/51096066258), longest 660 s, and [privacy 51096066380](https://github.com/DustNonStar/polyclave/actions/runs/51096066380). Ported onto main by cherry-pick. Only documents differ from the tested tree.
+
+A read-only sample of the 90 newest real worktrees, by file and object names only: 75 match their commit, 14 only have an extra `target` folder, which job A moves out of the worktree, and 1 failed Run has other extra files. One fsck of this project's mirror takes 1.7 s.
+
+Accepted limits: a mirror object that is damaged on disk between the fsck of a pass and a removal in the same pass is not noticed. Delivered work whose mirror refs were cleaned before the 24 hours ended is kept as `missing_commit`, so less space is freed there. A notice of this job is in the attention list but sends no push message. Not verified: real vendor Runs under the new build, Windows beyond CI.
