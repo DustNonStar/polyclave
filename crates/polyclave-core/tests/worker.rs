@@ -4988,11 +4988,10 @@ async fn a_low_disk_limit_frees_a_finished_build_and_lets_the_next_dispatch_thro
     std::fs::write(
         &real_cli,
         r#"#!/bin/sh
+cat >/dev/null
 mkdir -p "$CARGO_TARGET_DIR/debug" || exit 3
-case "$(cat)" in
-*leave-nothing*) ;;
-*) head -c 8388608 /dev/urandom > "$CARGO_TARGET_DIR/debug/artifact" ;;
-esac
+[ -e "${0%/*}/leave-nothing" ] ||
+    head -c 8388608 /dev/urandom > "$CARGO_TARGET_DIR/debug/artifact"
 sleep 30 >/dev/null 2>&1 &
 "#,
     )
@@ -5061,8 +5060,10 @@ sleep 30 >/dev/null 2>&1 &
         .exists());
     runner.check_new_dispatch(&next).unwrap();
     let (admitted, _) = manager.accept(next.clone()).unwrap();
+    // From here on the CLI only creates the empty folder.
+    std::fs::write(root.join("leave-nothing"), "").unwrap();
     let job = runner
-        .schedule(&admitted.id, TurnMode::Start, "leave-nothing".into())
+        .schedule(&admitted.id, TurnMode::Start, "build".into())
         .unwrap();
     let empty = finished(job).await;
     manager
