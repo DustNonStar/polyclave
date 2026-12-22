@@ -508,6 +508,12 @@ impl BuildReceipt {
         std::fs::remove_file(&self.record)
     }
 
+    /// The receipt of this directory after [`BuildReceipt::claim`].
+    pub(crate) fn into_claim(mut self) -> Self {
+        self.record = claim_record(&self.record, &self.proof.directory_id);
+        self
+    }
+
     /// Whether a claimed directory is already gone and only its receipt is left.
     pub(crate) fn only_receipt_left(&self) -> bool {
         missing(&self.record.with_extension("")).unwrap_or(false)

@@ -1,6 +1,8 @@
+pub(crate) mod disk;
 pub(crate) mod reclaim;
 pub(crate) mod reservation;
 
+pub use disk::{DiskLimit, DiskUsage};
 pub use reclaim::Kept;
 
 use crate::{
@@ -189,6 +191,8 @@ pub struct RunManager {
     closing: Arc<AtomicBool>,
     /// The unmarked worktrees that were logged last.
     unmarked_logged: Arc<Mutex<Vec<String>>>,
+    /// One pass at a time deletes claimed build directories.
+    sweeping: Arc<Mutex<()>>,
 }
 
 enum AdmissionPath {
@@ -491,6 +495,7 @@ impl RunManager {
     ) -> Result<BuildDirSweep> {
         use crate::worktree::BuildReceipt;
         let io = |_| Error::Invalid("cannot read the cache registry");
+        let _one = self.sweeping.lock().unwrap_or_else(|e| e.into_inner());
         let mut sweep = BuildDirSweep::default();
         let (receipts, invalid) = BuildReceipt::registered(&self.git.root).map_err(io)?;
         for _ in 0..invalid {
@@ -525,7 +530,7 @@ impl RunManager {
                     continue;
                 }
             }
-            if let Some(reason) = self.build_dir_in_use(&receipt, now, boot)? {
+            if let Some(reason) = self.build_dir_in_use(&receipt, now, boot, false)? {
                 sweep.keep(reason);
                 continue;
             }
@@ -573,6 +578,7 @@ impl RunManager {
         receipt: &crate::worktree::BuildReceipt,
         now: std::time::SystemTime,
         boot: &str,
+        early: bool,
     ) -> Result<Option<&'static str>> {
         let timestamp = now
             .duration_since(std::time::UNIX_EPOCH)
@@ -585,10 +591,10 @@ impl RunManager {
                         EXISTS(SELECT 1 FROM runs r JOIN attempts a ON a.run_id=r.id
                    WHERE r.id=?1 AND a.attempt_no=?2
                      AND r.status IN ('done','failed')
-                     AND julianday(r.updated_at)<julianday(?3,'unixepoch','-24 hours')
+                     AND (?4 OR julianday(r.updated_at)<julianday(?3,'unixepoch','-24 hours'))
                      AND NOT EXISTS (SELECT 1 FROM attempts a2 WHERE a2.run_id=r.id AND a2.status IN ('running','prepared'))
                      AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.run_id=r.id AND (t.status='running' OR t.writer_check='possible')))",
-                params![id, number, timestamp],
+                params![id, number, timestamp, early],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)
         })?;
@@ -688,6 +694,7 @@ impl RunManager {
             gate: Arc::new(Mutex::new(())),
             closing,
             unmarked_logged: Arc::default(),
+            sweeping: Arc::default(),
         }
     }
 
@@ -2522,6 +2529,7 @@ impl RunManager {
 mod tests {
     mod admission;
     mod build_sweep;
+    mod disk;
     mod reclaim;
     use super::*;
 

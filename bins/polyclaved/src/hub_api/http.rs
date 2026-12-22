@@ -2021,7 +2021,7 @@ async fn attention_items(State(hub): State<Hub>) -> Reply {
             council_needs_attention, maintenance_needs_attention, pr_gate_needs_attention,
             run_needs_attention,
         };
-        use polyclave_store::maintenance::{BUILD_CACHE_SWEEP, WORKTREE_RECLAIM};
+        use polyclave_store::maintenance::{BUILD_CACHE_SWEEP, DISK_LIMIT, WORKTREE_RECLAIM};
         let mut out = Vec::new();
         let notice = |job| {
             hub.store
@@ -2039,6 +2039,10 @@ async fn attention_items(State(hub): State<Hub>) -> Reply {
                 "Worktree cleanup is freeing no space"
             };
             out.push(json!({"topic": "maintenance", "id": WORKTREE_RECLAIM, "title": title}));
+        }
+        if notice(DISK_LIMIT)?.is_some() {
+            let title = "Disk limit maintenance is not working";
+            out.push(json!({"topic": "maintenance", "id": DISK_LIMIT, "title": title}));
         }
         for run in hub.runs.list().map_err(HttpError::from)? {
             if let Some(title) = run_needs_attention(run.status) {

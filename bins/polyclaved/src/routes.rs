@@ -298,22 +298,44 @@ async fn runs(State(app): State<App>) -> Reply {
 struct LocalRunSettingsBody {
     max_concurrent_runs: u32,
     min_free_bytes: Option<u64>,
+    /// Absent leaves the limit, `null` clears it.
+    #[serde(default, deserialize_with = "given")]
+    disk_limit_bytes: Option<Value>,
+}
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+/// The change to the disk limit that a request asks for, if any.
+fn disk_limit_change(given: Option<Value>) -> Result<Option<Option<u64>>, Error> {
+    given
+        .map(|value| match value {
+            Value::Null => Ok(None),
+            value => value
+                .as_u64()
+                .filter(|bytes| *bytes > 0 && *bytes <= i64::MAX as u64)
+                .map(Some)
+                .ok_or(Error::Invalid(
+                    "disk_limit_bytes must be a whole number of bytes above 0, or null to clear it",
+                )),
+        })
+        .transpose()
+}
+fn local_run_settings_json(runs: &RunManager) -> Result<Value, Error> {
+    let disk = runs.disk_limit()?;
+    Ok(json!({
+        "max_concurrent_runs": runs.local_run_cap()?,
+        "active_runs": runs.active_local_runs()?,
+        "default": DEFAULT_LOCAL_RUN_CAP,
+        "min_free_bytes": runs.min_free_bytes()?,
+        "default_min_free_bytes": DEFAULT_MIN_FREE_BYTES,
+        "disk_limit_bytes": disk.max_bytes,
+        "disk_usage": disk.usage,
+        "disk_usage_error": disk.failure,
+    }))
 }
 async fn local_run_settings(State(app): State<App>) -> Reply {
     Ok(Json(
-        blocking(move || {
-            let max_concurrent_runs = app.runs.local_run_cap()?;
-            let active_runs = app.runs.active_local_runs()?;
-            let min_free_bytes = app.runs.min_free_bytes()?;
-            Ok(json!({
-                "max_concurrent_runs": max_concurrent_runs,
-                "active_runs": active_runs,
-                "default": DEFAULT_LOCAL_RUN_CAP,
-                "min_free_bytes": min_free_bytes,
-                "default_min_free_bytes": DEFAULT_MIN_FREE_BYTES,
-            }))
-        })
-        .await?,
+        blocking(move || local_run_settings_json(&app.runs)).await?,
     ))
 }
 async fn save_local_run_settings(
@@ -325,19 +347,15 @@ async fn save_local_run_settings(
             if body.min_free_bytes.is_some_and(|v| v > i64::MAX as u64) {
                 return Err(Error::Invalid("free-space threshold is too large"));
             }
-            let max_concurrent_runs = app.runs.set_local_run_cap(body.max_concurrent_runs)?;
+            let disk_limit = disk_limit_change(body.disk_limit_bytes)?;
+            app.runs.set_local_run_cap(body.max_concurrent_runs)?;
             if let Some(bytes) = body.min_free_bytes {
                 app.runs.set_min_free_bytes(bytes)?;
             }
-            let active_runs = app.runs.active_local_runs()?;
-            let min_free_bytes = app.runs.min_free_bytes()?;
-            Ok(json!({
-                "max_concurrent_runs": max_concurrent_runs,
-                "active_runs": active_runs,
-                "default": DEFAULT_LOCAL_RUN_CAP,
-                "min_free_bytes": min_free_bytes,
-                "default_min_free_bytes": DEFAULT_MIN_FREE_BYTES,
-            }))
+            if let Some(limit) = disk_limit {
+                app.runs.set_disk_limit(limit)?;
+            }
+            local_run_settings_json(&app.runs)
         })
         .await?,
     ))
@@ -924,6 +942,54 @@ mod tests {
             "storage_read_only"
         );
         assert_eq!(store.hub_ticket_mandate(&ticket.id).unwrap().0.used, 0);
+    }
+
+    #[tokio::test]
+    async fn the_disk_limit_is_set_kept_cleared_and_checked() {
+        let (_dir, _store, app) = fixture();
+        let put = |extra: Value| {
+            let mut body = json!({"max_concurrent_runs": 3});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let request = Request::put("/api/settings/local-runs")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", "Bearer test-only")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&body).unwrap())
+            }
+        };
+        let (status, saved) = put(json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["disk_limit_bytes"], Value::Null);
+        for (body, expected) in [
+            (json!({"disk_limit_bytes": 5000}), json!(5000)),
+            (json!({}), json!(5000)),
+            (json!({"disk_limit_bytes": null}), Value::Null),
+        ] {
+            assert_eq!(put(body).await.1["disk_limit_bytes"], expected);
+        }
+        for nonsense in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("10GB"),
+            json!(u64::MAX),
+        ] {
+            let (status, error) = put(json!({"disk_limit_bytes": nonsense})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{nonsense}");
+            assert!(
+                error.to_string().contains("disk_limit_bytes must be"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -4972,3 +4972,105 @@ sleep 30 >/dev/null 2>&1 &
         assert_eq!(std::fs::read(path.join("only-copy")).unwrap(), b"keep");
     }
 }
+
+/// The disk limit through the real path: what a CLI started through
+/// `spawn_supervised` built is freed by the daemon's disk pass, long before its
+/// 24 hours, and the next dispatch goes through.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_low_disk_limit_frees_a_finished_build_and_lets_the_next_dispatch_through() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, manager, request) = repository();
+    let root = polyclave_os::canonical_real_path(tmp.path()).unwrap();
+    let state = root.join("state");
+    let real_cli = root.join("real-cli");
+    std::fs::write(
+        &real_cli,
+        r#"#!/bin/sh
+cat >/dev/null
+mkdir -p "$CARGO_TARGET_DIR/debug" || exit 3
+head -c 8388608 /dev/urandom > "$CARGO_TARGET_DIR/debug/artifact"
+sleep 30 >/dev/null 2>&1 &
+"#,
+    )
+    .unwrap();
+    let wrapper = root.join("fake-codex");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_cli.display()),
+    )
+    .unwrap();
+    for path in [&real_cli, &wrapper] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let codex_home = root.join("user-codex");
+    std::fs::create_dir(&codex_home).unwrap();
+    let runner = TurnRunner::new(
+        manager.clone(),
+        &state,
+        "disk-limit".into(),
+        RunnerConfig {
+            supervisor: env!("CARGO_BIN_EXE_polyclave-fake-agent").into(),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: wrapper,
+            claude: "unavailable".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_codex_user_home(codex_home);
+    let (admitted, _) = manager.accept(request.clone()).unwrap();
+    let job = runner
+        .schedule(&admitted.id, TurnMode::Start, "build".into())
+        .unwrap();
+    let run = finished(job).await;
+    let artifact = state
+        .join("attempt-build")
+        .join(format!("{}-a1/target/cargo/debug/artifact", run.id));
+    assert!(artifact.is_file(), "{run:?}");
+    let id = run.id.clone();
+    manager
+        .store
+        .write(move |db| {
+            db.execute("UPDATE runs SET status='failed' WHERE id=?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
+
+    manager.set_disk_limit(Some(1 << 50)).unwrap();
+    runner.enforce_disk_limit().unwrap();
+    assert!(artifact.is_file());
+    let total = manager.disk_limit().unwrap().usage.unwrap().total_bytes;
+    let mut next = request;
+    next.request_id = "after-the-limit".into();
+    manager.set_disk_limit(Some(total - (1 << 20))).unwrap();
+    let refused = runner.check_new_dispatch(&next).unwrap_err().to_string();
+    assert!(refused.contains("disk limit reached"), "{refused}");
+
+    let pass = runner.enforce_disk_limit().unwrap();
+    assert_eq!((pass.eligible, pass.done), (1, 1), "{pass:?}");
+    assert!(pass.effect >= 8 << 20, "{pass:?}");
+    assert!(!artifact.exists());
+    assert!(state
+        .join("worktrees")
+        .join(format!("{}-a1/.git", run.id))
+        .exists());
+    runner.check_new_dispatch(&next).unwrap();
+    let (admitted, _) = manager.accept(next).unwrap();
+    let job = runner
+        .schedule(&admitted.id, TurnMode::Start, "build".into())
+        .unwrap();
+    finished(job).await;
+
+    // Over the limit at the scheduling step too, and the Run is left retryable.
+    manager.set_disk_limit(Some(1)).unwrap();
+    runner.enforce_disk_limit().unwrap();
+    let refused = runner
+        .schedule(&admitted.id, TurnMode::Start, "build".into())
+        .map(|_| ())
+        .expect_err("refused")
+        .to_string();
+    assert!(refused.contains("disk limit reached"), "{refused}");
+}

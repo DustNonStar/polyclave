@@ -203,6 +203,9 @@ impl TurnRunner {
                     build_dirs.bytes,
                     build_dirs.kept,
                 );
+                if bytes > 0 || build_dirs.bytes > 0 {
+                    self.runs.request_disk_measurement();
+                }
                 let partial = tally.busy || build_dirs.kept.contains_key("busy");
                 let mut kept = build_dirs.kept;
                 if tally.retained > 0 {
@@ -254,6 +257,9 @@ impl TurnRunner {
                     sweep.bytes,
                     sweep.kept,
                 );
+                if sweep.bytes > 0 {
+                    self.runs.request_disk_measurement();
+                }
                 let partial = sweep.only_interrupted();
                 let kept: Vec<_> = sweep
                     .kept
@@ -273,6 +279,42 @@ impl TurnRunner {
                     "worktree reclaim failed: duration_ms={} {e:?}",
                     start.elapsed().as_millis()
                 );
+                None
+            }
+        }
+    }
+
+    /// The daemon's disk limit pass, see [`crate::runs::DiskLimit`]. A failed
+    /// pass returns nothing.
+    pub fn enforce_disk_limit(&self) -> Option<MaintenanceResult> {
+        let now = std::time::SystemTime::now();
+        match self
+            .runs
+            .enforce_disk_limit(now, &self.boot, Some(&self.active))
+        {
+            Ok(sweep) => {
+                if sweep.eligible > 0 {
+                    eprintln!(
+                        "disk limit: build_dirs_removed={} of {} bytes={}",
+                        sweep.removed, sweep.eligible, sweep.bytes
+                    );
+                }
+                let partial = sweep.only_interrupted();
+                let kept: Vec<_> = sweep
+                    .kept
+                    .iter()
+                    .map(|(why, n)| format!("{why}={n}"))
+                    .collect();
+                Some(MaintenanceResult {
+                    eligible: sweep.eligible as u64,
+                    done: sweep.removed as u64,
+                    effect: sweep.bytes,
+                    reason: (!kept.is_empty()).then(|| kept.join(",")),
+                    partial,
+                })
+            }
+            Err(e) => {
+                eprintln!("disk limit pass failed: {e}");
                 None
             }
         }
@@ -424,6 +466,7 @@ impl TurnRunner {
         if !exists {
             self.runs.store.ensure_writable()?;
             self.check_free_space()?;
+            self.runs.check_disk_limit(std::time::SystemTime::now())?;
         }
         Ok(())
     }
@@ -585,6 +628,10 @@ impl TurnRunner {
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
         let slot = self.reserve(id)?;
         self.check_free_space()?;
+        // Only a new Run. Retries, chat and corrections go on.
+        if mode == TurnMode::Start {
+            self.runs.check_disk_limit(std::time::SystemTime::now())?;
+        }
         let work = self.runs.begin(id, mode)?;
         let allow_correction = matches!(
             mode,

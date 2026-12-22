@@ -16,6 +16,7 @@ use serde_json::json;
 
 pub const BUILD_CACHE_SWEEP: &str = "build_cache_sweep";
 pub const WORKTREE_RECLAIM: &str = "worktree_reclaim";
+pub const DISK_LIMIT: &str = "disk_limit";
 
 /// This many consecutive passes without a demonstrated effect need attention
 /// (trial value, D43 §8).
@@ -146,6 +147,18 @@ fn journal_notice(db: &Connection, job: &str, previous: Option<&MaintenanceJob>)
 impl Store {
     pub fn maintenance_job(&self, job: &str) -> Result<Option<MaintenanceJob>> {
         self.read(|db| load(db, job))
+    }
+
+    /// Makes a job that is not running due at once. A job without a row is
+    /// due already.
+    pub fn request_maintenance(&self, job: &'static str) -> Result<()> {
+        self.write(move |db| {
+            db.execute(
+                "UPDATE maintenance_jobs SET due_at=0 WHERE job=?1 AND finished_at IS NOT NULL",
+                [job],
+            )?;
+            Ok(())
+        })
     }
 
     /// Records that a pass starts. Until it finishes, the job is due again at

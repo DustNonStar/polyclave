@@ -22,7 +22,7 @@ use polyclave_os::{
     write_private_file,
 };
 use polyclave_store::{
-    maintenance::{BUILD_CACHE_SWEEP, WORKTREE_RECLAIM},
+    maintenance::{BUILD_CACHE_SWEEP, DISK_LIMIT, WORKTREE_RECLAIM},
     Store,
 };
 use std::{
@@ -136,6 +136,12 @@ async fn serve(state: PathBuf) -> io::Result<()> {
         WORKTREE_RECLAIM,
         move || reclaim_runner.reclaim_worktrees(),
     ));
+    let limit_runner = runner.clone();
+    let limit_task = tokio::spawn(maintenance::schedule(
+        store.clone(),
+        DISK_LIMIT,
+        move || limit_runner.enforce_disk_limit(),
+    ));
     store.hub_recover_inputs().map_err(io::Error::other)?;
     let _ = polyclave_hub::pr_gate::recover_stalled_pr_gates(&store);
     tokio::task::spawn_blocking(polyclave_hub::pr_gate::host_check_sandbox_available);
@@ -194,6 +200,7 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     .await;
     sweep_task.abort();
     reclaim_task.abort();
+    limit_task.abort();
     mcp.abort();
     result
 }
