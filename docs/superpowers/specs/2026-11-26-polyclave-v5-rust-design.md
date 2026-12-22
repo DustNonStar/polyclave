@@ -19,13 +19,23 @@
 
 2026-12-21 10:27-05:00 · 补充调研 24–33 · [D47 宿主审查流水线](v5/47-review-pipeline.md) · [D48 客户端事件与界面验收](v5/48-client-events-and-ui.md)。延续既定直改、里程碑和宿主先行顺序。
 
+**第十轮决定 · 2026-12-21 22:28-05:00**　[D10](v5/10-benchmark.md) 按合格交付归集原生用量、失败与人工投入。[D37 §9.8](v5/37-host-autonomous-scheduling.md) 由 Hub 结合风险和协作成本选择工作流，阶段 C 可选评估 Gemini Decision 2。[D52](v5/52-evidence-and-efficiency.md) 四档默认均衡，规则分析默认启用，AI 分析和后期自动切换偏好分别授权。先历史统计，完整实验留在 M19。
+
+**第九轮决定 · 2026-12-21 22:17-05:00**　[D50](v5/50-durable-execution.md) 统一执行与恢复，用户一次确认当前项目全部已批准路线后默认无固定期限。[D52](v5/52-evidence-and-efficiency.md) 共用证据、独立判定，[D54](v5/54-project-documents.md) 共用事实、区分资料职责。[D53](v5/53-verification-levels.md) 官方按需插件先行，后续第三方 SDK 与本地安装。[D43](v5/43-resource-management.md) 四层加载、自适应预热与高级覆盖。[D34](v5/34-manager-acceptance.md) 验收期间默认完全访问，优先独立环境，允许项目收窄。
+
+**审查口径更新**　[D47 §6](v5/47-review-pipeline.md) 适用于后续产品实现。旧文中的异构流程保留为优先路径和严格项目验收用例。普通项目允许提醒风险后的同模型隔离盲审，手动可选多轮。厂商判定、作者不可自批、指定模型约束和明确的异构硬要求不变。本仓库仍按 AGENTS 与现行授权交付。
+
+**第八轮决定 · 2026-12-21 21:29-05:00**　[D10](v5/10-benchmark.md) 选 Orca、T3 Code、GSD Pi 对照同一真实任务，尚未运行。[D39](v5/39-workflows-and-mail.md) 个人模板可跨项目交换并重验权限，关联任务直连和订阅由宿主投递。[D52](v5/52-evidence-and-efficiency.md) 原报告与宿主事实分列，[D50](v5/50-durable-execution.md) 逐步骤恢复。[D09](v5/09-mobile.md) 支持完整 Hub 对话、项目控制、阶段授权与验收查看，复杂编辑留在桌面。新增范围待验。
+
+**第七轮决定 · 2026-12-21 21:22-05:00**　[D54](v5/54-project-documents.md) 约定普通文件、可选 Git 和宿主 SQLite 分工，默认只读兼容 OpenSpec。AI 在授权内维护，方向、重大设计与扩权由用户确认。设计、实现和验证分列。[D55](v5/55-file-access.md) 内置有界文件操作，资源按版本与所在地登记，扩展共享插件管理并分别授权。[D51](v5/51-mesh-standby.md) 补充指定传输、可选目录同步与最后完整恢复点。沿原路线分期验证。
+
 **第六轮决定 · 2026-12-21 14:07-05:00**　[D53](v5/53-verification-levels.md) 为自身和用户项目的关键逻辑分级验证。宿主定底线，Hub 按风险加验，用户可加强，局部证明初期显式开启。验证器与 LSP 共用管理、独立授权、按需安装加载。先试重复派发、扣次与旧授权，通用插件后置。新增范围待验。
 
 **第五轮决定 · 2026-12-21 13:55-05:00**　[D52](v5/52-evidence-and-efficiency.md) 统一证据双视图、批量查询与分角色上下文。流程改进先对照后批准，项目偏好默认均衡。[D05](v5/05-context.md) 保留原生窗口压缩和独立的空闲 15 分钟策略，核实缓存期限后可提前。无独立压缩模型，新增范围待验。
 
 **第四轮决定 · 2026-12-21 13:21-05:00**　[D50](v5/50-durable-execution.md) 复用事件与检查点，按已批准路线生成阶段授权，每阶段报告，授权终点暂停。按 [D39](v5/39-workflows-and-mail.md) 限制自动对话。[D51](v5/51-mesh-standby.md) 默认关闭，按项目指定备机，意外断联通知、人工安全接管、恢复后自动回切。新增范围待验。
 
-**多模型协作原则**　设计时用不同模型交叉验证重要方案，开发时按已确定的方案实施并优先咨询原责任 Manager，验证时用独立异构审查与真实测试发现偏差。以完整交付的质量、总投入和用户精力衡量收益。沿用用户指定模型与强度优先，失败不自动升档。详见 [2026-12-21 11:41-05:00 · D49 多模型协作与交付成本](v5/49-model-collaboration.md)。
+**多模型协作原则**　设计时用不同模型交叉验证重要方案，开发时按已确定的方案实施并优先咨询原责任 Manager，验证时用独立审查（优先异构）与真实测试发现偏差。以完整交付的质量、总投入和用户精力衡量收益。沿用用户指定模型与强度优先，失败不自动升档。详见 [2026-12-21 11:41-05:00 · D49 多模型协作与交付成本](v5/49-model-collaboration.md)。
 
 2026-12-21 11:49-05:00 · [D37 §9](v5/37-host-autonomous-scheduling.md) 分开决策评分与生成草稿，均可关闭。Gemini Decision 2 为首个评估对象，不改变 D32 选型或自动授予外发、计费权限。
 
@@ -99,7 +109,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
 10. **跨设备零信任互联与多机联邦（引入 `google/agentmesh`，阶段 3 落地）**（2026-11-26 用户决定）：
    - **跨设备全自托管访问**：除 Tailscale 外，引入 `google/agentmesh`（Apache-2.0，`agentmesh-one` / `agentmesh-node`）作为 100% 自托管的零信任私有网格，支持 Mac / Windows / Linux / 移动端跨 NAT 直连或中继访问主控 `polyclaved`；
    - **跨机 Worker 与远端 MCP 联邦**：允许主控 `hub` 经 `polyclave-mesh` 将子任务安全派发至另一台设备上的 Worker（如 Mac 主控调度 Windows/Linux 机器执行构建与测试），并通过 Agent Mesh 的 `deny-by-default` 策略与离线可验证的**可衰减 Biscuit Token** 锁死远端节点的工具与仓库权限边界，同时保持主控 `polyclaved` 对 R1 Git 核证与 `polyclave.sqlite` 账本的唯一控制权。
-11. 本条描述普通 Run 在 human 策略的原路径，其他策略及直改验收按第 18 条与 [D06](v5/06-fast-track.md) 执行。**PR 门禁按入库 `origin` 快照发布精确 R1 SHA + 合并前显式人工批准**（2026-11-27 用户决定）：Run 受理时快照去凭证的 `origin`，推送仅限精确 R1 核验的 `result_sha` 到规范 `https://github.com/<owner/repo>.git`；异构 Reviewer 通过后停在 `awaiting_human_approval` 状态，由用户在手机/桌面查看该精确 SHA 的完整镜像 diff、同 SHA 测试结果（仅匹配 `result_sha` 的 `ci`/`host_run` 可变绿，Worker 自报恒标注自报）与未决项并显式 POST 批准后才允许合并 / `enableAutoMerge`。
+11. 本条描述普通 Run 在 human 策略的原路径，其他策略及直改验收按第 18 条与 [D06](v5/06-fast-track.md) 执行。**PR 门禁按入库 `origin` 快照发布精确 R1 SHA + 合并前显式人工批准**（2026-11-27 用户决定）：Run 受理时快照去凭证的 `origin`，推送仅限精确 R1 核验的 `result_sha` 到规范 `https://github.com/<owner/repo>.git`；符合 D47 §6 的独立 Reviewer 通过后停在 `awaiting_human_approval` 状态，由用户在手机/桌面查看该精确 SHA 的完整镜像 diff、同 SHA 测试结果（仅匹配 `result_sha` 的 `ci`/`host_run` 可变绿，Worker 自报恒标注自报）与未决项并显式 POST 批准后才允许合并 / `enableAutoMerge`。
 12. **宿主受限 `commit_and_stage` MCP 工具**（2026-11-27 用户决定）：沙箱 Worker（Codex `workspace-write`、Claude Seatbelt）无需直接写 `.git`，改由宿主在可信侧通过 `commit_and_stage` 校验 Ticket `allowed_paths`、自动附加 `Run-Id` trailer 并推入 Attempt staging。
 13. **Mesh 跨机 `worker_run` 预算采用 A + C 方案**（2026-11-27 用户决定）：远端 Run 计入主控 Ticket `runs_used`，接收端按来源节点强制并发上限（默认 3，可配 1–16，超限返回 429 不静默排队）。
 14. **单条端到端用户故事里程碑收窄**（2026-11-27 用户决定）：在跑通“Mac 真实任务 → 中途重启恢复 → 异构 Reviewer 要求修改 → 返工提交新 SHA → 手机端查看 diff/测试/未决项并批准该精确 SHA”前，暂停 Mesh、CUA、自我进化/社区蒸馏的新功能。
@@ -751,7 +761,7 @@ CREATE TABLE change_log (
 #### 4.7.1 模型厂商与项目身份
 
 - **模型厂商**：`ModelVendor` 枚举（`openai`、`anthropic`、`google`、`deepseek`、`minimax`、`other`），由宿主内置的“模型 ID → 模型厂商”对照表给出，用户可在设置中为新模型补充映射。判断规则：先查对照表；查不到时按 CLI 工具的默认厂商推断（codex → openai、claude → anthropic、agy 的 Gemini 模型 → google、dsh 按其提供商）；仍无法确定时记为 `other`，且 `other` 与任何厂商都**不算异构**。
-- **异构判断**：`is_heterogeneous(a, b) = a.model_vendor != b.model_vendor && a, b 均不为 other`。Reviewer 选择、manager 排序和替补都只用这一函数。
+- **异构判断**：`is_heterogeneous(a, b) = a.model_vendor != b.model_vendor && a, b 均不为 other`。此函数只判断厂商差异。Reviewer 准入另按 [D47 §6](v5/47-review-pipeline.md) 核对独立性和项目策略；Manager 排序和替补仍按原规则。
 - **项目身份**（M01，详见[跨厂商归集](v5/30-project-identity.md)）：宿主持久化独立的 `project_id`，用项目绑定表关联可共享的 `repository_id`。仓库识别依据依次为 git 公共目录的规范化真实路径、规范化远端地址（去凭证、统一 `https`/`ssh` 写法）、根提交哈希；仅根提交命中时只给出待核对建议，不自动归并。主控会话、manager 会话、设计决定与会话导出都按 `project_id` 归属；`repo_cwd` 保留为当前检出路径。
 
 #### 4.7.2 数据模型（新增表，均在 `polyclave.sqlite`）
@@ -892,7 +902,7 @@ CLI 型 manager 运行在宿主沙箱中：可写范围为其临时目录、隔�
 - **阶段 2：多模型内阁 `council` + 真实 GitHub PR 门禁与 `SCM Observer`**
   - 接入 **Antigravity (`agy`)** 与 **DeepSeek Harness (`dsh`)** 适配器。
   - 实现 `council` 原子宏流程：主控发起方案讨论 → 各家 `manager` 并行独立输出结构化 `Proposal` → 代码剥离厂商标识呈递“方案甲/乙/丙” → `direction` 级交用户拍板、`detail` 级结合偏好决策。
-  - 实现 `pr_gate` 与后台 `SCM Observer`：三层 `touched_paths` 范围契约校验；强制异构模型 Reviewer 在一次性 Worktree 中blind review of the exact `head_sha` (full `base..head` initially; a revision may use the independent incremental path in decision 15; isolate the author's native Worker thread and self-assessment)；Bot 账号与 Reviewer 账号物理隔离、将本地镜像通过 R1 的精确 `result_sha` 推送到入库 `origin` 快照、Reviewer 通过后进入 `awaiting_human_approval` 等待用户批准确切 SHA 再开 auto-merge；after two ordinary revisions, stop patching and escalate per decisions 22 and 31–33；PR/CI 失败或评论变更实时作为 `source='host'` 事件推回主控收件箱。
+  - 实现 `pr_gate` 与后台 `SCM Observer`：三层 `touched_paths` 范围契约校验；按 D47 §6 选独立 Reviewer（严格项目强制异构），在一次性 Worktree 中blind review of the exact `head_sha` (full `base..head` initially; a revision may use the independent incremental path in decision 15; isolate the author's native Worker thread and self-assessment)；Bot 账号与 Reviewer 账号物理隔离、将本地镜像通过 R1 的精确 `result_sha` 推送到入库 `origin` 快照、Reviewer 通过后进入 `awaiting_human_approval` 等待用户批准确切 SHA 再开 auto-merge；after two ordinary revisions, stop patching and escalate per decisions 22 and 31–33；PR/CI 失败或评论变更实时作为 `source='host'` 事件推回主控收件箱。
 - **阶段 3：Tauri v2 移动双端（iOS / Android）、`google/agentmesh` 跨设备联邦与纯私有通知配对**
   - 编译打包 iOS 与 Android Tauri v2 客户端，适配真机 375px 触控交互。
   - 引入 **`google/agentmesh`（Apache-2.0，`polyclave-mesh`）**：支持基于 `agentmesh-one` / `agentmesh-node` 的全自托管跨设备零信任组网（与 Tailscale 并行或替代），实现跨机客户端访问与主控对远端 Windows/Linux 设备 Worker/MCP 的联邦调度，并以 `deny-by-default` 策略及可衰减 Biscuit Token 锁死跨机工具调用权限（R1 核证与主账本仍由主控 `polyclaved` 独占）。

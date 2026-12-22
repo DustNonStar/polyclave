@@ -143,3 +143,7 @@ Hub 或 Manager 在设计时给出预期，Worker 在提交候选时核对实际
 先用已知真值的夹具校验命中、漏报和误报，再对同基线、同任务比较文本搜索、Agent 原生工具和宿主服务。记录候选定位准确率、无谓串行次数、冷启动及热查询时间、峰值资源、索引命中率、实际上下文 Token 和返工次数。样本不足保留原始数量。只有存在可测收益才扩大常驻索引和自动化范围。
 
 [设计目录](README.md) · [开发路线](../../plans/v5/58-roadmap.md) · [LSP 规范](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/) · [rust-analyzer 能力声明](https://github.com/rust-lang/rust-analyzer/blob/master/crates/rust-analyzer/src/lsp/capabilities.rs)
+
+## 8　远程工作区（第七轮 · 2026-12-21 21:22-05:00）
+
+M16 时按 [D55](55-file-access.md) 让 LSP 跟随获准的检出、工具链与编译配置。主机发项目、对象修订、Attempt、查询范围与位置编码；节点核对权限后仅回传获准的符号关系、定位、覆盖范围、环境和失败原因。未保存缓冲区按会话隔离。版本、代次或偏移编码不符时拒绝套用，断线或插件缺失时标明不完整，可在允许范围退回文本搜索，不自动复制仓库。验收 Mac 查询 Windows 专用配置、同文件两份 Attempt、中文位置、撤权和迟到答复。

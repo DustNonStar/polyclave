@@ -21,6 +21,10 @@
 | 事件自动化与上下文 | [D45 事件自动化与上下文](45-hooks-and-context.md) | 规则与脚本分权，长结果按需展开 |
 | 探索分支与记事本 | [D46 探索分支与记事本](46-conversation-branches.md) | 结论与文档变更回传，记事本增量续接 |
 | 审查流水线 | [D47 宿主审查与项目规则](47-review-pipeline.md) | 必要阶段、风险增席、覆盖与反馈 |
+| 第十轮 · 2026-12-21 22:28-05:00 | [D10 交付投入](10-benchmark.md) · [D37 复杂度](37-host-autonomous-scheduling.md) · [D39 选用](39-workflows-and-mail.md) · [D52 偏好与分析](52-evidence-and-efficiency.md) | 原生用量与人工分列，四档默认均衡，Decision 2 可选旁路，实验待验 |
+| 第九轮 · 2026-12-21 22:17-05:00 | [执行与授权](50-durable-execution.md) · [证据](52-evidence-and-efficiency.md) · [资料](54-project-documents.md) · [插件](53-verification-levels.md) · [资源](43-resource-management.md) · [独立审查](47-review-pipeline.md) · [验收环境](34-manager-acceptance.md) | 复用底层能力，各角色独立判定。产品目标待验 |
+| 第八轮 · 2026-12-21 21:29-05:00 | [D10 真实任务对照](10-benchmark.md) · [D39 模板与协作](39-workflows-and-mail.md) · [D50 步骤恢复](50-durable-execution.md) · [D52 宿主核验](52-evidence-and-efficiency.md) · [D09 移动管理](09-mobile.md) | 个人模板、关联任务订阅、原报告和事实分列、按依赖恢复与跨端续接。待验 |
+| 第七轮 · 2026-12-21 21:22-05:00 | [D54 项目资料与规范](54-project-documents.md) · [D55 文件访问与资源](55-file-access.md) | 授权内共同维护、OpenSpec 只读兼容、就地执行、[完整恢复点](51-mesh-standby.md)。待验 |
 | 第六轮 · 2026-12-21 14:07-05:00 | [D53 关键行为契约、分级验证与按需插件](53-verification-levels.md) | I1–I3 先试点，验证与 LSP 共享管理、分开授权。待验 |
 | 第五轮 · 2026-12-21 13:55-05:00 | [D52 证据复用、上下文与开发效率](52-evidence-and-efficiency.md)、[D05 空闲压缩](05-context.md) | 原生优先、受控改进与项目偏好。待实施验证 |
 | 第四轮 · 2026-12-21 13:21-05:00 | [D50](50-durable-execution.md) 持久执行与阶段授权、[D51](51-mesh-standby.md) 可选 Mesh | 一份事件历史，按需唤醒，人工接管、自动回切。待实施验证 |
