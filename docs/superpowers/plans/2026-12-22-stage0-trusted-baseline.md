@@ -80,7 +80,7 @@ E, F and G get their paths and tests in this file before dispatch.
 
 ## Historical caches
 
-The lead prepares a list of the old `target/` folders with ownership checks. Nothing is deleted until the user approves that list separately. No job may adopt or delete those folders.
+The lead prepares a list of the old `target/` folders with ownership checks. Nothing is deleted until the user approves that list separately. Approved and done by the lead on 2026-12-22, see [HANDOFF.md](../../../HANDOFF.md). No job may adopt or delete those folders.
 
 ## Stage 0 report
 

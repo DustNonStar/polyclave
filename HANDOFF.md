@@ -127,7 +127,7 @@ Development resumed by the user on 2026-12-22, stage 0 only. Claude is planner, 
 
 Baseline before stage 0: `main` code at c0e08461, running daemon on the D36 build. D35 Batch 1, D36, delivery preview (93999ac), trusted privacy gate (f01f223), native candidate push (9232b31), CI evidence (dd3a7aaf) and ticket-bound CI status (c0e08461) are merged and settled. Historical cloud reviews and historical active tickets stay untouched.
 
-Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The historical cache list has 76 folders and 197.9 GiB and waits for the user's separate approval. Nothing was deleted.
+Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user approved deleting the 76 listed historical `target/` folders. Each was rechecked for identity, run state, Cargo tag, contents, links, tracked and open files, then deleted. Listed 197.9 GiB, measured free space rose from 162.0 to 355.9 GiB. All 76 worktrees remain. The unlisted folder of a running Run was not touched.
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
