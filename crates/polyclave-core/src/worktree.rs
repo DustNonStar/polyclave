@@ -413,9 +413,19 @@ impl BuildReceipt {
         Ok(gone)
     }
 
+    pub(crate) fn record(&self) -> &Path {
+        &self.record
+    }
+
+    /// Whether a claimed directory is already gone and only its receipt is left.
+    pub(crate) fn only_receipt_left(&self) -> bool {
+        missing(&self.record.with_extension("")).unwrap_or(false)
+    }
+
     /// Quarantines the directory, then its receipt. Only under the scheduling
-    /// locks, and only when no writer may remain. A refusal names why.
-    pub(crate) fn claim(&self) -> Result<(), &'static str> {
+    /// locks, and only when no writer may remain. A refusal names why. Returns
+    /// the claim receipt of a directory without any file in it.
+    pub(crate) fn claim(&self) -> Result<Option<PathBuf>, &'static str> {
         let path = &self.proof.path;
         let real_parent = path.parent().is_some_and(|p| directory_id(p).is_ok());
         if !real_parent || !whole_directory_id(path).is_ok_and(|id| id == self.proof.directory_id) {
@@ -429,9 +439,11 @@ impl BuildReceipt {
             }
         }
         let claim = claim_record(&self.record, &self.proof.directory_id);
+        let empty = !holds_a_file(path);
         std::fs::rename(path, claim.with_extension("")).map_err(|_| "claim_failed")?;
         // A stop from here on is finished by `retire_receipt`.
-        std::fs::rename(&self.record, claim).map_err(|_| "claim_failed")
+        std::fs::rename(&self.record, &claim).map_err(|_| "claim_failed")?;
+        Ok(empty.then_some(claim))
     }
 
     /// Deletes a claimed directory; the receipt goes last. Needs no lock: no
@@ -446,6 +458,24 @@ impl BuildReceipt {
         }
         std::fs::remove_file(&self.record)
     }
+}
+
+/// Whether anything but directories is below `root`. Links are not followed.
+/// Stops at the first one, and what cannot be read counts as one.
+fn holds_a_file(root: &Path) -> bool {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return true;
+        };
+        for entry in entries {
+            match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                Ok((kind, path)) if kind.is_dir() => pending.push(path),
+                _ => return true,
+            }
+        }
+    }
+    false
 }
 
 impl CacheOwner {
@@ -484,29 +514,55 @@ pub(crate) struct SweptCache {
 }
 
 impl SweptCache {
+    #[cfg(test)]
+    pub(crate) fn claim(state: &Path, owner: &Path, path: &Path) -> Option<Self> {
+        Self::try_claim(state, owner, path).ok().flatten()
+    }
+
     /// Claim under the scheduling gate. The same private receipt locates an
     /// interrupted quarantine after restart; never scan by a public prefix.
-    pub(crate) fn claim(state: &Path, owner: &Path, path: &Path) -> Option<Self> {
-        use std::fs;
-        let (path, record) = cache_record(state, path).ok()?;
-        if !fs::symlink_metadata(&record).ok()?.is_file() {
-            return None;
+    /// `Ok(None)` is nothing this host may remove; an error is a cache that
+    /// could not be claimed.
+    pub(crate) fn try_claim(
+        state: &Path,
+        owner: &Path,
+        path: &Path,
+    ) -> std::io::Result<Option<Self>> {
+        match Self::claim_registered(state, owner, path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            claimed => claimed,
         }
-        let proof: CacheOwner = serde_json::from_slice(&fs::read(&record).ok()?).ok()?;
+    }
+
+    fn claim_registered(state: &Path, owner: &Path, path: &Path) -> std::io::Result<Option<Self>> {
+        use std::fs;
+        let (path, record) = cache_record(state, path)?;
+        if !fs::symlink_metadata(&record)?.is_file() {
+            return Ok(None);
+        }
+        let Ok(proof) = serde_json::from_slice::<CacheOwner>(&fs::read(&record)?) else {
+            return Ok(None);
+        };
         if proof.path != path
-            || proof.owner != canonical_real_path(owner).ok()?
-            || proof.owner_id != directory_id(&proof.owner).ok()?
+            || proof.owner != canonical_real_path(owner)?
+            || proof.owner_id != directory_id(&proof.owner)?
         {
-            return None;
+            return Ok(None);
         }
         let quarantine = record.with_extension("quarantine");
-        if !quarantine.try_exists().ok()? {
-            if !proof.matches(&path).ok()? {
-                return None;
+        if !quarantine.try_exists()? {
+            // A link or a file in its place is not the registered directory.
+            if !fs::symlink_metadata(&path)?.is_dir() || !proof.matches(&path)? {
+                return Ok(None);
             }
-            fs::rename(&path, &quarantine).ok()?;
+            fs::rename(&path, &quarantine)?;
         }
-        Some(Self { record, proof })
+        Ok(Some(Self { record, proof }))
+    }
+
+    /// Registered without any file, so removing it frees nothing.
+    pub(crate) fn holds_no_file(&self) -> bool {
+        self.proof.files.is_empty()
     }
 
     /// No recursive deletion. Unknown entries or a changed directory, even

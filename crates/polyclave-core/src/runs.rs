@@ -140,6 +140,8 @@ pub trait AdmissionGuard: Send + Sync + 'static {
 pub struct BuildDirSweep {
     pub eligible: usize,
     pub removed: usize,
+    /// Of `removed`, those of which only the receipt was left.
+    pub gone: usize,
     pub bytes: u64,
     pub kept: std::collections::BTreeMap<&'static str, usize>,
 }
@@ -148,6 +150,17 @@ impl BuildDirSweep {
     fn keep(&mut self, reason: &'static str) {
         *self.kept.entry(reason).or_default() += 1;
     }
+}
+
+/// What the exact-content pass left, skipped or found without content.
+#[derive(Default)]
+pub(crate) struct CacheTally {
+    /// Caches that should be gone and stayed.
+    pub(crate) retained: usize,
+    /// Of the removed count, those that held no file.
+    pub(crate) empty: usize,
+    /// A busy scheduling gate made the pass skip something.
+    pub(crate) busy: bool,
 }
 
 /// `(sha, tests, tests_status, not_done)` as `submit_result` stored them.
@@ -274,10 +287,10 @@ impl RunManager {
         &self,
         active: &[String],
         jobs: &Mutex<crate::runner::Active>,
-        retained: &mut usize,
+        tally: &mut CacheTally,
     ) -> Result<(usize, u64)> {
         let now = std::time::SystemTime::now();
-        self.sweep_exact_caches(now, active, Some(jobs), || {}, retained)
+        self.sweep_exact_caches(now, active, Some(jobs), || {}, tally)
     }
 
     #[cfg(test)]
@@ -297,7 +310,7 @@ impl RunManager {
         jobs: Option<&Mutex<crate::runner::Active>>,
         after_rename: impl Fn(),
     ) -> Result<(usize, u64)> {
-        self.sweep_exact_caches(now, active, jobs, after_rename, &mut 0)
+        self.sweep_exact_caches(now, active, jobs, after_rename, &mut Default::default())
     }
 
     fn sweep_exact_caches(
@@ -306,7 +319,7 @@ impl RunManager {
         active: &[String],
         jobs: Option<&Mutex<crate::runner::Active>>,
         after_rename: impl Fn(),
-        retained: &mut usize,
+        tally: &mut CacheTally,
     ) -> Result<(usize, u64)> {
         let active: std::collections::HashSet<_> = active.iter().collect();
         let timestamp = now
@@ -349,6 +362,7 @@ impl RunManager {
                     .transpose()?;
                 // Never wait on a slow Git preparation while holding active.
                 let Ok(_guard) = self.gate.try_lock() else {
+                    tally.busy = true;
                     continue;
                 };
                 if jobs.as_ref().is_some_and(|m| m.contains_key(&id)) {
@@ -366,30 +380,38 @@ impl RunManager {
                 })?;
                 if eligible {
                     for name in ["target", "node_modules", "dist"] {
-                        if let Some(cache) = crate::worktree::SweptCache::claim(
+                        match crate::worktree::SweptCache::try_claim(
                             &self.git.root,
                             &path,
                             &path.join(name),
                         ) {
-                            claimed.push(cache);
+                            Ok(cache) => claimed.extend(cache),
+                            Err(e) => {
+                                tally.retained += 1;
+                                eprintln!("build cache retained: {e}");
+                            }
                         }
                     }
                 }
             }
             after_rename();
-            let mut removed = false;
-            let found = !claimed.is_empty();
+            let (mut removed, mut held_files) = (false, false);
             for cache in claimed {
+                let empty = cache.holds_no_file();
                 match cache.remove() {
                     Ok(freed) => {
                         bytes = bytes.saturating_add(freed);
                         removed = true;
+                        held_files |= !empty;
                     }
-                    Err(e) => eprintln!("build cache retained: {e}"),
+                    Err(e) => {
+                        tally.retained += 1;
+                        eprintln!("build cache retained: {e}");
+                    }
                 }
             }
             count += usize::from(removed);
-            *retained += usize::from(found && !removed);
+            tally.empty += usize::from(removed && !held_files);
         }
         let cargo_root = crate::worktree::shared_cargo_target_root(&self.cache_dir);
         if std::fs::symlink_metadata(&cargo_root).is_ok_and(|m| m.file_type().is_dir()) {
@@ -399,6 +421,7 @@ impl RunManager {
                     .map(|jobs| jobs.lock().map_err(|_| Error::Closed))
                     .transpose()?;
                 let Ok(_guard) = self.gate.try_lock() else {
+                    tally.busy = true;
                     return Ok((count, bytes));
                 };
                 let mut active_set = active;
@@ -410,25 +433,31 @@ impl RunManager {
                 // No directory enumeration or age-only fallback for unknown owners.
                 for (name, repo) in known {
                     if !protected.contains(&name) {
-                        if let Some(cache) = crate::worktree::SweptCache::claim(
+                        match crate::worktree::SweptCache::try_claim(
                             &self.git.root,
                             &repo,
                             &cargo_root.join(name),
                         ) {
-                            claimed.push(cache);
+                            Ok(cache) => claimed.extend(cache),
+                            Err(e) => {
+                                tally.retained += 1;
+                                eprintln!("shared cargo cache retained: {e}");
+                            }
                         }
                     }
                 }
             }
             after_rename();
             for cache in claimed {
+                let empty = cache.holds_no_file();
                 match cache.remove() {
                     Ok(freed) => {
                         bytes = bytes.saturating_add(freed);
                         count += 1;
+                        tally.empty += usize::from(empty);
                     }
                     Err(e) => {
-                        *retained += 1;
+                        tally.retained += 1;
                         eprintln!("shared cargo cache retained: {e}");
                     }
                 }
@@ -456,6 +485,8 @@ impl RunManager {
         for _ in 0..invalid {
             sweep.keep("invalid_receipt");
         }
+        // Claims of this pass whose directory holds no file.
+        let mut empty = std::collections::HashSet::new();
         for receipt in receipts {
             let jobs = jobs
                 .map(|jobs| jobs.lock().map_err(|_| Error::Closed))
@@ -477,6 +508,8 @@ impl RunManager {
                 Ok(true) => continue,
                 Err(e) => {
                     eprintln!("build directory retained: {e}");
+                    // For example a claim that stopped between its two renames.
+                    sweep.eligible += 1;
                     sweep.keep("unreadable");
                     continue;
                 }
@@ -485,9 +518,12 @@ impl RunManager {
                 sweep.keep(reason);
                 continue;
             }
-            if let Err(reason) = receipt.claim() {
-                sweep.eligible += usize::from(reason == "claim_failed");
-                sweep.keep(reason);
+            match receipt.claim() {
+                Ok(claim) => empty.extend(claim),
+                Err(reason) => {
+                    sweep.eligible += usize::from(matches!(reason, "claim_failed" | "unreadable"));
+                    sweep.keep(reason);
+                }
             }
         }
         after_claim();
@@ -497,11 +533,22 @@ impl RunManager {
             sweep.keep("invalid_receipt");
         }
         for claim in claims {
-            sweep.eligible += 1;
-            match claim.remove(&mut sweep.bytes) {
-                Ok(()) => sweep.removed += 1,
+            let gone = claim.only_receipt_left();
+            let mut freed = 0;
+            match claim.remove(&mut freed) {
+                // Nothing was built, so this was not work that frees space.
+                // Its directory blocks are not an effect either.
+                Ok(()) if empty.contains(claim.record()) => sweep.keep("empty"),
+                Ok(()) => {
+                    sweep.eligible += 1;
+                    sweep.removed += 1;
+                    sweep.gone += usize::from(gone);
+                    sweep.bytes = sweep.bytes.saturating_add(freed);
+                }
                 Err(e) => {
                     eprintln!("build directory retained: {e}");
+                    sweep.eligible += 1;
+                    sweep.bytes = sweep.bytes.saturating_add(freed);
                     sweep.keep("removal_failed");
                 }
             }

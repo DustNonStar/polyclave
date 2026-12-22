@@ -127,7 +127,7 @@ mod tests {
         };
         events
             .into_iter()
-            .filter(|e| e.topic == ChangeTopic::Maintenance)
+            .filter(|e| e.topic == ChangeTopic::Notification && e.entity_id == BUILD_CACHE_SWEEP)
             .map(|e| e.payload["status"].as_str().unwrap().to_owned())
             .collect()
     }
@@ -203,6 +203,20 @@ mod tests {
         assert_eq!((job.finished_at, job.effect), (Some(INTERVAL), None));
         assert_eq!(job.notice(), Some("failing"));
         assert_eq!(notices(&store), ["failing"]);
+    }
+
+    #[test]
+    fn a_pass_that_always_ends_the_process_becomes_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        for start in 0..3 {
+            let store = restart(dir.path());
+            // The process ends inside the pass, so nothing records its end.
+            let at = start * RETRY;
+            store
+                .start_maintenance(BUILD_CACHE_SWEEP, "bytes", at, at + RETRY)
+                .unwrap();
+        }
+        assert_eq!(notices(&restart(dir.path())), ["failing"]);
     }
 
     #[test]

@@ -306,7 +306,8 @@ pub fn classify_attention_change(
             council_needs_attention(parsed)?
         }
         "ticket" if status == "blocked_on_user" => "Ticket awaiting your input",
-        "maintenance" => maintenance_needs_attention(status)?,
+        // A maintenance notice. Channel changes on this topic carry no status.
+        "notification" => maintenance_needs_attention(status)?,
         _ => return None,
     };
     Some(NotificationMetadata::sanitized(topic, entity_id, title, 1))

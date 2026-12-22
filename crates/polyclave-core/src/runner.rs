@@ -1,5 +1,6 @@
 use crate::runs::{
-    change, load_attempt, load_run, reservation, BuildDirSweep, Result, RunManager, RunWork,
+    change, load_attempt, load_run, reservation, BuildDirSweep, CacheTally, Result, RunManager,
+    RunWork,
 };
 use polyclave_adapters::output::{
     contains_secret, diagnostic, launch_secrets, redact_complete, Redactor,
@@ -191,8 +192,8 @@ impl TurnRunner {
     /// nothing: what it achieved is unknown.
     pub fn sweep_build_caches(&self) -> Option<MaintenanceResult> {
         let start = Instant::now();
-        let mut retained = 0;
-        match self.run_sweep_passes(&mut retained) {
+        let mut tally = CacheTally::default();
+        match self.run_sweep_passes(&mut tally) {
             (Ok((worktrees, bytes)), Ok(build_dirs)) => {
                 eprintln!(
                     "build cache sweep complete: duration_ms={} worktrees={worktrees} bytes={bytes} build_dirs_eligible={} build_dirs_removed={} build_dir_bytes={} build_dirs_kept={:?}",
@@ -202,16 +203,23 @@ impl TurnRunner {
                     build_dirs.bytes,
                     build_dirs.kept,
                 );
+                let partial = tally.busy || build_dirs.kept.contains_key("busy");
                 let mut kept = build_dirs.kept;
-                if retained > 0 {
-                    kept.insert("cache_retained", retained);
+                if tally.retained > 0 {
+                    kept.insert("cache_retained", tally.retained);
                 }
+                if tally.empty > 0 {
+                    *kept.entry("empty").or_default() += tally.empty;
+                }
+                let worktrees = worktrees - tally.empty;
                 let kept: Vec<_> = kept.iter().map(|(why, n)| format!("{why}={n}")).collect();
                 Some(MaintenanceResult {
-                    eligible: (worktrees + retained + build_dirs.eligible) as u64,
-                    done: (worktrees + build_dirs.removed) as u64,
+                    eligible: (worktrees + tally.retained + build_dirs.eligible - build_dirs.gone)
+                        as u64,
+                    done: (worktrees + build_dirs.removed - build_dirs.gone) as u64,
                     effect: bytes.saturating_add(build_dirs.bytes),
                     reason: (!kept.is_empty()).then(|| kept.join(",")),
+                    partial,
                 })
             }
             (worktrees, build_dirs) => {
@@ -228,13 +236,12 @@ impl TurnRunner {
     /// directories. A failure of either does not stop the other. The first
     /// result is the count and bytes of the exact-content caches.
     pub fn run_build_cache_sweep(&self) -> (Result<(usize, u64)>, Result<BuildDirSweep>) {
-        self.run_sweep_passes(&mut 0)
+        self.run_sweep_passes(&mut CacheTally::default())
     }
 
-    /// `retained` counts the claimed exact-content caches that stayed.
     fn run_sweep_passes(
         &self,
-        retained: &mut usize,
+        tally: &mut CacheTally,
     ) -> (Result<(usize, u64)>, Result<BuildDirSweep>) {
         let worktrees = self
             .active
@@ -243,7 +250,7 @@ impl TurnRunner {
             .map_err(|_| Error::Closed)
             .and_then(|ids| {
                 self.runs
-                    .sweep_build_caches_excluding(&ids, &self.active, retained)
+                    .sweep_build_caches_excluding(&ids, &self.active, tally)
             });
         let build_dirs = self.runs.sweep_attempt_builds(
             std::time::SystemTime::now(),

@@ -431,3 +431,141 @@ fn only_the_exact_receipt_names_of_the_host_are_trusted() {
         [("in_use_or_recent", 1), ("invalid_receipt", 1)]
     );
 }
+
+impl Fixture {
+    /// A Run finished long ago whose worktree the exact-content pass accepts.
+    fn finished_worktree(&self, id: &str) -> PathBuf {
+        seed_run(&self.store, id, "done", None);
+        let worktree = self.worktree(id);
+        fs::create_dir_all(&worktree).unwrap();
+        let (id, path) = (id.to_owned(), worktree.to_str().unwrap().to_owned());
+        self.store
+            .write(move |db| {
+                db.execute("UPDATE runs SET updated_at='2001-01-01' WHERE id=?1", [&id])?;
+                db.execute(
+                    "UPDATE attempts SET worktree_path=?2 WHERE run_id=?1",
+                    [&id, &path],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        worktree
+    }
+
+    fn cache(&self, worktree: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let path = worktree.join(name);
+        crate::worktree::create_build_cache(&self.state, worktree, &path, files).unwrap();
+        path
+    }
+
+    /// The counts the ledger gets from one production pass.
+    fn ledger(&self) -> (u64, u64, Option<String>, bool) {
+        fs::create_dir_all(self.state.join("worktrees")).unwrap();
+        let runner =
+            crate::runner::TurnRunner::for_sweep_test(self.runs.clone(), self.state.clone());
+        let result = runner.sweep_build_caches().unwrap();
+        (result.eligible, result.done, result.reason, result.partial)
+    }
+}
+
+fn why(eligible: u64, done: u64, reason: &str) -> (u64, u64, Option<String>, bool) {
+    let reason = (!reason.is_empty()).then(|| reason.to_owned());
+    (eligible, done, reason, false)
+}
+
+#[test]
+fn directories_without_a_file_are_removed_but_are_not_eligible_work() {
+    let f = fixture();
+    seed_run(&f.store, "r1", "done", None);
+    sql(&f, "UPDATE runs SET updated_at='2001-01-01'");
+    f.prepare("r1").unwrap();
+    // A Worker that never compiled, also with directories and no file.
+    fs::create_dir_all(f.root("r1").join("target/debug/deps")).unwrap();
+    let worktree = f.finished_worktree("r2");
+    let cache = f.cache(&worktree, "target", &[]);
+
+    assert_eq!(f.ledger(), why(0, 0, "empty=2"));
+    assert!(!f.root("r1").exists() && !cache.exists());
+    assert!(f.registry(".json").is_empty());
+}
+
+#[test]
+fn a_claim_stopped_between_its_renames_stays_eligible() {
+    let f = fixture();
+    f.built("r1");
+    let record = f.registry(".whole.json").remove(0);
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.runs
+            .sweep_attempt_builds(SystemTime::now(), "boot", None, || panic!("stop"))
+    }));
+    assert!(stopped.is_err());
+    // The second rename did not happen, and keeps failing.
+    let claim = f.registry(".reclaim.json").remove(0);
+    fs::rename(&claim, &record).unwrap();
+    fs::create_dir(&claim).unwrap();
+    for _ in 0..2 {
+        let sweep = f.sweep();
+        assert_eq!((sweep.eligible, sweep.removed), (1, 0), "{sweep:?}");
+    }
+}
+
+#[test]
+fn a_stuck_directory_removed_by_hand_is_no_longer_eligible() {
+    let f = fixture();
+    f.built("r1");
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.runs
+            .sweep_attempt_builds(SystemTime::now(), "boot", None, || panic!("stop"))
+    }));
+    assert!(stopped.is_err());
+    fs::remove_dir_all(f.registry(".reclaim").remove(0)).unwrap();
+    assert_eq!(f.ledger(), why(0, 0, ""));
+    assert!(f.registry(".json").is_empty());
+}
+
+#[test]
+fn one_failed_cache_among_several_is_counted() {
+    let f = fixture();
+    let worktree = f.finished_worktree("r1");
+    f.cache(&worktree, "target", &[("data", b"one")]);
+    f.cache(&worktree, "dist", &[("data", b"two")]);
+    let record = f
+        .registry(".json")
+        .into_iter()
+        .find(|p| fs::read_to_string(p).unwrap().contains("dist\""))
+        .unwrap();
+    // Something else stands where the quarantine belongs.
+    fs::write(record.with_extension("quarantine"), "in the way").unwrap();
+    assert_eq!(f.ledger(), why(2, 1, "cache_retained=1"));
+    assert!(worktree.join("dist/data").exists());
+}
+
+/// Without write permission on the worktree, the rename into quarantine fails.
+#[cfg(unix)]
+#[test]
+fn a_cache_that_cannot_be_claimed_is_counted() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let worktree = f.finished_worktree("r1");
+    let cache = f.cache(&worktree, "target", &[("data", b"one")]);
+    let mode = |mode| fs::set_permissions(&worktree, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    let found = f.ledger();
+    mode(0o700);
+    assert_eq!(found, why(1, 0, "cache_retained=1"));
+    assert!(cache.join("data").exists());
+}
+
+#[test]
+fn a_busy_scheduling_gate_makes_the_pass_partial() {
+    let f = fixture();
+    // Either pass alone reports it.
+    f.finished_worktree("r1");
+    let exact = f.runs.with_project_delete(|| Ok(f.ledger())).unwrap();
+    assert!(exact.3, "{exact:?}");
+    sql(&f, "DELETE FROM attempts; DELETE FROM runs");
+    f.built("r2");
+    let builds = f.runs.with_project_delete(|| Ok(f.ledger())).unwrap();
+    assert!(builds.3, "{builds:?}");
+    assert!(!f.ledger().3);
+}
