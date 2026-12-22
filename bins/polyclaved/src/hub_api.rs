@@ -59,8 +59,6 @@ use tokio::{
     task::{spawn_blocking, JoinHandle},
 };
 
-const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
-
 mod delivery_ci;
 mod delivery_privacy;
 mod delivery_push;
@@ -173,7 +171,6 @@ struct Lifecycle {
     observer: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     notifier: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     mesh_probe: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
-    evolution_sched: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     pr_gate_tasks: tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>,
     gate_offers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     delivery_push_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -2813,37 +2810,6 @@ impl Hub {
         });
         *slot = Some((tx, handle));
     }
-    pub async fn start_evolution_scheduler(&self) {
-        let mut slot = self.lifecycle.evolution_sched.lock().await;
-        if let Some((prev_tx, prev_handle)) = slot.take() {
-            let _ = prev_tx.send(true);
-            let _ = prev_handle.await;
-        }
-        if self.is_closed() {
-            return;
-        }
-        let store = self.store.clone();
-        let (tx, mut rx) = watch::channel(false);
-        let handle = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(EVOLUTION_INTERVAL_SECS));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            tick.tick().await;
-            loop {
-                tokio::select! {
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = tick.tick() => {
-                        let s = store.clone();
-                        let _ = spawn_blocking(move || polyclave_hub::evolution::distill_if_due(&s)).await;
-                    }
-                }
-            }
-        });
-        *slot = Some((tx, handle));
-    }
     pub(crate) fn pr_gate_deps(&self, local: bool) -> HubResult<PrGateDeps> {
         let scm = if local {
             Arc::new(LocalOnlyScm) as Arc<dyn ScmClient>
@@ -5175,7 +5141,6 @@ impl Hub {
                 &self.lifecycle.observer,
                 &self.lifecycle.notifier,
                 &self.lifecycle.mesh_probe,
-                &self.lifecycle.evolution_sched,
             ] {
                 if let Some((tx, handle)) = slot.lock().await.take() {
                     let _ = tx.send(true);

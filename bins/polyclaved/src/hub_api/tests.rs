@@ -6988,13 +6988,7 @@ async fn stage4_cua_reclaim_evolution_skills_and_opt_in_community_routes() {
         StatusCode::OK
     );
 
-    // Distill + Teach-Once skill sync.
-    let dist_resp = app
-        .clone()
-        .oneshot(post_json("/api/evolution/distill", json!({})))
-        .await
-        .unwrap();
-    assert_eq!(dist_resp.status(), StatusCode::OK);
+    // Teach-Once skill sync.
     let skill_resp = app
         .clone()
         .oneshot(post_json(
@@ -7317,15 +7311,6 @@ async fn community_submit_route_and_applied_evolution_system_prompt_work() {
 
     let (_dir, hub, _rx) = test_hub().await;
     let store = hub.store.clone();
-    store.write(|db| {
-        db.execute_batch("INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('evo-profile','Evo','codex_cli','[]','2000'); INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('evo-hub','Hub','hub','/repo','evo-profile','default','2000'); INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('evo-ticket','evo-hub','/repo','T','{}','explicit_user','active','2000','2000');")?;
-        for i in 0..10 {
-            let id = format!("evo-{i}");
-            db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES(?1,'Worker','worker','/repo','evo-profile','default','2000')", [&id])?;
-            db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES(?1,'evo-ticket','evo-hub',?1,?1,'/repo','codex','do','/mirror','main','sha','failed','2000','2000')", [&id])?;
-        }
-        Ok(())
-    }).unwrap();
     let app = crate::routes::router(
         crate::routes::App {
             store: store.clone(),
@@ -7354,9 +7339,16 @@ async fn community_submit_route_and_applied_evolution_system_prompt_work() {
     );
 
     // Apply adds reference data to the next request, rollback removes it.
-    let created = polyclave_hub::evolution::distill_local_suggestions(&store).unwrap();
-    assert!(!created.is_empty());
-    let id = created[0].id.clone();
+    let stored = store
+        .create_evolution_suggestion(polyclave_store::stage4::NewEvolutionSuggestion {
+            kind: polyclave_proto::EvolutionKind::Routing,
+            title: "Stored routing suggestion".into(),
+            rationale: "Written by an older version".into(),
+            payload_json: json!({}),
+            supersedes_id: None,
+        })
+        .unwrap();
+    let id = stored.id.clone();
     store
         .set_evolution_status(&id, EvolutionStatus::Applied)
         .unwrap();
@@ -7370,7 +7362,7 @@ async fn community_submit_route_and_applied_evolution_system_prompt_work() {
     };
     let prompt_with_evo = rendered_references();
     assert!(prompt_with_evo.contains("<applied_evolution_guidance>"));
-    assert!(prompt_with_evo.contains(&created[0].title));
+    assert!(prompt_with_evo.contains(&stored.title));
 
     store
         .set_evolution_status(&id, EvolutionStatus::RolledBack)
@@ -9944,39 +9936,6 @@ async fn approve_off_blocked_and_unknown_gate_http_status() {
         .await
         .unwrap();
     assert_eq!(missing.status(), StatusCode::CONFLICT);
-}
-
-#[test]
-fn evolution_scheduler_interval_is_one_week() {
-    assert_eq!(super::EVOLUTION_INTERVAL_SECS, 604_800);
-}
-
-#[tokio::test]
-async fn evolution_distill_route_empty_database_creates_nothing() {
-    use tower::ServiceExt;
-    let (_dir, hub, _rx) = test_hub().await;
-    let store = hub.store.clone();
-    let app = crate::routes::router(
-        crate::routes::App {
-            store: store.clone(),
-            runs: hub.runs.clone(),
-            runner: hub.runner.clone(),
-            stream: hub.stream.clone(),
-            hub: Some(hub.clone()),
-        },
-        crate::auth::LocalAuth::with_store("test-only".into(), 4310, Some(store.clone())),
-    );
-    let response = app
-        .oneshot(authed_post("/api/evolution/distill", json!({})))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!([]));
-    assert!(store.list_evolution_suggestions().unwrap().is_empty());
-    hub.close().await;
 }
 
 #[tokio::test]

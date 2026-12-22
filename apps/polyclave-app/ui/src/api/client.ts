@@ -119,8 +119,6 @@ export function api(connection: () => Connection | null) {
       call<NotificationChannelDto>('/api/notifications/channels', body),
     testNotifications: () => call<{ delivered: number }>('/api/notifications/test', {}),
     evolutionSuggestions: () => call<EvolutionSuggestionDto[]>('/api/evolution/suggestions'),
-    distillEvolution: () => call<EvolutionSuggestionDto[]>('/api/evolution/distill', {}),
-    applyEvolution: (id: string) => call<EvolutionSuggestionDto>('/api/evolution/suggestions/' + enc(id) + '/apply', {}),
     rollbackEvolution: (id: string) => call<EvolutionSuggestionDto>('/api/evolution/suggestions/' + enc(id) + '/rollback', {}),
     localSkills: () => call<LocalSkillDto[]>('/api/skills'),
     saveLocalSkill: (body: { name: string; description: string; body_md: string; synced_vendors?: Vendor[] }) =>

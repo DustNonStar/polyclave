@@ -3,8 +3,7 @@ use crate::routes::{HttpError, Reply};
 use polyclave_hub::{
     council::{start_council as run_start_council, CouncilOptions},
     evolution::{
-        build_redacted_community_draft, distill_local_suggestions, local_skill_statuses,
-        sync_skill_to_isolated_homes,
+        build_redacted_community_draft, local_skill_statuses, sync_skill_to_isolated_homes,
     },
     notify::{
         notification_channel_kind_str, test_notification_channels, validate_notification_channel,
@@ -369,8 +368,6 @@ pub fn router(hub: Hub) -> Router {
             "/evolution/suggestions",
             axum::routing::get(evolution_suggestions),
         )
-        .route("/evolution/distill", post(evolution_distill))
-        .route("/evolution/suggestions/{id}/apply", post(evolution_apply))
         .route(
             "/evolution/suggestions/{id}/rollback",
             post(evolution_rollback),
@@ -2894,22 +2891,6 @@ async fn evolution_suggestions(State(hub): State<Hub>) -> Reply {
     })
     .await?;
     Ok(Json(json!(list)))
-}
-
-async fn evolution_distill(State(hub): State<Hub>) -> Reply {
-    let created =
-        run_blocking(move || distill_local_suggestions(&hub.store).map_err(map_hub_err)).await?;
-    Ok(Json(json!(created)))
-}
-
-async fn evolution_apply(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
-    let updated = run_blocking(move || {
-        hub.store
-            .set_evolution_status(&id, EvolutionStatus::Applied)
-            .map_err(HttpError::from)
-    })
-    .await?;
-    Ok(Json(json!(updated)))
 }
 
 async fn evolution_rollback(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {

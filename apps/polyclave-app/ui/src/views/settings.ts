@@ -245,18 +245,12 @@ function notifySection(api: Api, act: Actions): HTMLElement {
 
 function evolutionAndSkillsSection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { style: 'display:grid;gap:10px' });
-  wrap.append(h('div', { class: 'card', style: 'display:grid;gap:8px' },
-    h('p', { class: 'field-hint', text: t('settings.evolutionHint') }),
-    h('div', { class: 'actions' },
-      button(t('settings.distill'), () => {
-        void api.distillEvolution().then(async () => { act.tell(t('settings.distilled'), 'info'); await act.refresh(); }).catch(act.problem);
-      }, 'btn-primary', { 'data-focus-key': 'distill-evo' }))));
+  wrap.append(h('div', { class: 'card' }, h('p', { class: 'field-hint', text: t('settings.evolutionHint') })));
   for (const e of S.evolutionSuggestions.slice(0, 6)) {
     wrap.append(h('div', { class: 'card', style: 'display:grid;gap:6px' },
       h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: e.title }), h('span', { class: 'pill-tag', text: t(e.status === 'proposed' ? 'settings.statusProposed' : e.status === 'applied' ? 'settings.statusApplied' : e.status === 'rolled_back' ? 'settings.statusRolledBack' : 'settings.statusRejected') })),
       h('p', { class: 'field-hint', text: e.rationale }),
       h('div', { class: 'actions' },
-        e.status === 'proposed' ? button(t('settings.apply'), () => { void api.applyEvolution(e.id).then(() => act.refresh()).catch(act.problem); }, 'btn-ghost') : null,
         e.status === 'applied' ? button(t('settings.rollback'), () => { void api.rollbackEvolution(e.id).then(() => act.refresh()).catch(act.problem); }, 'btn-danger') : null)));
   }
   const [nameL, nameIn] = textField(t('settings.skillName'), { placeholder: 'fast-verify', mono: true });

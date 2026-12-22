@@ -1,10 +1,9 @@
-//! Stage 4 local evolution loop: deterministic local embeddings, SQLite-based
-//! routing/memory/role-brief distillation, Teach-Once local skill sync (into
+//! Stage 4 local evolution loop: deterministic local embeddings, the prompt
+//! form of stored evolution suggestions, Teach-Once local skill sync (into
 //! `<state_dir>/isolated-homes/<vendor>/skills/` only), and opt-in redacted
 //! community experience drafts.
 use crate::{Error, Result};
-use polyclave_proto::{CommunityDraftDto, EvolutionKind, EvolutionStatus, EvolutionSuggestionDto};
-use polyclave_store::stage4::NewEvolutionSuggestion;
+use polyclave_proto::{CommunityDraftDto, EvolutionStatus};
 use polyclave_store::{MemoryFilter, Store};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
@@ -14,69 +13,6 @@ use std::time::Duration;
 /// Deterministic 128-dim unit-normalized hashed trigram embedding (zero external APIs).
 pub fn local_embedding(text: &str) -> Vec<f32> {
     polyclave_store::local_embedding(text)
-}
-
-pub const EVOLUTION_MIN_SETTLED_RUNS: i64 = 10;
-
-/// Distills versioned evolution suggestions from local SQLite history without
-/// touching host gate code or user global skills.
-pub fn distill_local_suggestions(store: &Store) -> Result<Vec<EvolutionSuggestionDto>> {
-    let (settled, failed_runs, review_runs, verified_memories) = store
-        .read(|db| {
-            let (settled, failed, review): (i64, i64, i64) = db.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(status='failed'), 0), COALESCE(SUM(status='needs_review'), 0)
-                 FROM runs WHERE status IN ('done','failed','needs_review')
-                 AND (NOT EXISTS (SELECT 1 FROM evolution_suggestions)
-                      OR created_at > (SELECT MAX(created_at) FROM evolution_suggestions))",
-                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            let mems = Store::verified_memory_count(db)?;
-            Ok((settled, failed, review, mems))
-        })
-        .map_err(|_| Error::Store)?;
-    if settled < EVOLUTION_MIN_SETTLED_RUNS {
-        return Ok(Vec::new());
-    }
-    let mut created = Vec::new();
-    if failed_runs > 0 || review_runs > 0 {
-        created.push(
-        store
-            .create_evolution_suggestion(NewEvolutionSuggestion {
-                kind: EvolutionKind::Routing,
-                title: "Prefer conservative vendor fallback after failed or reviewed runs".into(),
-                rationale: format!(
-                    "Observed {failed_runs} failed runs and {review_runs} runs awaiting review in local SQLite."
-                ),
-                payload_json: json!({
-                    "failed_runs": failed_runs,
-                    "review_runs": review_runs,
-                    "default_model": "deepseek-flash",
-                    "host_gates_mutable": false
-                }),
-                supersedes_id: None,
-            })
-            .map_err(|_| Error::Store)?,
-      );
-    }
-    if verified_memories > 0 {
-        created.push(
-            store
-                .create_evolution_suggestion(NewEvolutionSuggestion {
-                    kind: EvolutionKind::MemoryRule,
-                    title: "Refresh local semantic embeddings for verified rules".into(),
-                    rationale: format!(
-                        "Indexed {verified_memories} verified memory items for local hybrid retrieval."
-                    ),
-                    payload_json: json!({
-                        "verified_memories": verified_memories,
-                        "dim": 128
-                    }),
-                    supersedes_id: None,
-                })
-                .map_err(|_| Error::Store)?,
-        );
-    }
-    Ok(created)
 }
 
 fn sanitize_skill_dir_name(name: &str) -> Result<String> {
@@ -265,20 +201,6 @@ pub fn format_applied_evolution_guidance(store: &Store) -> Result<String> {
     Ok(out)
 }
 
-/// Distills new suggestions only if no `Proposed` suggestions are currently pending review.
-pub fn distill_if_due(store: &Store) -> Result<Vec<EvolutionSuggestionDto>> {
-    let existing = store
-        .list_evolution_suggestions()
-        .map_err(|_| Error::Store)?;
-    if existing
-        .iter()
-        .any(|s| s.status == EvolutionStatus::Proposed)
-    {
-        return Ok(Vec::new());
-    }
-    distill_local_suggestions(store)
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CommunitySubmitRequest {
     pub repo_slug: String,
@@ -370,26 +292,9 @@ pub async fn submit_redacted_community_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polyclave_proto::EvolutionKind;
     use polyclave_proto::{MemoryScope, Vendor};
-    use polyclave_store::stage4::{NewLocalSkill, SkillChange};
-
-    fn seed_runs(
-        store: &Store,
-        start: usize,
-        count: usize,
-        status: &'static str,
-        time: &'static str,
-    ) {
-        store.write(move |db| {
-            db.execute_batch("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('evo-profile','Evo','codex_cli','[]','2000'); INSERT OR IGNORE INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('evo-hub','Hub','hub','/repo','evo-profile','default','2000'); INSERT OR IGNORE INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('evo-ticket','evo-hub','/repo','T','{}','explicit_user','active','2000','2000');")?;
-            for i in start..start + count {
-                let id = format!("evo-{i}");
-                db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES(?1,'Worker','worker','/repo','evo-profile','default',?2)", [&id, time])?;
-                db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES(?1,'evo-ticket','evo-hub',?1,?1,'/repo','codex','do','/mirror','main','sha',?2,?3,?3)", [&id, status, time])?;
-            }
-            Ok(())
-        }).unwrap();
-    }
+    use polyclave_store::stage4::{NewEvolutionSuggestion, NewLocalSkill, SkillChange};
 
     #[test]
     fn redacts_paths_emails_secrets_and_respects_opt_in() {
@@ -414,10 +319,6 @@ mod tests {
         store.set_community_opt_in(true).unwrap();
         let draft = build_redacted_community_draft(&store).unwrap();
         assert!(draft.opt_in);
-
-        seed_runs(&store, 0, 10, "failed", "2000");
-        let suggestions = distill_local_suggestions(&store).unwrap();
-        assert!(!suggestions.is_empty());
 
         let skill = SkillChange::Save(NewLocalSkill {
             name: "Fast Check".into(),
@@ -455,19 +356,23 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        seed_runs(&store, 0, 10, "failed", "2000");
-        let first = distill_if_due(&store).unwrap();
-        assert!(!first.is_empty());
-        // Does not flood while a Proposed suggestion is pending.
-        assert!(distill_if_due(&store).unwrap().is_empty());
+        let stored = store
+            .create_evolution_suggestion(NewEvolutionSuggestion {
+                kind: EvolutionKind::Routing,
+                title: "Stored routing suggestion".into(),
+                rationale: "Written by an older version".into(),
+                payload_json: json!({}),
+                supersedes_id: None,
+            })
+            .unwrap();
 
-        let id = first[0].id.clone();
+        let id = stored.id.clone();
         store
             .set_evolution_status(&id, EvolutionStatus::Applied)
             .unwrap();
         let guidance = format_applied_evolution_guidance(&store).unwrap();
         assert!(guidance.contains("<applied_evolution_guidance>"));
-        assert!(guidance.contains(&first[0].title));
+        assert!(guidance.contains(&stored.title));
 
         store
             .set_evolution_status(&id, EvolutionStatus::RolledBack)
@@ -475,36 +380,6 @@ mod tests {
         assert!(format_applied_evolution_guidance(&store)
             .unwrap()
             .is_empty());
-    }
-
-    #[test]
-    fn distillation_requires_recent_settled_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("history.sqlite")).unwrap();
-        assert!(distill_local_suggestions(&store).unwrap().is_empty());
-        seed_runs(&store, 0, 9, "done", "2000");
-        assert!(distill_local_suggestions(&store).unwrap().is_empty());
-        seed_runs(&store, 9, 1, "failed", "2000");
-        assert_eq!(
-            distill_local_suggestions(&store).unwrap()[0].kind,
-            EvolutionKind::Routing
-        );
-        seed_runs(&store, 10, 9, "failed", "9999");
-        assert!(distill_local_suggestions(&store).unwrap().is_empty());
-        seed_runs(&store, 19, 1, "needs_review", "9999");
-        assert_eq!(
-            distill_local_suggestions(&store).unwrap()[0].kind,
-            EvolutionKind::Routing
-        );
-
-        let other = Store::open(dir.path().join("done.sqlite")).unwrap();
-        seed_runs(&other, 0, 10, "done", "2000");
-        let suggestions = distill_local_suggestions(&other).unwrap();
-        assert!(!suggestions.iter().any(|s| s.kind == EvolutionKind::Routing));
-        assert!(
-            suggestions.is_empty()
-                || (suggestions.len() == 1 && suggestions[0].kind == EvolutionKind::MemoryRule)
-        );
     }
 
     #[tokio::test]

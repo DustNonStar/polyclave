@@ -155,7 +155,6 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     let observer_hub = hub.clone();
     hub.start_notification_dispatcher().await;
     hub.start_mesh_heartbeat().await;
-    hub.start_evolution_scheduler().await;
     let stop_hub = hub.clone();
     let route_stop = hub.clone();
     let result = serve_startup_tail(

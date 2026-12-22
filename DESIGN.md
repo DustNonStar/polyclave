@@ -17,7 +17,7 @@ This inventory describes the current UI and historical design choices. [Decision
   - **AgentMesh Nodes & Private Notifications:** Deny-by-default mesh node visibility/revocation and private self-hosted `ntfy` / UnifiedPush wakeup configuration in Settings.
 - **Stage 4 additions:**
   - **CUA Desktop Mutex & Reclaim:** Statusbar lock indicator + 1-click `Reclaim desktop` control in Settings.
-  - **Local Evolution, Teach-Once Skills & Opt-in Community Drafts:** Distill local suggestions from SQLite, save/rollback versioned skills synced to isolated vendor homes only, and preview redacted community drafts strictly opt-in.
+  - **Local Evolution, Teach-Once Skills & Opt-in Community Drafts:** List suggestions stored by older versions, and roll back applied ones, only when rows exist (nothing creates or applies them); save/rollback versioned skills synced to isolated vendor homes only, and preview redacted community drafts strictly opt-in.
 
 ---
 name: Polyclave
