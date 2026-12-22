@@ -1,5 +1,5 @@
 use crate::runs::{
-    change, load_attempt, load_run, reservation, CacheSweep, Result, RunManager, RunWork,
+    change, load_attempt, load_run, reservation, BuildDirSweep, Result, RunManager, RunWork,
 };
 use polyclave_adapters::output::{
     contains_secret, diagnostic, launch_secrets, redact_complete, Redactor,
@@ -190,46 +190,38 @@ impl TurnRunner {
     pub fn sweep_build_caches(&self) {
         let start = Instant::now();
         match self.run_build_cache_sweep() {
-            Ok(sweep) => eprintln!(
-                "build cache sweep complete: duration_ms={} worktrees={} bytes={} build_dirs_eligible={} build_dirs_removed={} build_dir_bytes={} build_dirs_kept={:?}",
+            (Ok((worktrees, bytes)), Ok(build_dirs)) => eprintln!(
+                "build cache sweep complete: duration_ms={} worktrees={worktrees} bytes={bytes} build_dirs_eligible={} build_dirs_removed={} build_dir_bytes={} build_dirs_kept={:?}",
                 start.elapsed().as_millis(),
-                sweep.worktrees,
-                sweep.worktree_bytes,
-                sweep.build_dirs.eligible,
-                sweep.build_dirs.removed,
-                sweep.build_dirs.bytes,
-                sweep.build_dirs.kept,
+                build_dirs.eligible,
+                build_dirs.removed,
+                build_dirs.bytes,
+                build_dirs.kept,
             ),
-            Err(err) => eprintln!(
-                "build cache sweep failed: duration_ms={} error={err}",
+            (worktrees, build_dirs) => eprintln!(
+                "build cache sweep failed: duration_ms={} worktrees={worktrees:?} build_dirs={build_dirs:?}",
                 start.elapsed().as_millis()
             ),
         }
     }
 
-    /// One pass over the exact-content caches and the Attempt build
-    /// directories, returning what it achieved.
-    pub fn run_build_cache_sweep(&self) -> Result<CacheSweep> {
-        let ids = self
+    /// One pass over the exact-content caches and one over the Attempt build
+    /// directories. A failure of either does not stop the other. The first
+    /// result is the count and bytes of the exact-content caches.
+    pub fn run_build_cache_sweep(&self) -> (Result<(usize, u64)>, Result<BuildDirSweep>) {
+        let worktrees = self
             .active
             .lock()
-            .map_err(|_| Error::Closed)?
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        let (worktrees, worktree_bytes) =
-            self.runs.sweep_build_caches_excluding(&ids, &self.active)?;
+            .map(|active| active.keys().cloned().collect::<Vec<_>>())
+            .map_err(|_| Error::Closed)
+            .and_then(|ids| self.runs.sweep_build_caches_excluding(&ids, &self.active));
         let build_dirs = self.runs.sweep_attempt_builds(
             std::time::SystemTime::now(),
             &self.boot,
             Some(&self.active),
             || {},
-        )?;
-        Ok(CacheSweep {
-            worktrees,
-            worktree_bytes,
-            build_dirs,
-        })
+        );
+        (worktrees, build_dirs)
     }
     pub fn new(
         runs: RunManager,
@@ -775,7 +767,8 @@ impl TurnRunner {
                 | polyclave_adapters::Error::LoginUnavailable
                 | polyclave_adapters::Error::UnsupportedReasoningEffort { .. }
                 | polyclave_adapters::Error::DshProfileUnreadable
-                | polyclave_adapters::Error::DshModelConfigUnresolved),
+                | polyclave_adapters::Error::DshModelConfigUnresolved
+                | polyclave_adapters::Error::BuildDirectoryMissing),
             ) => {
                 return Exit::error(err.to_string());
             }
@@ -1124,7 +1117,31 @@ impl TurnRunner {
         (self.events)(&work.run.id, event);
     }
 
+    /// The vendor command. A writable one is refused unless it builds in the
+    /// Attempt's host directory: the adapters leave `CARGO_TARGET_DIR` alone
+    /// when that directory is gone, and the build would land in the worktree.
     fn command(
+        &self,
+        work: &RunWork,
+        turn: i64,
+        token: &str,
+    ) -> std::result::Result<WorkerCommand, polyclave_adapters::Error> {
+        let command = self.vendor_command(work, turn, token)?;
+        if !work.review_only {
+            let build = polyclave_adapters::attempt_build_target(&self.state, &work.workspace.cwd);
+            let builds_there = build.is_some_and(|build| {
+                command.env.iter().any(|(key, value)| {
+                    key == "CARGO_TARGET_DIR" && Path::new(value).starts_with(&build)
+                })
+            });
+            if !builds_there {
+                return Err(polyclave_adapters::Error::BuildDirectoryMissing);
+            }
+        }
+        Ok(command)
+    }
+
+    fn vendor_command(
         &self,
         work: &RunWork,
         turn: i64,
@@ -1903,6 +1920,112 @@ mod tests {
         assert!(worker_line.contains("commit_and_stage"));
         assert!(!worker_line.contains("review-only Run"));
         assert!(!worker_line.contains("$CARGO_TARGET_DIR"));
+    }
+
+    struct Unconfined;
+
+    impl polyclave_adapters::WorkerIsolation for Unconfined {
+        fn verified_command(
+            &self,
+            worker: &std::path::Path,
+            args: &[std::ffi::OsString],
+            _: &[std::path::PathBuf],
+        ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error>
+        {
+            Ok((worker.into(), args.to_vec()))
+        }
+    }
+
+    #[test]
+    fn a_writable_launch_without_its_build_directory_is_refused() {
+        use crate::mirror::{AttemptGit, MirrorManager, RunGit};
+        use crate::runs::{RunManager, RunWork};
+        use crate::worktree::Workspace;
+        use polyclave_proto::{AttemptDto, AttemptStatus, RunDto, RunStatus, Vendor};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = polyclave_os::canonical_real_path(tmp.path()).unwrap();
+        let store = polyclave_store::Store::open(state.join("db")).unwrap();
+        let mirror = std::sync::Arc::new(MirrorManager::new(&state).unwrap());
+        let mut runner =
+            super::TurnRunner::for_sweep_test(RunManager::new(store, mirror), state.clone());
+        // mcode copies no login, so its setup needs no real credentials.
+        let data_dir = state.join("isolated-homes/mcode");
+        let cwd = state.join("worktrees/run1-a1");
+        let staging = state.join("staging/run1-a1.git");
+        let (repo, mirror_dir) = (state.join("repo"), state.join("mirror.git"));
+        for directory in [&data_dir, &cwd, &staging, &repo, &mirror_dir] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(data_dir.join("auth.json"), "{}").unwrap();
+        runner.mcode = std::env::current_exe().unwrap();
+        runner.confinement = Some(std::sync::Arc::new(Unconfined));
+        let work = RunWork {
+            run: RunDto {
+                id: "run1".into(),
+                ticket_id: "t-1".into(),
+                hub_session_id: "hub-1".into(),
+                worker_session_id: "w-1".into(),
+                request_id: "req-1".into(),
+                repo_cwd: "repo".into(),
+                vendor: Vendor::Mcode,
+                model: None,
+                instructions: "task".into(),
+                context_refs_json: None,
+                base_branch: "main".into(),
+                base_sha: "abc123".into(),
+                status: RunStatus::Running,
+                current_attempt: 1,
+                max_attempts: 1,
+                accepted_attempt_id: None,
+                detail: None,
+                result_sha: None,
+                observed_sha: None,
+                result_source: None,
+                resolution: None,
+                stuck_commands: Vec::new(),
+                created_at: "now".into(),
+                updated_at: "now".into(),
+            },
+            attempt: AttemptDto {
+                id: 1,
+                run_id: "run1".into(),
+                attempt_no: 1,
+                branch: "agent/run1/a1".into(),
+                worktree_path: cwd.to_string_lossy().into_owned(),
+                agent_thread_id: None,
+                corrections: 0,
+                status: AttemptStatus::Running,
+                created_at: "now".into(),
+                ended_at: None,
+            },
+            id: AttemptGit {
+                run: RunGit {
+                    repo,
+                    mirror: mirror_dir,
+                    id: "run1".into(),
+                    base: "main".into(),
+                },
+                number: 1,
+            },
+            workspace: Workspace {
+                cwd: cwd.clone(),
+                staging,
+                branch: "agent/run1/a1".into(),
+            },
+            reasoning_effort: None,
+            review_only: false,
+        };
+
+        // The host prepared the directory and it vanished before the command.
+        assert!(matches!(
+            runner.command(&work, 1, "token"),
+            Err(polyclave_adapters::Error::BuildDirectoryMissing)
+        ));
+
+        std::fs::create_dir_all(polyclave_adapters::attempt_build_target(&state, &cwd).unwrap())
+            .unwrap();
+        assert!(runner.command(&work, 2, "token").is_ok());
     }
 
     #[test]

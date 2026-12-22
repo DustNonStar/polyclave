@@ -367,7 +367,67 @@ fn a_pass_that_cannot_run_is_an_error() {
     let f = fixture();
     let runner = crate::runner::TurnRunner::for_sweep_test(f.runs.clone(), f.state.clone());
     fs::create_dir_all(f.state.join("worktrees")).unwrap();
-    assert!(runner.run_build_cache_sweep().is_ok());
+    let (worktrees, build_dirs) = runner.run_build_cache_sweep();
+    assert!(worktrees.is_ok() && build_dirs.is_ok());
     fs::write(f.state.join("cache-owners"), "not a directory").unwrap();
-    assert!(runner.run_build_cache_sweep().is_err());
+    assert!(runner.run_build_cache_sweep().1.is_err());
+}
+
+#[test]
+fn a_failed_exact_content_pass_does_not_stop_the_build_directory_pass() {
+    let f = fixture();
+    f.built("r1");
+    let runner = crate::runner::TurnRunner::for_sweep_test(f.runs.clone(), f.state.clone());
+    // Without the worktree directory the exact-content pass cannot run.
+    fs::remove_dir(f.state.join("worktrees")).unwrap();
+    let (worktrees, build_dirs) = runner.run_build_cache_sweep();
+    assert!(worktrees.is_err(), "{worktrees:?}");
+    assert_eq!(build_dirs.unwrap().removed, 1);
+    assert!(!f.root("r1").exists());
+}
+
+#[test]
+fn only_the_exact_receipt_names_of_the_host_are_trusted() {
+    let f = fixture();
+    let target = f.built("r1");
+    // Unfinished, so only a second file can change the outcome.
+    sql(&f, "UPDATE runs SET status='needs_review'");
+    let record = f.registry(".whole.json").remove(0);
+    let text = fs::read_to_string(&record).unwrap();
+    let hash = record.file_name().unwrap().to_str().unwrap();
+    let hash = hash.strip_suffix(".whole.json").unwrap();
+    for name in [
+        format!("{hash}.copy.whole.json"),
+        format!("{hash}.copy.reclaim.json"),
+        format!("{hash}.0000000000000000.reclaim.json"),
+    ] {
+        let copy = record.with_file_name(name);
+        fs::write(&copy, &text).unwrap();
+        assert_eq!(
+            kept(&f.sweep()),
+            [("in_use_or_recent", 1), ("invalid_receipt", 1)],
+            "{}",
+            copy.display()
+        );
+        assert!(copy.exists() && target.join("artifact").exists());
+        fs::remove_file(copy).unwrap();
+    }
+
+    // An empty Run ID, with a name and a path that match it.
+    let root = f.root("r1");
+    let empty = root.with_file_name("-a1");
+    let mut proof: serde_json::Value = serde_json::from_str(&text).unwrap();
+    proof["run_id"] = "".into();
+    proof["path"] = serde_json::to_value(&empty).unwrap();
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(empty.as_os_str().as_encoded_bytes());
+    fs::write(
+        record.with_file_name(format!("{hash:x}.whole.json")),
+        proof.to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        kept(&f.sweep()),
+        [("in_use_or_recent", 1), ("invalid_receipt", 1)]
+    );
 }

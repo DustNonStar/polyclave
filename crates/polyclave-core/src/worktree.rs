@@ -310,7 +310,7 @@ pub(crate) fn prepare_attempt_build(
             return Err(e);
         }
     }
-    // Recreated when `cargo clean` removed it.
+    // Recreated when an earlier turn removed it.
     private_dir_if_missing(&target)
 }
 
@@ -363,9 +363,17 @@ impl BuildReceipt {
                 .filter(|proof| {
                     let leaf = format!("{}-a{}", proof.run_id, proof.attempt_no);
                     let hash = Sha256::digest(proof.path.as_os_str().as_encoded_bytes());
-                    proof.run_id.bytes().all(|c| c.is_ascii_alphanumeric())
+                    // Exactly the name the host writes for this proof.
+                    let receipt = PathBuf::from(format!("{hash:x}{RECEIPT}"));
+                    let written = if suffix == CLAIM {
+                        claim_record(&receipt, &proof.directory_id)
+                    } else {
+                        receipt
+                    };
+                    !proof.run_id.is_empty()
+                        && proof.run_id.bytes().all(|c| c.is_ascii_alphanumeric())
                         && proof.path == builds.join(leaf)
-                        && name.starts_with(&format!("{hash:x}."))
+                        && written.as_os_str() == name
                 });
             match proof {
                 Some(proof) => receipts.push(Self {

@@ -7018,7 +7018,8 @@ fn every_writable_launch_gets_exactly_the_attempt_build_directory() {
     };
 
     let codex = codex_worker_from(&ctx, Some(&codex_home)).unwrap();
-    assert_eq!(target_env(&codex.env), std::slice::from_ref(&build));
+    let cargo_target = build.join("cargo");
+    assert_eq!(target_env(&codex.env), std::slice::from_ref(&cargo_target));
     assert!(names_build(&codex.args), "{:?}", codex.args);
 
     let iso = Recording::default();
@@ -7034,7 +7035,7 @@ fn every_writable_launch_gets_exactly_the_attempt_build_directory() {
         .unwrap();
         assert_eq!(
             target_env(&command.env),
-            std::slice::from_ref(&build),
+            std::slice::from_ref(&cargo_target),
             "{vendor:?}"
         );
         let roots = iso.0.lock().unwrap().clone();
@@ -7102,4 +7103,86 @@ fn every_writable_launch_gets_exactly_the_attempt_build_directory() {
             }
         }
     }
+}
+
+/// Cargo creates its target through a temporary sibling that it renames, also
+/// after `cargo clean`. The same steps run here under the rendered profile,
+/// without Cargo.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_seatbelt_profile_lets_a_worker_remove_and_recreate_its_cargo_target() {
+    use polyclave_adapters::attempt_build_target;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(tmp.path()).unwrap();
+    let state = root.join("state");
+    let (work, stage, primary, mirror) = (
+        state.join("worktrees/run1-a1"),
+        root.join("staging/run1-a1.git"),
+        root.join("primary"),
+        root.join("final.git"),
+    );
+    let build = attempt_build_target(&state, &work).unwrap();
+    let fake_home = root.join("fake-home");
+    // mcode copies no login, so no real credential is read.
+    let data_dir = state.join("isolated-homes/mcode");
+    for directory in [
+        &work, &stage, &primary, &mirror, &build, &fake_home, &data_dir,
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(data_dir.join("auth.json"), "{}").unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 7,
+        token: "tok",
+        model: None,
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+    let seatbelt = polyclave_adapters::MacosSeatbeltIsolation::detect(&state)
+        .expect("sandbox-exec on macOS")
+        .with_home_dir(fake_home);
+    let command = polyclave_adapters::mcode_acp_worker(&ctx, &executable, Some(&seatbelt)).unwrap();
+    let target = command
+        .env
+        .iter()
+        .find(|(key, _)| key == "CARGO_TARGET_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .unwrap();
+    let script = r#"set -e
+build() {
+  if [ ! -d "$1" ]; then mkdir "${1}Xq7Lm2"; mv "${1}Xq7Lm2" "$1"; fi
+  echo built > "$1/artifact"
+}
+build "$1"
+rm -rf "$1"
+[ ! -e "$1" ]
+build "$1"
+"#;
+    let output = std::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(&command.args[1])
+        .args(["/bin/sh", "-c", script, "sh"])
+        .arg(&target)
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("artifact")).unwrap(),
+        "built\n"
+    );
 }

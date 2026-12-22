@@ -144,6 +144,8 @@ pub enum Error {
     VendorSource(Vendor),
     #[error("invalid worker configuration")]
     Invalid,
+    #[error("Attempt build directory unavailable: it was removed before the launch")]
+    BuildDirectoryMissing,
     #[error("{} worker not started: no verified external filesystem and network sandbox is available", isolation_vendor_label(*.0))]
     IsolationUnavailable(Vendor),
     #[error("private home changed or has unsafe permissions; verify its owner and restore the original directory")]
@@ -1257,9 +1259,9 @@ pub(crate) fn apply_reviewer_build_env(
     Ok(())
 }
 
-/// Where a Worker Attempt's Cargo output goes, keyed by its worktree name
-/// (`<run>-a<N>`). The host registers the parent directory; the Worker can
-/// write only this child, so `cargo clean` cannot replace the registered one.
+/// The one build directory a Worker Attempt may write, keyed by its worktree
+/// name (`<run>-a<N>`). The host registers the parent directory and creates
+/// this child. `CARGO_TARGET_DIR` points one level below it.
 pub fn attempt_build_target(state_dir: &Path, worktree: &Path) -> Option<PathBuf> {
     let attempt = worktree.file_name()?;
     Some(state_dir.join("attempt-build").join(attempt).join("target"))
@@ -1274,7 +1276,9 @@ pub(crate) fn prepared_build_target(state_dir: &Path, worktree: &Path) -> Option
 pub(crate) fn apply_worker_build_env(target: Option<&Path>, env: &mut Vec<(OsString, OsString)>) {
     if let Some(target) = target {
         env.retain(|(key, _)| key != "CARGO_TARGET_DIR");
-        env.push(("CARGO_TARGET_DIR".into(), target.into()));
+        // Cargo creates its target through a temporary sibling that it renames,
+        // also after `cargo clean`, so the sibling must be writable too.
+        env.push(("CARGO_TARGET_DIR".into(), target.join("cargo").into()));
     }
 }
 

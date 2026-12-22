@@ -4852,7 +4852,7 @@ sleep 30 >/dev/null 2>&1 &
     let target = state
         .join("attempt-build")
         .join(format!("{}-a1", run.id))
-        .join("target");
+        .join("target/cargo");
     let seen = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
         seen.lines().collect::<Vec<_>>(),
@@ -4927,7 +4927,7 @@ sleep 30 >/dev/null 2>&1 &
 
     let leaf = format!("{}-a1", run.id);
     let build = state.join("attempt-build").join(&leaf);
-    let nested = build.join("target/debug/deps/nested");
+    let nested = build.join("target/cargo/debug/deps/nested");
     assert!(nested.join("artifact").is_file(), "{run:?}");
     let worktree = state.join("worktrees").join(&leaf);
     let unregistered = worktree.join("target");

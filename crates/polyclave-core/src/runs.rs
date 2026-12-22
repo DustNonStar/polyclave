@@ -150,15 +150,6 @@ impl BuildDirSweep {
     }
 }
 
-/// The result of one hourly cache sweep.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CacheSweep {
-    /// Worktree and shared caches with exact-content receipts.
-    pub worktrees: usize,
-    pub worktree_bytes: u64,
-    pub build_dirs: BuildDirSweep,
-}
-
 /// `(sha, tests, tests_status, not_done)` as `submit_result` stored them.
 type ReceiptRow = (
     Option<String>,
