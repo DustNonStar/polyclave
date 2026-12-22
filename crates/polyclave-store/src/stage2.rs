@@ -3741,6 +3741,16 @@ mod tests {
             !migrated.host_checks[0].skipped,
             "existing migrated rows must default skipped=false"
         );
+        let counts: [Option<u32>; 3] = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT tests_passed,tests_failed,tests_ignored FROM pr_gate_checks
+                 WHERE id='k-legacy'",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
+            )
+            .unwrap();
+        assert_eq!(counts, [None; 3], "unknown counts must not read as zero");
         let after_skip = reopened
             .record_pr_gate_check(
                 &gate.id,

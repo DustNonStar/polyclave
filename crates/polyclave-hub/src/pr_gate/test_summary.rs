@@ -6,8 +6,11 @@ use std::path::Path;
 const SUMMARY_PREFIX: &[u8] = b"test result:";
 const MAX_SUMMARY_LINE: usize = 1024;
 
-/// Cargo and libtest options whose value is the next argument.
-const VALUE_OPTIONS: &[&str] = &[
+/// Cargo options, before `--`, whose value is the next argument. In the
+/// `--option=value` form the value is part of the option itself.
+const CARGO_VALUE_OPTIONS: &[&str] = &[
+    "-C",
+    "--explain",
     "-p",
     "--package",
     "--exclude",
@@ -22,29 +25,71 @@ const VALUE_OPTIONS: &[&str] = &[
     "--profile",
     "--target",
     "--target-dir",
+    "-m",
     "--manifest-path",
     "--lockfile-path",
     "--message-format",
     "--color",
     "--config",
     "-Z",
+];
+
+/// The same for libtest, after `--`. Its `--test` and `--bench` are flags.
+const LIBTEST_VALUE_OPTIONS: &[&str] = &[
     "--skip",
     "--test-threads",
     "--format",
+    "--color",
     "--logfile",
     "--shuffle-seed",
+    "-Z",
 ];
 
 /// The arguments that are neither options nor option values.
 fn positionals(args: &[String]) -> impl Iterator<Item = &str> {
+    let mut parts = args.splitn(2, |arg| arg == "--");
+    let cargo = parts.next().unwrap_or_default();
+    let libtest = parts.next().unwrap_or_default();
+    without_options(cargo, CARGO_VALUE_OPTIONS)
+        .chain(without_options(libtest, LIBTEST_VALUE_OPTIONS))
+}
+
+fn without_options<'a>(
+    args: &'a [String],
+    value_options: &'static [&'static str],
+) -> impl Iterator<Item = &'a str> {
     let mut value_follows = false;
     args.iter().map(String::as_str).filter(move |arg| {
         if std::mem::take(&mut value_follows) {
             return false;
         }
-        value_follows = VALUE_OPTIONS.contains(arg);
+        value_follows = value_options.contains(arg);
         !arg.starts_with('-') && !arg.starts_with('+')
     })
+}
+
+/// Drops terminal escape sequences and the shift-in byte, which libtest writes
+/// around `ok` and `FAILED` when color is forced.
+fn without_terminal_codes(line: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(line.len());
+    let mut bytes = line.iter().copied();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            // `ESC [ … letter`, or `ESC`, intermediates and one final byte.
+            0x1b => match bytes.next() {
+                Some(b'[') => {
+                    bytes.find(|byte| (0x40..=0x7e).contains(byte));
+                }
+                Some(0x20..=0x2f) => {
+                    bytes.find(|byte| !(0x20..=0x2f).contains(byte));
+                }
+                _ => {}
+            },
+            0x0f => {}
+            _ => plain.push(byte),
+        }
+    }
+    plain
 }
 
 pub(super) fn is_cargo_test(program: &str, args: &[String]) -> bool {
@@ -84,8 +129,9 @@ impl SummaryScanner {
     }
 
     fn end_line(&mut self) {
-        if self.line.starts_with(SUMMARY_PREFIX) {
-            let added = parse_summary(&self.line)
+        let line = without_terminal_codes(&self.line);
+        if line.starts_with(SUMMARY_PREFIX) {
+            let added = parse_summary(&line)
                 .filter(|_| !self.overflow)
                 .and_then(|one| {
                     Some(PrGateTestCounts {
@@ -174,6 +220,9 @@ mod tests {
             "test name",
             "--locked test name",
             "test -p one -- name --exact",
+            // libtest's --test and --bench take no value, so a filter follows.
+            "test -p x -- --test no_such_name",
+            "test -p x -- --bench no_such_name",
         ] {
             assert!(names_a_test("cargo", &args(named)), "{named}");
         }
@@ -183,8 +232,17 @@ mod tests {
             "test --workspace -- --skip slow --test-threads 1",
             "clippy --locked --workspace -- -D warnings",
             "fmt --all -- --check",
+            "test -m crates/one/Cargo.toml",
+            "-C crates/one test",
+            "--explain E0001 test",
+            "test --manifest-path=crates/one/Cargo.toml --features=a",
+            "test -- --skip=slow --test-threads=1 --color=always",
+            "test -- --logfile out.log --format terse --shuffle-seed 1 -Z unstable-options",
         ] {
             assert!(!names_a_test("cargo", &args(unnamed)), "{unnamed}");
+        }
+        for test in ["-C crates/one test", "-m crates/one/Cargo.toml test"] {
+            assert!(is_cargo_test("cargo", &args(test)), "{test}");
         }
         assert!(!names_a_test("npm", &args("test name")));
     }
@@ -199,6 +257,50 @@ mod tests {
         .unwrap();
         assert_eq!((counts.passed, counts.failed, counts.ignored), (5, 5, 2));
         assert_eq!(nothing_ran_reason(&Ok(counts)), None);
+    }
+
+    #[test]
+    fn colored_summaries_are_read() {
+        // `ESC ( B` and SI come from the terminfo reset of common terminals.
+        let counts = scan(&[
+            "test result: \x1b[32mok\x1b(B\x1b[m. 2 passed; 0 failed; 0 ignored; 0 measured\n",
+            "test result: \x1b[31mFAILED\x1b[",
+            "m\x0f. 0 passed; 1 failed; 0 ignored; 0 measured\n",
+            "\x1b[1mtest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\x1b[0m",
+        ])
+        .unwrap();
+        assert_eq!((counts.passed, counts.failed, counts.ignored), (3, 1, 0));
+    }
+
+    /// Runs this test binary, so the arguments and the colored output are read
+    /// by the installed libtest rather than imitated.
+    #[test]
+    fn real_libtest_output_is_read_and_its_test_flag_takes_no_value() {
+        let run = |filter: &[&str]| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--color", "always"])
+                .args(filter)
+                .env("TERM", "xterm-256color")
+                .output()
+                .unwrap();
+            let mut scanner = SummaryScanner::default();
+            scanner.feed(&output.stdout);
+            scanner.finish()
+        };
+
+        let filter = ["--test", "matches_no_test_at_all"];
+        let mut cargo_args = args("test -p x --");
+        cargo_args.extend(filter.map(str::to_owned));
+        assert!(names_a_test("cargo", &cargo_args));
+        let none = run(&filter).unwrap();
+        assert_eq!((none.passed, none.failed), (0, 0));
+
+        let one = run(&[
+            "--exact",
+            "pr_gate::test_summary::tests::colored_summaries_are_read",
+        ])
+        .unwrap();
+        assert_eq!((one.passed, one.failed), (1, 0));
     }
 
     #[test]

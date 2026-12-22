@@ -73,8 +73,13 @@ fn compare_workflow_and_host_checks(
         let command = guarded.unwrap_or(&line).to_owned();
         let mut words = command.split_whitespace().map(str::to_owned);
         let program = words.next().unwrap_or_default();
-        if guarded.is_none() && test_summary::names_a_test(&program, &words.collect::<Vec<_>>()) {
-            return Err(format!("named test step has no guard: {command:?}"));
+        match (
+            guarded.is_some(),
+            test_summary::names_a_test(&program, &words.collect::<Vec<_>>()),
+        ) {
+            (false, true) => return Err(format!("named test step has no guard: {command:?}")),
+            (true, false) => return Err(format!("guarded step names no test: {command:?}")),
+            _ => {}
         }
         commands.push(command);
     }
@@ -233,6 +238,19 @@ fn ci_aligned_host_checks_match_github_workflows() {
         .unwrap_err();
         assert!(drift.contains(reason), "{drift}");
     }
+
+    // Mutation test: the guard is not accepted on a command that names no test.
+    let unnamed = "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts";
+    let mutated = check_yml.replacen(
+        unnamed,
+        &format!("{unnamed}{NAMED_TEST_TEE}\n          {NAMED_TEST_GUARD}"),
+        1,
+    );
+    assert_ne!(mutated, check_yml);
+    let drift =
+        compare_workflow_and_host_checks(&mutated, &privacy_yml, &runner_sandboxed, &skipped_refs)
+            .unwrap_err();
+    assert!(drift.contains("names no test"), "{drift}");
 
     // Mutation tests: the split test jobs must stay complementary and unfiltered.
     // No newline in the needles: a Windows checkout may end lines with CRLF.
