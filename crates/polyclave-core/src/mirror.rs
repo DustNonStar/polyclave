@@ -509,7 +509,7 @@ impl MirrorManager {
         Ok(sha)
     }
 
-    fn ref_tip(&self, repo: &Path, name: &str) -> Result<Option<String>> {
+    pub(crate) fn ref_tip(&self, repo: &Path, name: &str) -> Result<Option<String>> {
         let out = self.git(repo, ["show-ref", "--verify", "--hash", "--", name])?;
         if out.status.success() {
             let tip = String::from_utf8_lossy(&out.stdout).trim().to_owned();

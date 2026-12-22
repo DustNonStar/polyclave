@@ -1,4 +1,7 @@
+mod reclaim;
 pub(crate) mod reservation;
+
+pub use reclaim::Kept;
 
 use crate::{
     classify::{classify_review_run, classify_run, BranchCheck, ReviewReceipt, Verdict},
@@ -2510,6 +2513,7 @@ impl RunManager {
 mod tests {
     mod admission;
     mod build_sweep;
+    mod reclaim;
     use super::*;
 
     #[test]
