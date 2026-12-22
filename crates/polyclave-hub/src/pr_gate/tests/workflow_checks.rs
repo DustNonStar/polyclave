@@ -1,5 +1,8 @@
 use super::*;
 
+const NAMED_TEST_TEE: &str = r#" | tee "$RUNNER_TEMP/named-test.log""#;
+const NAMED_TEST_GUARD: &str = r#"grep -qE '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/named-test.log" || { echo "no test ran: the named test matched nothing, or its summary could not be read"; exit 1; }"#;
+
 fn compare_workflow_and_host_checks(
     check_yml: &str,
     privacy_yml: &str,
@@ -54,6 +57,24 @@ fn compare_workflow_and_host_checks(
         }
         i += 1;
     }
+    // A step that names a test carries the guard that fails it when nothing ran.
+    // Only that exact pair reduces to the plain command compared below.
+    let mut commands = Vec::new();
+    let mut remaining = expected_from_workflows.into_iter();
+    while let Some(line) = remaining.next() {
+        let guarded = line.strip_suffix(NAMED_TEST_TEE);
+        if guarded.is_some() && remaining.next().as_deref() != Some(NAMED_TEST_GUARD) {
+            return Err(format!("named test step lost its guard: {line:?}"));
+        }
+        let command = guarded.unwrap_or(&line).to_owned();
+        let mut words = command.split_whitespace().map(str::to_owned);
+        let program = words.next().unwrap_or_default();
+        if guarded.is_none() && test_summary::names_a_test(&program, &words.collect::<Vec<_>>()) {
+            return Err(format!("named test step has no guard: {command:?}"));
+        }
+        commands.push(command);
+    }
+    let mut expected_from_workflows = commands;
     if !privacy_yml.contains("scripts/privacy-scan.sh") {
         return Err("privacy-scan.yml missing scripts/privacy-scan.sh".to_owned());
     }
@@ -181,4 +202,23 @@ fn ci_aligned_host_checks_match_github_workflows() {
         drift.contains("cargo test --locked -p polyclave-core --smoke-extra"),
         "{drift}"
     );
+
+    // Mutation tests: a named test step without its guard fails comparison.
+    for (mutated, reason) in [
+        (
+            check_yml.replacen(NAMED_TEST_GUARD, "true", 1),
+            "lost its guard",
+        ),
+        (check_yml.replacen(NAMED_TEST_TEE, "", 1), "has no guard"),
+    ] {
+        assert_ne!(mutated, check_yml);
+        let drift = compare_workflow_and_host_checks(
+            &mutated,
+            &privacy_yml,
+            &runner_sandboxed,
+            &skipped_refs,
+        )
+        .unwrap_err();
+        assert!(drift.contains(reason), "{drift}");
+    }
 }

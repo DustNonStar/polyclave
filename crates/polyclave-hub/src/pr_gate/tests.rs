@@ -5897,6 +5897,11 @@ struct JobScratchFixture {
 }
 
 fn setup_job_branch_scratch(job_branch: &str) -> JobScratchFixture {
+    setup_job_branch_scratch_with(job_branch, &[])
+}
+
+/// `files` are part of the job branch's last commit.
+fn setup_job_branch_scratch_with(job_branch: &str, files: &[(&str, &str)]) -> JobScratchFixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -5926,6 +5931,11 @@ fn setup_job_branch_scratch(job_branch: &str) -> JobScratchFixture {
     let c1_sha = git(&repo, &["rev-parse", "HEAD"]);
 
     std::fs::write(repo.join("src/two.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+    for (path, content) in files {
+        let path = repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
     git(&repo, &["add", "."]);
     git(
         &repo,
@@ -10724,4 +10734,98 @@ async fn pr_head_moving_or_closing_before_review_submit_refuses_stale_review() {
         .as_deref()
         .unwrap_or("")
         .contains("refusing stale review"));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn host_runner_fails_a_named_cargo_test_that_ran_nothing_and_stores_counts() {
+    const MANIFEST: &str = "[package]\nname = \"named-check\"\nversion = \"0.0.0\"\n\
+         edition = \"2021\"\n\n[lib]\npath = \"lib.rs\"\n\n[workspace]\n";
+    const LIB: &str = "#[test]\nfn counted() {}\n#[test]\n#[ignore]\nfn counted_ignored() {}\n";
+
+    for (branch, filter, expected) in [
+        ("lead/named-none", "matches_no_test", (0u32, 0u32, 0u32)),
+        ("lead/named-one", "counted", (1, 0, 1)),
+    ] {
+        let fix = setup_job_branch_scratch_with(
+            branch,
+            &[
+                ("src/named/Cargo.toml", MANIFEST),
+                ("src/named/lib.rs", LIB),
+            ],
+        );
+        fix.store
+            .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+            .unwrap();
+        let cmd = HostCheckCommand {
+            program: "cargo".into(),
+            args: [
+                "test",
+                "--offline",
+                "--manifest-path",
+                "src/named/Cargo.toml",
+                filter,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            workdir_rel: None,
+            when_touches_prefix: None,
+            pass_base_sha: false,
+            env: Vec::new(),
+        };
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: Arc::new(CapturingJobReviewer {
+                // A manifest in the range needs two reviewer seats.
+                verdicts: Mutex::new(vec![ReviewVerdict::Approve; 2]),
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: Some(Arc::new(RealHostCheckRunner::with_commands(vec![
+                cmd.clone()
+            ]))),
+        };
+        let mut req = job_branch_request(&fix, branch, &fix.c2_sha, ScmPolicy::LocalOnly);
+        req.reviewers.push(ReviewerSpec {
+            reasoning_effort: None,
+            vendor: Vendor::Agy,
+            model: "gemini-3-pro".into(),
+        });
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+
+        let check = &gate.host_checks[0];
+        assert_eq!(check.exit_status, 0, "{}", check.output);
+        if expected.0 == 0 {
+            assert!(!check.passed);
+            assert!(check.output.starts_with("no test ran"), "{}", check.output);
+            assert_eq!(gate.status, PrGateStatus::AwaitingChecks);
+            assert_eq!(
+                gate.status_detail,
+                Some(format!(
+                    "host check failed: {} (no test ran)",
+                    cmd.display_command()
+                ))
+            );
+        } else {
+            assert!(check.passed, "{}", check.output);
+            assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        }
+        let gate_id = gate.id.clone();
+        let stored: (u32, u32, u32) = fix
+            .store
+            .write(move |db| {
+                Ok(db.query_row(
+                    "SELECT tests_passed,tests_failed,tests_ignored FROM pr_gate_checks
+                     WHERE pr_gate_id=?1",
+                    [gate_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored, expected, "{}", check.output);
+    }
 }

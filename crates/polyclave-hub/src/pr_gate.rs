@@ -17,7 +17,7 @@ use polyclave_proto::{
 };
 use polyclave_store::{
     host_check_sandbox_available as store_host_check_sandbox_available, ApprovalActor,
-    NewJobBranchPrGate, NewPrGate, NewPrGateCheck, NewPrReview, Store,
+    NewJobBranchPrGate, NewPrGate, NewPrGateCheck, NewPrReview, PrGateTestCounts, Store,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,6 +31,8 @@ mod candidate;
 pub mod candidate_push;
 pub(crate) mod ci;
 pub mod delivery_ci;
+#[cfg(any(test, target_os = "macos"))]
+mod test_summary;
 use candidate::{CandidateReview, ReviewAnchor};
 
 const MAX_REVISE_ROUNDS: u32 = 2;
@@ -1104,6 +1106,24 @@ pub trait HostCheckRunner: Send + Sync {
         let _ = ctx;
         self.run_check(worktree_path, base_sha, head_sha, cmd)
     }
+
+    /// Like `run_check_in_context`, with the test counts parsed from the
+    /// command's output; `None` when they are unknown.
+    fn run_check_counted<'a>(
+        &'a self,
+        worktree_path: &'a Path,
+        base_sha: &'a str,
+        head_sha: &'a str,
+        cmd: &'a HostCheckCommand,
+        ctx: &'a HostCheckContext,
+    ) -> BoxFuture<'a, Result<(HostCheckOutcome, Option<PrGateTestCounts>)>> {
+        Box::pin(async move {
+            let outcome = self
+                .run_check_in_context(worktree_path, base_sha, head_sha, cmd, ctx)
+                .await?;
+            Ok((outcome, None))
+        })
+    }
 }
 
 type CheckFreeSpaceProbe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
@@ -1870,6 +1890,7 @@ impl RealHostCheckRunner {
         base_sha: &'a str,
         cmd: &'a HostCheckCommand,
         ctx: &'a HostCheckContext,
+        test_counts: Arc<OnceLock<PrGateTestCounts>>,
     ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
         let wt = worktree_path.to_path_buf();
         let base_sha = base_sha.to_owned();
@@ -1985,6 +2006,7 @@ impl RealHostCheckRunner {
                         &mirror_path,
                         &home_override,
                         sandbox_probe,
+                        &test_counts,
                     );
                     Ok(HostCheckOutcome {
                         command: display,
@@ -2048,6 +2070,7 @@ impl RealHostCheckRunner {
                     fn drain_bounded_pipe(
                         reader: Option<impl std::io::Read>,
                         max_bytes: usize,
+                        mut observe: impl FnMut(&[u8]),
                     ) -> std::io::Result<(Vec<u8>, bool)> {
                         let Some(mut reader) = reader else {
                             return Ok((Vec::new(), false));
@@ -2059,6 +2082,7 @@ impl RealHostCheckRunner {
                             match reader.read(&mut chunk) {
                                 Ok(0) => break,
                                 Ok(n) => {
+                                    observe(&chunk[..n]);
                                     if buf.len() < max_bytes {
                                         let take = (max_bytes - buf.len()).min(n);
                                         buf.extend_from_slice(&chunk[..take]);
@@ -2077,10 +2101,15 @@ impl RealHostCheckRunner {
                     }
                     let stdout_pipe = spawned.stdout.take();
                     let stderr_pipe = spawned.stderr.take();
+                    let mut scanner = test_summary::SummaryScanner::default();
                     let (stdout_res, stderr_res) = std::thread::scope(|scope| {
-                        let stdout_handle =
-                            scope.spawn(|| drain_bounded_pipe(stdout_pipe, MAX_OUTPUT_BYTES));
-                        let stderr_res = drain_bounded_pipe(stderr_pipe, MAX_OUTPUT_BYTES);
+                        let stdout_handle = scope.spawn(|| {
+                            drain_bounded_pipe(stdout_pipe, MAX_OUTPUT_BYTES, |bytes| {
+                                scanner.feed(bytes)
+                            })
+                        });
+                        let stderr_res =
+                            drain_bounded_pipe(stderr_pipe, MAX_OUTPUT_BYTES, |_| {});
                         let stdout_res = stdout_handle
                             .join()
                             .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader panicked")));
@@ -2162,11 +2191,29 @@ impl RealHostCheckRunner {
                     } else {
                         bounded
                     };
+                    let mut passed = status.success();
+                    let mut output = final_output;
+                    if test_summary::is_cargo_test(&cmd_spec.program, &cmd_spec.args) {
+                        let summary = scanner.finish();
+                        if passed && test_summary::names_a_test(&cmd_spec.program, &cmd_spec.args) {
+                            if let Some(reason) = test_summary::nothing_ran_reason(&summary) {
+                                passed = false;
+                                output = format!("{reason}\n{output}");
+                            }
+                        }
+                        // A failed command without a failed test stopped early,
+                        // so its totals are not the run's totals.
+                        if let Ok(counts) = summary {
+                            if status.success() || counts.failed > 0 {
+                                let _ = test_counts.set(counts);
+                            }
+                        }
+                    }
                     Ok(HostCheckOutcome {
                         command: display,
                         exit_status: status.code().unwrap_or(-1),
-                        output: final_output,
-                        passed: status.success(),
+                        output,
+                        passed,
                     })
                 }
             })
@@ -2238,7 +2285,7 @@ impl HostCheckRunner for RealHostCheckRunner {
     ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
         Box::pin(async move {
             let ctx = HostCheckContext::default();
-            self.run_check_inner(worktree_path, base_sha, cmd, &ctx)
+            self.run_check_inner(worktree_path, base_sha, cmd, &ctx, Arc::default())
                 .await
         })
     }
@@ -2251,7 +2298,24 @@ impl HostCheckRunner for RealHostCheckRunner {
         cmd: &'a HostCheckCommand,
         ctx: &'a HostCheckContext,
     ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
-        self.run_check_inner(worktree_path, base_sha, cmd, ctx)
+        self.run_check_inner(worktree_path, base_sha, cmd, ctx, Arc::default())
+    }
+
+    fn run_check_counted<'a>(
+        &'a self,
+        worktree_path: &'a Path,
+        base_sha: &'a str,
+        _head_sha: &'a str,
+        cmd: &'a HostCheckCommand,
+        ctx: &'a HostCheckContext,
+    ) -> BoxFuture<'a, Result<(HostCheckOutcome, Option<PrGateTestCounts>)>> {
+        Box::pin(async move {
+            let test_counts = Arc::new(OnceLock::new());
+            let outcome = self
+                .run_check_inner(worktree_path, base_sha, cmd, ctx, test_counts.clone())
+                .await?;
+            Ok((outcome, test_counts.get().copied()))
+        })
     }
 }
 
@@ -5585,20 +5649,23 @@ async fn execute_job_branch_gate(
                     {
                         return Err(GitError::Invalid("failed to record host check start"));
                     }
-                    let outcome = match runner
-                        .run_check_in_context(&wt_path, &base_sha, &head_sha, &cmd, &check_ctx)
+                    let (outcome, test_counts) = match runner
+                        .run_check_counted(&wt_path, &base_sha, &head_sha, &cmd, &check_ctx)
                         .await
                     {
                         Ok(out) => out,
-                        Err(err) => HostCheckOutcome {
-                            command: display,
-                            exit_status: -1,
-                            output: format!("host check runner error: {err}"),
-                            passed: false,
-                        },
+                        Err(err) => (
+                            HostCheckOutcome {
+                                command: display,
+                                exit_status: -1,
+                                output: format!("host check runner error: {err}"),
+                                passed: false,
+                            },
+                            None,
+                        ),
                     };
                     if store
-                        .record_pr_gate_check(
+                        .record_pr_gate_check_counted(
                             &gate_id,
                             NewPrGateCheck {
                                 checked_sha: head_sha.clone(),
@@ -5608,6 +5675,7 @@ async fn execute_job_branch_gate(
                                 passed: outcome.passed,
                                 skipped: false,
                             },
+                            test_counts,
                         )
                         .is_err()
                     {
@@ -5625,12 +5693,15 @@ async fn execute_job_branch_gate(
 
     if let Some(failed) = check_failure {
         let missing_browser = failed.output.starts_with("browser not installed");
+        let nothing_ran = failed.output.starts_with("no test ran");
         let sandbox_denial = detect_sandbox_denial(failed.exit_status, &failed.output);
         let detail = if missing_browser {
             format!(
                 "host check failed: {} (browser not installed)",
                 failed.command
             )
+        } else if nothing_ran {
+            format!("host check failed: {} (no test ran)", failed.command)
         } else if let Some(reason) = sandbox_denial {
             format!(
                 "host check failed: {} (sandbox denied: {reason})",
@@ -5646,6 +5717,11 @@ async fn execute_job_branch_gate(
         let notice = if missing_browser {
             format!(
                 "PR gate {} host check failed ({}, exit {}): browser not installed",
+                awaiting_gate.id, failed.command, failed.exit_status
+            )
+        } else if nothing_ran {
+            format!(
+                "PR gate {} host check failed ({}, exit {}): no test ran",
                 awaiting_gate.id, failed.command, failed.exit_status
             )
         } else if let Some(reason) = sandbox_denial {

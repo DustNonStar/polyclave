@@ -149,7 +149,10 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
            passed      INTEGER NOT NULL CHECK (passed IN (0, 1)),
            skipped     INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1)),
            status      TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished')),
-           recorded_at TEXT NOT NULL
+           recorded_at TEXT NOT NULL,
+           tests_passed  INTEGER,
+           tests_failed  INTEGER,
+           tests_ignored INTEGER
          );
          CREATE INDEX IF NOT EXISTS pr_gate_checks_by_gate ON pr_gate_checks(pr_gate_id, checked_sha);
          CREATE TABLE IF NOT EXISTS pr_gate_fix_commits (
@@ -196,6 +199,19 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         db.execute_batch(
             "ALTER TABLE pr_gate_checks ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1));",
         )?;
+    }
+    // Nullable without a default: unknown counts must never read as zero.
+    for column in ["tests_passed", "tests_failed", "tests_ignored"] {
+        let has_column: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gate_checks') WHERE name=?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !has_column {
+            db.execute_batch(&format!(
+                "ALTER TABLE pr_gate_checks ADD COLUMN {column} INTEGER;"
+            ))?;
+        }
     }
     Ok(())
 }
@@ -475,7 +491,10 @@ CREATE TABLE IF NOT EXISTS pr_gate_checks (
   passed      INTEGER NOT NULL CHECK (passed IN (0, 1)),
   skipped     INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1)),
   status      TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished')),
-  recorded_at TEXT NOT NULL
+  recorded_at TEXT NOT NULL,
+  tests_passed  INTEGER,
+  tests_failed  INTEGER,
+  tests_ignored INTEGER
 );
 CREATE INDEX IF NOT EXISTS pr_gate_checks_by_gate ON pr_gate_checks(pr_gate_id, checked_sha);
 CREATE TABLE IF NOT EXISTS scm_observer_cursors (
@@ -553,6 +572,14 @@ pub struct NewPrGateCheck {
     pub output: String,
     pub passed: bool,
     pub skipped: bool,
+}
+
+/// Test counts parsed from a check's summary lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrGateTestCounts {
+    pub passed: u32,
+    pub failed: u32,
+    pub ignored: u32,
 }
 
 pub struct NewPrReview {
@@ -1471,6 +1498,16 @@ impl Store {
     }
 
     pub fn record_pr_gate_check(&self, gate_id: &str, check: NewPrGateCheck) -> Result<PrGateDto> {
+        self.record_pr_gate_check_counted(gate_id, check, None)
+    }
+
+    /// Records a check with its parsed test counts; `None` is stored as NULL.
+    pub fn record_pr_gate_check_counted(
+        &self,
+        gate_id: &str,
+        check: NewPrGateCheck,
+        counts: Option<PrGateTestCounts>,
+    ) -> Result<PrGateDto> {
         ensure(
             !check.command.trim().is_empty() && !check.checked_sha.trim().is_empty(),
             "check command and sha are required",
@@ -1496,8 +1533,8 @@ impl Store {
                 params![gate_id, check.checked_sha, check.command],
             )?;
             db.execute(
-                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,skipped,status,recorded_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'finished',?9)",
+                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,skipped,status,recorded_at,tests_passed,tests_failed,tests_ignored)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'finished',?9,?10,?11,?12)",
                 params![
                     id,
                     gate_id,
@@ -1507,7 +1544,10 @@ impl Store {
                     output,
                     i64::from(check.passed),
                     i64::from(check.skipped),
-                    at
+                    at,
+                    counts.map(|c| c.passed),
+                    counts.map(|c| c.failed),
+                    counts.map(|c| c.ignored)
                 ],
             )?;
             publish_pr_gate(db, &gate_id)

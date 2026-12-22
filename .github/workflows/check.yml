@@ -108,5 +108,6 @@ jobs:
       - name: Verify committed proto.ts
         shell: bash
         run: |
-          cargo test --locked -p polyclave-proto generated_types_match_source_control
+          cargo test --locked -p polyclave-proto generated_types_match_source_control | tee "$RUNNER_TEMP/named-test.log"
+          grep -qE '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/named-test.log" || { echo "no test ran: the named test matched nothing, or its summary could not be read"; exit 1; }
           git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts
