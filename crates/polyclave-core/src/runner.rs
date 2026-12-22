@@ -290,7 +290,7 @@ impl TurnRunner {
         let now = std::time::SystemTime::now();
         match self
             .runs
-            .enforce_disk_limit(now, &self.boot, Some(&self.active))
+            .enforce_disk_limit(now, &self.boot, Some(&self.active), || {})
         {
             Ok(sweep) => {
                 if sweep.eligible > 0 {

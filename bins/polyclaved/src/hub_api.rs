@@ -1711,21 +1711,26 @@ impl HostWorkerReviseExecutor {
                 Some("max") => Some(polyclave_proto::ReasoningEffort::Max),
                 _ => None,
             };
+            let request = RunRequest {
+                hub_session_id: initiating.hub_session_id.clone(),
+                request_id,
+                vendor: initiating.vendor,
+                model: initiating.model.clone(),
+                reasoning_effort: effort,
+                repo_cwd: PathBuf::from(&initiating.repo_cwd),
+                instructions: prompt.clone(),
+                base_branch: job_branch,
+                ticket_id: Some(gate.ticket_id.clone()),
+                review_only: false,
+            };
+            // Before accepting, as every dispatch: a refusal creates no Run.
+            self.runner
+                .check_new_dispatch(&request)
+                .map_err(|e| Error::Refused(e.to_string()))?;
             let (fix_run, created) = self
                 .runner
                 .runs
-                .accept_local_worker(RunRequest {
-                    hub_session_id: initiating.hub_session_id.clone(),
-                    request_id,
-                    vendor: initiating.vendor,
-                    model: initiating.model.clone(),
-                    reasoning_effort: effort,
-                    repo_cwd: PathBuf::from(&initiating.repo_cwd),
-                    instructions: prompt.clone(),
-                    base_branch: job_branch,
-                    ticket_id: Some(gate.ticket_id.clone()),
-                    review_only: false,
-                })
+                .accept_local_worker(request)
                 .map_err(|_| Error::Policy)?;
             let finished = if created {
                 let handle = self

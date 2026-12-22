@@ -308,45 +308,58 @@ impl RunManager {
     }
 
     /// The disk pass: measures, and over the limit removes finished build
-    /// directories before their 24 hours, oldest first.
+    /// directories before their 24 hours, oldest first. The user may change
+    /// the limit at any time, so it is read again after the walk and before
+    /// each removal. Tests change it in `before_read`.
     pub(crate) fn enforce_disk_limit(
         &self,
         now: SystemTime,
         boot: &str,
         jobs: Option<&Mutex<crate::runner::Active>>,
+        before_read: impl Fn(),
     ) -> Result<BuildDirSweep> {
-        let Some(max) = self.disk_limit()?.max_bytes else {
+        if self.disk_limit()?.max_bytes.is_none() {
             return Ok(BuildDirSweep::default());
-        };
+        }
         let measured = self.measure_disk(now);
         self.store_measurement(&measured)?;
         let mut usage = measured.map_err(|why| {
             eprintln!("disk measurement failed: {why}");
             Error::Invalid("disk measurement failed")
         })?;
+        before_read();
+        let Some(max) = self.disk_limit()?.max_bytes else {
+            return Ok(BuildDirSweep::default());
+        };
         if usage.total_bytes <= max {
             return Ok(BuildDirSweep::default());
         }
-        let target = (u128::from(max) * u128::from(TRIM_TO_PERCENT) / 100) as u64;
-        let sweep = self.trim_attempt_builds(now, boot, jobs, usage.total_bytes - target)?;
+        let sweep = self.trim_attempt_builds(now, boot, jobs, max, &usage, before_read)?;
         if sweep.bytes > 0 {
-            usage.total_bytes = usage.total_bytes.saturating_sub(sweep.bytes);
-            usage.attempt_build_bytes = usage.attempt_build_bytes.saturating_sub(sweep.bytes);
+            // What was built after the walk is not part of the total.
+            let freed = sweep.bytes.min(usage.attempt_build_bytes);
+            usage.total_bytes = usage.total_bytes.saturating_sub(freed);
+            usage.attempt_build_bytes -= freed;
             self.store_measurement(&Ok(usage))?;
         }
         Ok(sweep)
     }
 
-    /// Removes finished build directories, oldest first, until `need` bytes
-    /// are freed. Every protection of [`RunManager::sweep_attempt_builds`]
+    /// Removes finished build directories, oldest first, until the measured
+    /// total is at 90 % of `max`, or the limit was cleared, or raised so far
+    /// that it is met. Every protection of [`RunManager::sweep_attempt_builds`]
     /// holds except the 24 hours.
     fn trim_attempt_builds(
         &self,
         now: SystemTime,
         boot: &str,
         jobs: Option<&Mutex<crate::runner::Active>>,
-        need: u64,
+        max: u64,
+        usage: &DiskUsage,
+        before_read: impl Fn(),
     ) -> Result<BuildDirSweep> {
+        let target = (u128::from(max) * u128::from(TRIM_TO_PERCENT) / 100) as u64;
+        let need = usage.total_bytes.saturating_sub(target);
         let io = |_| Error::Invalid("cannot read the cache registry");
         let _one = self.sweeping.lock().unwrap_or_else(|e| e.into_inner());
         let mut sweep = BuildDirSweep::default();
@@ -370,10 +383,18 @@ impl RunManager {
                 .then_with(|| a.1.attempt_no().cmp(&b.1.attempt_no()))
         });
         for (_, receipt) in ordered {
-            if sweep.bytes >= need || self.ensure_accepting().is_err() {
+            let freed = sweep.bytes.min(usage.attempt_build_bytes);
+            if freed >= need || self.ensure_accepting().is_err() {
                 break;
             }
-            let claim = {
+            before_read();
+            let Some(current) = self.disk_limit()?.max_bytes else {
+                break;
+            };
+            if current > max && usage.total_bytes.saturating_sub(freed) <= current {
+                break;
+            }
+            let (claim, empty) = {
                 // The locks of the build directory sweep, in its order.
                 let jobs = jobs
                     .map(|jobs| jobs.lock().map_err(|_| Error::Closed))
@@ -395,10 +416,7 @@ impl RunManager {
                     continue;
                 }
                 match receipt.claim() {
-                    // Without a file there is nothing to gain; the hourly
-                    // sweep finishes the claim.
-                    Ok(Some(_)) => continue,
-                    Ok(None) => receipt.into_claim(),
+                    Ok(empty) => (receipt.into_claim(), empty.is_some()),
                     Err(reason) => {
                         sweep.eligible +=
                             usize::from(matches!(reason, "claim_failed" | "unreadable"));
@@ -407,6 +425,18 @@ impl RunManager {
                     }
                 }
             };
+            // Without a file nothing is gained. It goes at once, uncounted:
+            // the hourly sweep would count a leftover claim as ineffective.
+            if empty {
+                match claim.remove(&mut 0) {
+                    Ok(()) => sweep.keep("empty"),
+                    Err(e) => {
+                        eprintln!("build directory retained: {e}");
+                        sweep.keep("removal_failed");
+                    }
+                }
+                continue;
+            }
             sweep.eligible += 1;
             match claim.remove(&mut sweep.bytes) {
                 Ok(()) => sweep.removed += 1,

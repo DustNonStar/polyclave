@@ -4988,9 +4988,11 @@ async fn a_low_disk_limit_frees_a_finished_build_and_lets_the_next_dispatch_thro
     std::fs::write(
         &real_cli,
         r#"#!/bin/sh
-cat >/dev/null
 mkdir -p "$CARGO_TARGET_DIR/debug" || exit 3
-head -c 8388608 /dev/urandom > "$CARGO_TARGET_DIR/debug/artifact"
+case "$(cat)" in
+*leave-nothing*) ;;
+*) head -c 8388608 /dev/urandom > "$CARGO_TARGET_DIR/debug/artifact" ;;
+esac
 sleep 30 >/dev/null 2>&1 &
 "#,
     )
@@ -5058,19 +5060,59 @@ sleep 30 >/dev/null 2>&1 &
         .join(format!("{}-a1/.git", run.id))
         .exists());
     runner.check_new_dispatch(&next).unwrap();
-    let (admitted, _) = manager.accept(next).unwrap();
+    let (admitted, _) = manager.accept(next.clone()).unwrap();
     let job = runner
-        .schedule(&admitted.id, TurnMode::Start, "build".into())
+        .schedule(&admitted.id, TurnMode::Start, "leave-nothing".into())
         .unwrap();
-    finished(job).await;
+    let empty = finished(job).await;
+    manager
+        .store
+        .write(move |db| {
+            db.execute("UPDATE runs SET status='failed' WHERE id=?1", [&empty.id])?;
+            Ok(())
+        })
+        .unwrap();
 
-    // Over the limit at the scheduling step too, and the Run is left retryable.
+    // A build directory without files is not work that the hourly sweep
+    // could report as ineffective.
     manager.set_disk_limit(Some(1)).unwrap();
-    runner.enforce_disk_limit().unwrap();
+    let pass = runner.enforce_disk_limit().unwrap();
+    assert_eq!((pass.eligible, pass.done), (0, 0), "{pass:?}");
+    let hourly = runner.sweep_build_caches().unwrap();
+    assert_eq!((hourly.eligible, hourly.done), (0, 0), "{hourly:?}");
+
+    // Accepted, then over the limit at the scheduling step: the Run is left
+    // as after any refused schedule and goes on once the limit is raised.
+    next.request_id = "refused-at-schedule".into();
+    let (pending, _) = manager.accept(next).unwrap();
+    assert_eq!(pending.status, polyclave_proto::RunStatus::Pending);
     let refused = runner
-        .schedule(&admitted.id, TurnMode::Start, "build".into())
+        .schedule(&pending.id, TurnMode::Start, "build".into())
         .map(|_| ())
         .expect_err("refused")
         .to_string();
     assert!(refused.contains("disk limit reached"), "{refused}");
+    let released = |id: String| {
+        manager
+            .store
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT COUNT(*) FROM run_ticket_releases WHERE run_id=?1 AND reacquired_at IS NULL",
+                    [id],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let left = manager.get(&pending.id).unwrap();
+    assert_eq!(left.status, polyclave_proto::RunStatus::Interrupted);
+    assert_eq!(left.current_attempt, 0);
+    assert_eq!(released(pending.id.clone()), 1);
+
+    manager.set_disk_limit(Some(1 << 50)).unwrap();
+    let job = runner
+        .schedule(&pending.id, TurnMode::Start, "build".into())
+        .unwrap();
+    assert_eq!(finished(job).await.current_attempt, 1);
+    assert_eq!(released(pending.id), 0);
 }

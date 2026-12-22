@@ -51,7 +51,20 @@ impl Fixture {
 
     fn pass(&self) -> BuildDirSweep {
         self.runs
-            .enforce_disk_limit(SystemTime::now(), "boot", None)
+            .enforce_disk_limit(SystemTime::now(), "boot", None, || {})
+            .unwrap()
+    }
+
+    /// A pass that runs `act` before its `nth` read of the limit after the
+    /// walk: 0 is the read right after it, 1 the one before the first removal.
+    fn pass_with(&self, nth: usize, act: impl Fn()) -> BuildDirSweep {
+        let reads = std::cell::Cell::new(0);
+        self.runs
+            .enforce_disk_limit(SystemTime::now(), "boot", None, || {
+                if reads.replace(reads.get() + 1) == nth {
+                    act();
+                }
+            })
             .unwrap()
     }
 
@@ -133,7 +146,7 @@ fn only_protected_data_is_refused_until_the_limit_is_raised() {
     )]));
     let sweep = f
         .runs
-        .enforce_disk_limit(SystemTime::now(), "boot", Some(&jobs))
+        .enforce_disk_limit(SystemTime::now(), "boot", Some(&jobs), || {})
         .unwrap();
     // Nothing is eligible, so the maintenance ledger raises no notice.
     assert_eq!((sweep.eligible, sweep.removed), (0, 0), "{sweep:?}");
@@ -181,7 +194,7 @@ fn a_failed_measurement_is_unknown_and_an_old_one_refuses_nothing() {
     let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
     let fails = || {
         f.runs
-            .enforce_disk_limit(SystemTime::now(), "boot", None)
+            .enforce_disk_limit(SystemTime::now(), "boot", None, || {})
             .is_err()
     };
 
@@ -229,4 +242,73 @@ fn a_hard_link_counts_once_and_a_link_is_not_followed() {
     // No host marked this worktree.
     assert_eq!(usage.needs_approval_bytes, usage.worktrees_bytes);
     assert!(usage.needs_approval_bytes >= MIB, "{usage:?}");
+}
+
+#[test]
+fn a_limit_cleared_or_raised_during_the_pass_stops_the_removals() {
+    for raised in [None, Some(1 << 50)] {
+        // After the walk, before the first removal, before the second.
+        for (nth, removed) in [(0, 0), (1, 0), (2, 1)] {
+            let f = fixture();
+            let older = f.built("r1", 120);
+            let newer = f.built("r2", 60);
+            f.runs.set_disk_limit(Some(1)).unwrap();
+            let sweep = f.pass_with(nth, || f.runs.set_disk_limit(raised).unwrap());
+            assert_eq!(sweep.removed, removed, "{raised:?} {nth} {sweep:?}");
+            assert_eq!(older.exists(), removed == 0, "{raised:?} {nth}");
+            assert!(newer.exists(), "{raised:?} {nth}");
+        }
+    }
+}
+
+#[test]
+fn a_raised_limit_that_is_still_exceeded_is_followed_until_it_is_met() {
+    let f = fixture();
+    let older = f.built("r1", 120);
+    let newer = f.built("r2", 60);
+    f.runs.set_disk_limit(Some(1 << 50)).unwrap();
+    f.pass();
+    // One directory is enough for this limit, but not for 90 % of it.
+    let raised = f.total() - MIB / 2;
+    f.runs.set_disk_limit(Some(1)).unwrap();
+    let sweep = f.pass_with(2, || f.runs.set_disk_limit(Some(raised)).unwrap());
+    assert_eq!(sweep.removed, 1, "{sweep:?}");
+    assert!(!older.exists() && newer.exists());
+    f.check().unwrap();
+}
+
+#[test]
+fn what_was_built_after_the_walk_is_not_taken_from_the_total() {
+    let f = fixture();
+    let artifact = f.built("r1", 60);
+    let worktree = f.state.join("worktrees/r9-a1");
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(worktree.join("file"), vec![1u8; 2 * MIB as usize]).unwrap();
+    f.runs.set_disk_limit(Some(1)).unwrap();
+    let sweep = f.pass_with(0, || {
+        fs::write(artifact.with_file_name("late"), vec![1u8; 4 * MIB as usize]).unwrap();
+    });
+    assert!(sweep.bytes >= 5 * MIB, "{sweep:?}");
+    let usage = f.runs.disk_limit().unwrap().usage.unwrap();
+    assert_eq!(usage.attempt_build_bytes, 0, "{usage:?}");
+    assert_eq!(
+        usage.total_bytes,
+        usage.worktrees_bytes + usage.cache_owners_bytes + usage.shared_cache_bytes,
+        "{usage:?}"
+    );
+}
+
+#[test]
+fn a_build_directory_without_files_is_removed_and_not_counted() {
+    let f = fixture();
+    fs::remove_file(f.built("r1", 60)).unwrap();
+    f.runs.set_disk_limit(Some(1)).unwrap();
+    let sweep = f.pass();
+    assert_eq!((sweep.eligible, sweep.removed), (0, 0), "{sweep:?}");
+    assert!(!f.state.join("attempt-build/r1-a1").exists());
+    let hourly = f
+        .runs
+        .sweep_attempt_builds(SystemTime::now(), "boot", None, || {})
+        .unwrap();
+    assert_eq!(hourly, BuildDirSweep::default());
 }
