@@ -1,0 +1,184 @@
+use super::*;
+
+fn compare_workflow_and_host_checks(
+    check_yml: &str,
+    privacy_yml: &str,
+    sandboxed: &[HostCheckCommand],
+    skipped: &[(HostCheckCommand, &str)],
+) -> std::result::Result<(), String> {
+    let mut expected_from_workflows = Vec::new();
+    let lines: Vec<&str> = check_yml.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+        let after_run = trimmed
+            .strip_prefix("- run:")
+            .or_else(|| trimmed.strip_prefix("run:"));
+        if let Some(rest) = after_run {
+            let block_anchor_indent = if trimmed.starts_with("- run:") {
+                indent + 2
+            } else {
+                indent
+            };
+            let rest = rest.trim();
+            if matches!(rest, "|" | "|-" | "|+") {
+                i += 1;
+                while i < lines.len() {
+                    let sub = lines[i];
+                    let sub_trimmed = sub.trim();
+                    if sub_trimmed.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    let sub_indent = sub.len() - sub.trim_start().len();
+                    if sub_indent <= block_anchor_indent {
+                        break;
+                    }
+                    if !sub_trimmed.starts_with('#')
+                        && !sub_trimmed.starts_with("rustup ")
+                        && !sub_trimmed.starts_with("npm ci")
+                    {
+                        expected_from_workflows.push(sub_trimmed.to_owned());
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if !rest.is_empty()
+                && !rest.starts_with("npm ci")
+                && !rest.starts_with("rustup ")
+            {
+                expected_from_workflows.push(rest.to_owned());
+            }
+        }
+        i += 1;
+    }
+    if !privacy_yml.contains("scripts/privacy-scan.sh") {
+        return Err("privacy-scan.yml missing scripts/privacy-scan.sh".to_owned());
+    }
+    expected_from_workflows.push("scripts/privacy-scan.sh".to_owned());
+
+    let cmd_str = |c: &HostCheckCommand| {
+        let mut parts = vec![c.program.as_str()];
+        parts.extend(c.args.iter().map(String::as_str));
+        parts.join(" ")
+    };
+    let sandboxed_cmds: Vec<String> = sandboxed.iter().map(cmd_str).collect();
+    let skipped_cmds: Vec<(String, &str)> = skipped.iter().map(|(c, r)| (cmd_str(c), *r)).collect();
+
+    for expected in &expected_from_workflows {
+        let in_sandboxed = sandboxed_cmds.contains(expected);
+        let skip_entry = skipped_cmds.iter().find(|(c, _)| c == expected);
+        match (in_sandboxed, skip_entry) {
+            (true, Some(_)) => {
+                return Err(format!(
+                    "workflow check command appears in both sandboxed and skipped lists: {expected:?}"
+                ));
+            }
+            (false, None) => {
+                return Err(format!(
+                    "workflow check command missing from sandboxed subset and skip list: {expected:?}"
+                ));
+            }
+            (false, Some((_, reason))) if reason.trim().is_empty() => {
+                return Err(format!(
+                    "skipped workflow check command {expected:?} has empty skip reason"
+                ));
+            }
+            _ => {}
+        }
+    }
+    for code in &sandboxed_cmds {
+        if !expected_from_workflows.contains(code) {
+            return Err(format!(
+                "sandboxed host check not in .github/workflows: {code:?} (workflows have {expected_from_workflows:?})"
+            ));
+        }
+    }
+    for (code, _) in &skipped_cmds {
+        if !expected_from_workflows.contains(code) {
+            return Err(format!(
+                "skipped host check not in .github/workflows: {code:?} (workflows have {expected_from_workflows:?})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ci_aligned_host_checks_match_github_workflows() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let check_yml = std::fs::read_to_string(root.join(".github/workflows/check.yml")).unwrap();
+    let privacy_yml =
+        std::fs::read_to_string(root.join(".github/workflows/privacy-scan.yml")).unwrap();
+    let ui_pkg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("apps/polyclave-app/ui/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ui_pkg["scripts"]["typecheck"].as_str(),
+        Some("tsc --noEmit"),
+        "UI typecheck script must stay tsc --noEmit"
+    );
+
+    let full_checks = ci_aligned_host_checks();
+
+    // RealHostCheckRunner::ci_aligned() with all prerequisites present runs exactly the
+    // sandboxed subset and records every other CI check as skipped ("left to the host gate and CI").
+    let full_wt = tempfile::tempdir().unwrap();
+    std::fs::write(full_wt.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::create_dir_all(full_wt.path().join("apps/polyclave-app/ui")).unwrap();
+    std::fs::write(
+        full_wt.path().join("apps/polyclave-app/ui/package.json"),
+        "{}",
+    )
+    .unwrap();
+    std::fs::create_dir_all(full_wt.path().join("scripts")).unwrap();
+    std::fs::write(
+        full_wt.path().join("scripts/privacy-scan.sh"),
+        "#!/bin/sh\n",
+    )
+    .unwrap();
+
+    let runner = RealHostCheckRunner::ci_aligned();
+    let rust_only = runner.commands_for_range(&["crates/polyclave-hub/src/pr_gate.rs".into()]);
+    assert_eq!(rust_only, full_checks);
+    let with_ui =
+        runner.commands_for_range(&["apps/polyclave-app/ui/src/views/inspector.ts".into()]);
+    assert_eq!(with_ui, full_checks);
+
+    let mut runner_sandboxed = Vec::new();
+    let mut runner_skipped = Vec::new();
+    for cmd in runner.commands_for_range(&[]) {
+        match runner.skip_reason_for_check(full_wt.path(), &cmd) {
+            None => runner_sandboxed.push(cmd),
+            Some(reason) => runner_skipped.push((cmd, reason)),
+        }
+    }
+    let skipped_refs: Vec<(HostCheckCommand, &str)> = runner_skipped
+        .iter()
+        .map(|(cmd, reason)| (cmd.clone(), reason.as_str()))
+        .collect();
+    compare_workflow_and_host_checks(&check_yml, &privacy_yml, &runner_sandboxed, &skipped_refs)
+        .unwrap();
+    for (_, got_reason) in &runner_skipped {
+        assert_eq!(got_reason, LEFT_TO_HOST_GATE_AND_CI_REASON);
+    }
+
+    // Mutation test: adding an extra command inside a multi-line `run: |` block fails comparison
+    // unless that step is in the sandboxed subset or the skip list.
+    let mutated = check_yml.replacen(
+        "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts",
+        "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts\n          cargo test --locked -p polyclave-core --smoke-extra",
+        1,
+    );
+    assert_ne!(mutated, check_yml);
+    let drift =
+        compare_workflow_and_host_checks(&mutated, &privacy_yml, &runner_sandboxed, &skipped_refs)
+            .unwrap_err();
+    assert!(
+        drift.contains("cargo test --locked -p polyclave-core --smoke-extra"),
+        "{drift}"
+    );
+}
