@@ -2,9 +2,10 @@ use super::*;
 
 const NAMED_TEST_TEE: &str = r#" | tee "$RUNNER_TEMP/named-test.log""#;
 const NAMED_TEST_GUARD: &str = r#"grep -qE '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/named-test.log" || { echo "no test ran: the named test matched nothing, or its summary could not be read"; exit 1; }"#;
-const SPLIT_TEST_PAIR: [&str; 2] = [
-    "cargo test --locked --workspace --exclude polyclaved",
+const SPLIT_TEST_SET: [&str; 3] = [
+    "cargo test --locked --workspace --exclude polyclaved --exclude polyclave-hub",
     "cargo test --locked -p polyclaved",
+    "cargo test --locked -p polyclave-hub",
 ];
 
 fn compare_workflow_and_host_checks(
@@ -83,13 +84,16 @@ fn compare_workflow_and_host_checks(
         }
         commands.push(command);
     }
-    // CI runs the workspace tests as two jobs. Only the exact complementary pair
-    // reduces to the workspace command; a lone or altered half is compared as is.
-    if let [Some(rest), Some(one)] =
-        SPLIT_TEST_PAIR.map(|half| commands.iter().position(|command| command == half))
+    // CI runs the workspace tests as three jobs. Only the exact complementary set
+    // reduces to the workspace command; a partial or altered set is compared as is.
+    if let [Some(rest), Some(daemon), Some(hub)] =
+        SPLIT_TEST_SET.map(|part| commands.iter().position(|command| command == part))
     {
         commands[rest] = "cargo test --locked --workspace".to_owned();
-        commands.remove(one);
+        // One occurrence each, so a duplicated job stays behind and fails.
+        // The later one goes first and leaves the other index in place.
+        commands.remove(daemon.max(hub));
+        commands.remove(daemon.min(hub));
     }
     let mut expected_from_workflows = commands;
     if !privacy_yml.contains("scripts/privacy-scan.sh") {
@@ -254,19 +258,27 @@ fn ci_aligned_host_checks_match_github_workflows() {
 
     // Mutation tests: the split test jobs must stay complementary and unfiltered.
     // No newline in the needles: a Windows checkout may end lines with CRLF.
-    let [rest, one] = SPLIT_TEST_PAIR.map(|half| format!("- run: {half}"));
-    for (half, replacement) in [
+    let [rest, one, hub] = SPLIT_TEST_SET.map(|part| format!("- run: {part}"));
+    for (part, replacement) in [
         (&rest, String::new()),
         (&one, String::new()),
+        (&hub, String::new()),
         (&rest, rest.replace("polyclaved", "polyclave-hub")),
         (&one, one.replace("polyclaved", "polyclave-hub")),
+        (&rest, rest.replace("polyclave-hub", "polyclaved")),
+        (&hub, hub.replace("polyclave-hub", "polyclaved")),
+        (&rest, rest.replace(" --exclude polyclave-hub", "")),
         (&rest, format!("{rest} some_filter")),
         (&one, format!("{one} some_filter")),
+        (&hub, format!("{hub} some_filter")),
         (&rest, format!("{rest} --lib")),
         (&one, format!("{one} --lib")),
+        (&hub, format!("{hub} --lib")),
+        (&rest, format!("{rest}\n      {rest}")),
         (&one, format!("{one}\n      {one}")),
+        (&hub, format!("{hub}\n      {hub}")),
     ] {
-        let mutated = check_yml.replacen(half.as_str(), &replacement, 1);
+        let mutated = check_yml.replacen(part.as_str(), &replacement, 1);
         assert_ne!(mutated, check_yml);
         compare_workflow_and_host_checks(&mutated, &privacy_yml, &runner_sandboxed, &skipped_refs)
             .expect_err(&replacement);

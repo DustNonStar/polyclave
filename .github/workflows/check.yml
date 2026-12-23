@@ -21,15 +21,15 @@ on:
       - 'handcheck/**'
 permissions:
   contents: read
-# Three jobs per OS, side by side. None depends on another, so all are part of
+# Four jobs per OS, side by side. None depends on another, so all are part of
 # the run from the start, and a failed or cancelled job fails the run.
 jobs:
-  # The workspace tests run as a complementary pair: this job takes everything
-  # but polyclaved and the daemon job takes polyclaved. New packages, targets
-  # and doc tests land here without a list to maintain. This job keeps its id
-  # (part of the Rust cache key).
+  # The workspace tests run as a complementary set of three: the daemon job takes
+  # polyclaved, the hub job takes polyclave-hub and this job takes everything
+  # else. New packages, targets and doc tests land here without a list to
+  # maintain. This job keeps its id (part of the Rust cache key).
   check:
-    name: Rust tests, all but polyclaved (${{ matrix.os }})
+    name: Rust tests, all but polyclaved and polyclave-hub (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -63,7 +63,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --locked --workspace --exclude polyclaved
+      - run: cargo test --locked --workspace --exclude polyclaved --exclude polyclave-hub
 
   # No UI build: polyclaved does not depend on the desktop shell, and its tests
   # write their own UI files.
@@ -88,6 +88,29 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked -p polyclaved
+
+  # No UI build: polyclave-hub does not depend on the desktop shell.
+  hub:
+    name: Rust tests, polyclave-hub (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    timeout-minutes: 25
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked -p polyclave-hub
 
   static:
     name: UI and static checks (${{ matrix.os }})
