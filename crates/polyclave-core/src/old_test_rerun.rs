@@ -114,6 +114,26 @@ pub fn run_old_tests_against_candidate(
     command: &OldTestCommand,
     timeout: Duration,
 ) -> Result<OldTestRerunReport, GitError> {
+    run_prepared_old_tests(repo_dir, base_sha, head_sha, timeout, |tree| {
+        let mut cmd = Command::new(resolve_program(&command.program, tree)?);
+        remove_git_env(&mut cmd);
+        cmd.args(&command.args)
+            .current_dir(tree)
+            .env("PATH", augmented_path_env());
+        Ok((cmd, ()))
+    })
+}
+
+/// [`run_old_tests_against_candidate`] for a caller that isolates the command
+/// itself. `prepare` gets the root of the combined tree and is not called when
+/// there is nothing to overlay. Its second value is kept until the command ended.
+pub fn run_prepared_old_tests<G>(
+    repo_dir: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    timeout: Duration,
+    prepare: impl FnOnce(&Path) -> Result<(Command, G), GitError>,
+) -> Result<OldTestRerunReport, GitError> {
     let repo = Repo::open(repo_dir, base_sha, head_sha)?;
     let (changes, overlay) = repo.detect()?;
     let mut report = OldTestRerunReport {
@@ -136,13 +156,9 @@ pub fn run_old_tests_against_candidate(
         overlay_file(&tree, change, &repo.show(base_sha, &change.path)?)?;
     }
 
-    let mut cmd = Command::new(resolve_program(&command.program, &tree)?);
-    remove_git_env(&mut cmd);
-    cmd.args(&command.args)
-        .current_dir(&tree)
-        .env("PATH", augmented_path_env())
-        // Color codes would hide the compile error markers.
-        .env("CARGO_TERM_COLOR", "never");
+    let (mut cmd, _guard) = prepare(&tree)?;
+    // Color codes would hide the compile error markers.
+    cmd.env("CARGO_TERM_COLOR", "never");
     let started = Instant::now();
     let timed_out = Cell::new(false);
     let result = cancellable_output(cmd, &scratch_dir, || {
@@ -378,7 +394,36 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        #[cfg(windows)]
+        clear_readonly_objects(&self.0.join("wt").join(".git").join("objects"));
+        let _ = polyclave_os::remove_tree(&self.0, &mut 0);
+    }
+}
+
+/// Git writes read-only loose objects, which Windows does not delete. This only
+/// visits the scratch object store, never the one named in `info/alternates`.
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_objects(dir: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        if meta.is_dir() {
+            clear_readonly_objects(&entry.path());
+        } else if meta.is_file() && meta.permissions().readonly() {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(entry.path(), permissions);
+        }
     }
 }
 
@@ -555,7 +600,12 @@ fn is_compile_error(output: &Output) -> bool {
 }
 
 fn read_tail(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        // A timeout before the start leaves no output files.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
     let start = file.metadata()?.len().saturating_sub(OUTPUT_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
@@ -608,6 +658,29 @@ mod tests {
             "a.ts",
             b"if (import.meta.vitest) {}"
         ));
+    }
+
+    #[test]
+    fn a_missing_output_file_has_an_empty_tail() {
+        let dir = Scratch::create().unwrap();
+        assert_eq!(read_tail(&dir.0.join("command.stdout")).unwrap(), "");
+        // Only a missing file counts as empty.
+        assert!(read_tail(&dir.0).is_err());
+    }
+
+    #[test]
+    fn scratch_with_read_only_git_objects_is_removed() {
+        let scratch = Scratch::create().unwrap();
+        let root = scratch.0.clone();
+        let objects = root.join("wt/.git/objects/ab");
+        fs::create_dir_all(&objects).unwrap();
+        let object = objects.join("cd");
+        fs::write(&object, "x").unwrap();
+        let mut permissions = fs::metadata(&object).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&object, permissions).unwrap();
+        drop(scratch);
+        assert!(!root.exists());
     }
 
     #[test]

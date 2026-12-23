@@ -2322,9 +2322,13 @@ async fn local_only_job_branch_gate_merges_main_end_to_end_and_refuses_unsafe_st
     assert_eq!(merged_body["merged_sha"], c2_sha);
     assert!(merged_body["approved_at"].as_str().is_some());
     assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c2_sha);
+    // Settlement deletes the merged local job branch.
     assert_eq!(
-        git_cmd(&repo, &["rev-parse", "refs/heads/lead/gate-local-b2"]),
-        c2_sha
+        git_cmd(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/lead"]
+        ),
+        ""
     );
     assert!(repo.join("src/one.rs").is_file());
     assert!(repo.join("src/two.rs").is_file());

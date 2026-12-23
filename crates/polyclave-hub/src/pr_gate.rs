@@ -8,7 +8,10 @@ use crate::{
     },
     Error, Result,
 };
-use polyclave_core::{scope::check_touched_paths, worktree::WorktreeManager, GitError};
+use polyclave_core::{
+    old_test_rerun::OldTestRerunReport, scope::check_touched_paths, worktree::WorktreeManager,
+    GitError,
+};
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{
     is_heterogeneous, model_vendor, AgentRole, EscalationOption, EscalationReport, ModelVendor,
@@ -26,6 +29,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 mod candidate;
@@ -33,6 +37,7 @@ pub mod candidate_push;
 pub(crate) mod ci;
 pub mod delivery_ci;
 mod hosted_publish;
+mod old_test_rerun;
 mod project_checks;
 #[cfg(any(test, target_os = "macos"))]
 mod test_summary;
@@ -1127,6 +1132,21 @@ pub trait HostCheckRunner: Send + Sync {
             Ok((outcome, None))
         })
     }
+
+    /// Runs `cmd` on `head_sha` with the changed standalone tests put back to
+    /// their `base_sha` content. This is candidate code, so an implementation
+    /// must isolate it like every other check. `Err` says why there is no answer.
+    fn run_old_tests<'a>(
+        &'a self,
+        _mirror: &'a Path,
+        _base_sha: &'a str,
+        _head_sha: &'a str,
+        _cmd: &'a HostCheckCommand,
+        _ctx: &'a HostCheckContext,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, std::result::Result<OldTestRerunReport, String>> {
+        Box::pin(async { Err("this check runner cannot run old tests".to_owned()) })
+    }
 }
 
 type CheckFreeSpaceProbe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
@@ -1200,6 +1220,27 @@ impl RealHostCheckRunner {
     ) -> Self {
         self.free_space_guard = Some((store, Arc::new(probe)));
         self
+    }
+}
+
+/// Why a Cargo command may not start: its cache volume is too full.
+fn free_space_problem(
+    cmd: &HostCheckCommand,
+    guard: Option<&(Store, Arc<CheckFreeSpaceProbe>)>,
+    cargo_target_dir: Option<&Path>,
+) -> Option<String> {
+    if cmd.program != "cargo" {
+        return None;
+    }
+    let ((store, probe), target_dir) = guard.zip(cargo_target_dir)?;
+    let threshold = polyclave_core::runs::read_min_free_bytes(store)
+        .unwrap_or(polyclave_core::runner::DEFAULT_MIN_FREE_BYTES);
+    match probe(polyclave_core::worktree::existing_ancestor(target_dir)) {
+        Ok(free) if free < threshold => Some(format!(
+            "cache volume has {free} free bytes; host checks require {threshold} bytes"
+        )),
+        Ok(_) => None,
+        Err(err) => Some(format!("cannot determine cache volume free space: {err}")),
     }
 }
 
@@ -1943,37 +1984,17 @@ impl RealHostCheckRunner {
                     Some(rel) => wt.join(rel),
                     None => wt.clone(),
                 };
-                if cmd_spec.program == "cargo" {
-                    if let (Some((store, probe)), Some(ref target_dir)) =
-                        (&free_space_guard, &cargo_target_dir)
-                    {
-                        let threshold = polyclave_core::runs::read_min_free_bytes(store)
-                            .unwrap_or(polyclave_core::runner::DEFAULT_MIN_FREE_BYTES);
-                        let check_path = polyclave_core::worktree::existing_ancestor(target_dir);
-                        match probe(check_path) {
-                            Ok(free) if free < threshold => {
-                                return Ok(HostCheckOutcome {
-                                    command: display,
-                                    exit_status: -1,
-                                    output: format!(
-                                        "cache volume has {free} free bytes; host checks require {threshold} bytes"
-                                    ),
-                                    passed: false,
-                                });
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                return Ok(HostCheckOutcome {
-                                    command: display,
-                                    exit_status: -1,
-                                    output: format!(
-                                        "cannot determine cache volume free space: {err}"
-                                    ),
-                                    passed: false,
-                                });
-                            }
-                        }
-                    }
+                if let Some(output) = free_space_problem(
+                    &cmd_spec,
+                    free_space_guard.as_ref(),
+                    cargo_target_dir.as_deref(),
+                ) {
+                    return Ok(HostCheckOutcome {
+                        command: display,
+                        exit_status: -1,
+                        output,
+                        passed: false,
+                    });
                 }
                 if cmd_spec.workdir_rel.as_deref() == Some("apps/polyclave-app/ui") {
                     if let Err(reason) = prepare_ui_node_modules(&wt, project_checkout.as_deref()) {
@@ -2319,6 +2340,19 @@ impl HostCheckRunner for RealHostCheckRunner {
                 .await?;
             Ok((outcome, test_counts.get().copied()))
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_old_tests<'a>(
+        &'a self,
+        mirror: &'a Path,
+        base_sha: &'a str,
+        head_sha: &'a str,
+        cmd: &'a HostCheckCommand,
+        ctx: &'a HostCheckContext,
+        timeout: Duration,
+    ) -> BoxFuture<'a, std::result::Result<OldTestRerunReport, String>> {
+        self.run_sandboxed_old_tests(mirror, base_sha, head_sha, cmd, ctx, timeout)
     }
 }
 
@@ -4494,6 +4528,120 @@ fn verify_and_record_job_branch_fix_round(
     .map(Some)
 }
 
+fn project_repo_cwd(
+    deps: &PrGateDeps,
+    gate: &PrGateDto,
+    req: &RunPrGateRequest,
+) -> Result<Option<String>> {
+    if let Some(repo) = req.repo_cwd.as_deref().and_then(|p| p.to_str()) {
+        return Ok(Some(repo.to_owned()));
+    }
+    let run_id = gate.run_id.clone();
+    deps.store
+        .read(move |db| {
+            let mut stmt = db.prepare("SELECT repo_cwd FROM runs WHERE id=?1")?;
+            let mut rows = stmt.query([&run_id])?;
+            Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
+        })
+        .map_err(map_store_err)
+}
+
+fn host_checks_setting(deps: &PrGateDeps, repo: Option<&str>) -> Result<Option<bool>> {
+    match repo {
+        Some(repo) => deps
+            .store
+            .job_branch_host_checks_setting(repo)
+            .map_err(map_store_err),
+        None => Ok(None),
+    }
+}
+
+async fn sandbox_available(deps: &PrGateDeps) -> bool {
+    let check_runner = deps.check_runner.clone();
+    tokio::task::spawn_blocking(move || {
+        check_runner.as_deref().map_or_else(
+            host_check_sandbox_available,
+            HostCheckRunner::sandbox_available,
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// The host checks of one candidate and what runs them.
+struct HostCheckPlan {
+    runner: Arc<dyn HostCheckRunner>,
+    commands: Vec<HostCheckCommand>,
+    /// Those of `commands` that can also run the old tests.
+    tests: Vec<HostCheckCommand>,
+    is_registered: bool,
+    gap: Option<String>,
+    ctx: HostCheckContext,
+}
+
+impl HostCheckPlan {
+    fn for_candidate(
+        deps: &PrGateDeps,
+        req: &RunPrGateRequest,
+        project_repo_cwd: Option<&str>,
+        head: &str,
+    ) -> Result<Self> {
+        let changed_files =
+            polyclave_core::scope::read_touched_paths(&req.mirror_path, &req.base_sha, head)
+                .map_err(map_git_err)?;
+        let state_dir = deps.store.db_path().parent().map(Path::to_path_buf);
+        let cargo_target_dir = req.cargo_target_dir.clone().or_else(|| {
+            let repo = req.repo_cwd.as_deref()?;
+            let state = req.mirror_path.parent()?.parent()?;
+            let cache = polyclave_core::worktree::default_cache_dir_for_state(state);
+            Some(polyclave_core::worktree::shared_cargo_target_dir(
+                &cache, repo,
+            ))
+        });
+        let ctx = HostCheckContext {
+            state_dir,
+            mirror_path: Some(req.mirror_path.clone()),
+            cargo_target_dir: cargo_target_dir.clone(),
+            project_checkout: req.repo_cwd.clone(),
+        };
+        // A registered list replaces the built-in checks and their skip rules.
+        let registered = project_repo_cwd
+            .and_then(|repo| project_checks::for_candidate(&deps.store, repo, &changed_files));
+        let runner: Arc<dyn HostCheckRunner> = deps.check_runner.clone().unwrap_or_else(|| {
+            let mut runner = match &registered {
+                Some(registered) => RealHostCheckRunner::with_commands(registered.commands()),
+                None => RealHostCheckRunner::ci_aligned(),
+            };
+            if let Some(dir) = cargo_target_dir {
+                runner = runner
+                    .with_cargo_target_dir(dir)
+                    .with_free_space_guard(deps.store.clone(), polyclave_core::runner::free_space);
+            }
+            if let Some(ref checkout) = req.repo_cwd {
+                runner = runner.with_project_checkout(checkout.clone());
+            }
+            Arc::new(runner)
+        });
+        let is_registered = registered.is_some();
+        let (commands, tests, gap) = match registered {
+            Some(registered) => (registered.commands(), registered.tests, registered.gap),
+            None => {
+                let commands = runner.commands_for_range(&changed_files);
+                let tests = old_test_rerun::unregistered_tests(&commands);
+                (commands, tests, None)
+            }
+        };
+        Ok(Self {
+            runner,
+            commands,
+            tests,
+            is_registered,
+            gap,
+            ctx,
+        })
+    }
+}
+
 /// Executes a job-branch gate (`lead/<job>` against `main`):
 /// AI review + up to 2 fast-forward fix rounds first, then CI-aligned host
 /// checks in a disposable worktree, stopping at `awaiting_human_approval`.
@@ -4686,6 +4834,8 @@ async fn execute_job_branch_gate(
         }
     }
 
+    // What the old tests say about `current_head`, once that is known.
+    let mut old_tests: Option<old_test_rerun::Evidence> = None;
     if !resuming_awaiting_checks && mode != ReviewMode::Off {
         if let Some(escalated) = reviewable_diff_job_branch(
             deps,
@@ -4706,6 +4856,7 @@ async fn execute_job_branch_gate(
         let mut resuming_revise = gate.status == PrGateStatus::ReviseRequested;
         let mut anchor: Option<ReviewAnchor> = None;
         loop {
+            old_tests = None;
             if req.scm_policy != ScmPolicy::LocalOnly
                 && deps.store.pause_state().map_err(map_store_err)?.paused
             {
@@ -4770,6 +4921,15 @@ async fn execute_job_branch_gate(
                     return Ok(gate);
                 }
 
+                // Before the review, so that the Reviewer can judge the result.
+                let evidence = old_tests
+                    .insert(old_test_rerun::gather(deps, &gate, &req, &current_head).await?);
+                // A rerun takes time, in which the gate can be paused or closed.
+                gate = deps.store.pr_gate(&gate.id).map_err(map_store_err)?;
+                if gate.status != PrGateStatus::Reviewing {
+                    return Ok(gate);
+                }
+
                 let mut existing_for_head: Vec<polyclave_proto::PrReviewDto> = gate
                     .reviews
                     .iter()
@@ -4830,7 +4990,7 @@ async fn execute_job_branch_gate(
                     };
                     let plan = &candidate.plan;
                     let receipt = &candidate.receipt;
-                    let overview = candidate.overview();
+                    let overview = evidence.add_to(candidate.overview());
                     last_overview = overview.clone();
                     for (seat, spec) in selected_reviewers.iter().enumerate() {
                         if round == rounds - 1 {
@@ -5233,25 +5393,11 @@ async fn execute_job_branch_gate(
 
     // Review passed. Host checks default ON on macOS (sandboxed) and OFF on
     // platforms without a sandbox, unless explicitly disabled for the project.
-    let project_repo_cwd: Option<String> = match req.repo_cwd.as_deref().and_then(|p| p.to_str()) {
-        Some(s) => Some(s.to_owned()),
-        None => {
-            let run_id = gate.run_id.clone();
-            deps.store
-                .read(move |db| {
-                    let mut stmt = db.prepare("SELECT repo_cwd FROM runs WHERE id=?1")?;
-                    let mut rows = stmt.query([&run_id])?;
-                    Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
-                })
-                .map_err(map_store_err)?
-        }
-    };
-    let host_checks_setting = match project_repo_cwd.as_deref() {
-        Some(repo) => deps
-            .store
-            .job_branch_host_checks_setting(repo)
-            .map_err(map_store_err)?,
-        None => None,
+    let project_repo_cwd = project_repo_cwd(deps, &gate, &req)?;
+    let host_checks_setting = host_checks_setting(deps, project_repo_cwd.as_deref())?;
+    let old_tests = match old_tests {
+        Some(evidence) => evidence,
+        None => old_test_rerun::gather(deps, &gate, &req, &current_head).await?,
     };
     if host_checks_setting == Some(false) {
         gate = match hosted_publish::publish_job_branch(
@@ -5266,12 +5412,8 @@ async fn execute_job_branch_gate(
             ControlFlow::Continue(gate) => gate,
             ControlFlow::Break(stopped) => return Ok(stopped),
         };
-        let waiting = hand_to_human(
-            &deps.store,
-            &gate.id,
-            &current_head,
-            DISABLED_HOST_CHECKS_REASON,
-        )?;
+        let reason = old_tests.add_note(DISABLED_HOST_CHECKS_REASON);
+        let waiting = hand_to_human(&deps.store, &gate.id, &current_head, &reason)?;
         if waiting.status != PrGateStatus::AwaitingHumanApproval {
             return Ok(waiting);
         }
@@ -5280,23 +5422,14 @@ async fn execute_job_branch_gate(
             notice_hub.as_deref(),
             &format!("pr_gate:{}:awaiting_human", waiting.id),
             &format!(
-                "PR gate {} passed review on {}; {DISABLED_HOST_CHECKS_REASON}; awaiting human approval",
+                "PR gate {} passed review on {}; {reason}; awaiting human approval",
                 waiting.id, waiting.branch
             ),
         );
         return Ok(waiting);
     }
 
-    let check_runner = deps.check_runner.clone();
-    let sandbox_available = tokio::task::spawn_blocking(move || {
-        check_runner.as_deref().map_or_else(
-            host_check_sandbox_available,
-            HostCheckRunner::sandbox_available,
-        )
-    })
-    .await
-    .unwrap_or(false);
-    if !sandbox_available {
+    if !sandbox_available(deps).await {
         gate = match hosted_publish::publish_job_branch(
             deps,
             gate,
@@ -5309,7 +5442,8 @@ async fn execute_job_branch_gate(
             ControlFlow::Continue(gate) => gate,
             ControlFlow::Break(stopped) => return Ok(stopped),
         };
-        let waiting = hand_to_human(&deps.store, &gate.id, &current_head, NO_SANDBOX_REASON)?;
+        let reason = old_tests.add_note(NO_SANDBOX_REASON);
+        let waiting = hand_to_human(&deps.store, &gate.id, &current_head, &reason)?;
         if waiting.status != PrGateStatus::AwaitingHumanApproval {
             return Ok(waiting);
         }
@@ -5318,7 +5452,7 @@ async fn execute_job_branch_gate(
             notice_hub.as_deref(),
             &format!("pr_gate:{}:awaiting_human", waiting.id),
             &format!(
-                "PR gate {} passed review on {}; {NO_SANDBOX_REASON}; awaiting human approval",
+                "PR gate {} passed review on {}; {reason}; awaiting human approval",
                 waiting.id, waiting.branch
             ),
         );
@@ -5341,49 +5475,14 @@ async fn execute_job_branch_gate(
         .map_err(map_store_err)?
         .into_iter()
         .collect();
-    let changed_files =
-        polyclave_core::scope::read_touched_paths(&req.mirror_path, &req.base_sha, &current_head)
-            .map_err(map_git_err)?;
-    let state_dir = deps.store.db_path().parent().map(Path::to_path_buf);
-    let cargo_target_dir = req.cargo_target_dir.clone().or_else(|| {
-        let repo = req.repo_cwd.as_deref()?;
-        let state = req.mirror_path.parent()?.parent()?;
-        let cache = polyclave_core::worktree::default_cache_dir_for_state(state);
-        Some(polyclave_core::worktree::shared_cargo_target_dir(
-            &cache, repo,
-        ))
-    });
-    let check_ctx = HostCheckContext {
-        state_dir,
-        mirror_path: Some(req.mirror_path.clone()),
-        cargo_target_dir: cargo_target_dir.clone(),
-        project_checkout: req.repo_cwd.clone(),
-    };
-    // A registered list replaces the built-in checks and their skip rules.
-    let registered = project_repo_cwd
-        .as_deref()
-        .and_then(|repo| project_checks::for_candidate(&deps.store, repo, &changed_files));
-    let runner: Arc<dyn HostCheckRunner> = deps.check_runner.clone().unwrap_or_else(|| {
-        let mut runner = match &registered {
-            Some(registered) => RealHostCheckRunner::with_commands(registered.commands()),
-            None => RealHostCheckRunner::ci_aligned(),
-        };
-        if let Some(dir) = cargo_target_dir {
-            runner = runner
-                .with_cargo_target_dir(dir)
-                .with_free_space_guard(deps.store.clone(), polyclave_core::runner::free_space);
-        }
-        if let Some(ref checkout) = req.repo_cwd {
-            runner = runner.with_project_checkout(checkout.clone());
-        }
-        Arc::new(runner)
-    });
-    let commands = match &registered {
-        Some(registered) => registered.commands(),
-        None => runner.commands_for_range(&changed_files),
-    };
-    let is_registered = registered.is_some();
-    let check_gap = registered.and_then(|registered| registered.gap);
+    let HostCheckPlan {
+        runner,
+        commands,
+        tests: _,
+        is_registered,
+        gap: check_gap,
+        ctx: check_ctx,
+    } = HostCheckPlan::for_candidate(deps, &req, project_repo_cwd.as_deref(), &current_head)?;
 
     let mirror = req.mirror_path.clone();
     let base_sha = req.base_sha.clone();
@@ -5577,6 +5676,7 @@ async fn execute_job_branch_gate(
     let missing_checks = check_gap
         .or_else(|| (applicable_checks == 0).then(|| NO_MATCHING_CHECKS_REASON.to_owned()));
     if let Some(reason) = missing_checks {
+        let reason = old_tests.add_note(&reason);
         let waiting = deps
             .store
             .await_human_approval_with_detail(&gate.id, &current_head, Some(&reason))
@@ -5599,7 +5699,7 @@ async fn execute_job_branch_gate(
 
     let waiting = deps
         .store
-        .await_human_approval(&gate.id, &current_head)
+        .await_human_approval_with_detail(&gate.id, &current_head, old_tests.note())
         .map_err(map_store_err)?;
     // Another writer settled the hosted gate while it was being published.
     if target.is_some() && waiting.status != PrGateStatus::AwaitingHumanApproval {
@@ -5610,8 +5710,12 @@ async fn execute_job_branch_gate(
         notice_hub.as_deref(),
         &format!("pr_gate:{}:awaiting_human", waiting.id),
         &format!(
-            "PR gate {} passed review and host checks on {}; awaiting human approval",
-            waiting.id, waiting.branch
+            "PR gate {} {}; awaiting human approval",
+            waiting.id,
+            old_tests.add_note(&format!(
+                "passed review and host checks on {}",
+                waiting.branch
+            ))
         ),
     );
     Ok(waiting)

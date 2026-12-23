@@ -747,9 +747,10 @@ async fn hosted_job_delivery_leaves_the_local_only_path_unchanged() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "merged");
     assert_eq!(body["merged_sha"], json!(job.head));
-    // Fast-forwarded here; the job branch stays and GitHub is not involved.
+    // Fast-forwarded here; settlement deletes the merged local job branch and
+    // GitHub is not involved.
     assert_eq!(git_cmd(&job.repo, &["rev-parse", "main"]), job.head);
-    assert_eq!(job.branches(), [JOB, "main"]);
+    assert_eq!(job.branches(), ["main"]);
     let settled = job.hub.store.gate_settlement(&job.gate).unwrap().unwrap();
     assert!(matches!(settled.delivery, Delivery::LocalJob { .. }));
     assert_eq!(settled.next, SettlementStep::Complete);

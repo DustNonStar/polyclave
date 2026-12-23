@@ -19,6 +19,8 @@ pub(super) const PLATFORM: &str = std::env::consts::OS;
 pub(super) struct ProjectHostChecks {
     /// Confirmed host checks that apply here, with their ids, in list order.
     checks: Vec<(String, HostCheckCommand)>,
+    /// The commands in `checks` that the user marked as tests, each once.
+    pub tests: Vec<HostCheckCommand>,
     /// Why running `checks` would still leave required evidence missing.
     pub gap: Option<String>,
 }
@@ -47,6 +49,7 @@ pub(super) fn for_candidate(
         Ok(policy) => policy.map(|policy| select(&policy, Some(touched), PLATFORM)),
         Err(_) => Some(ProjectHostChecks {
             checks: Vec::new(),
+            tests: Vec::new(),
             gap: Some(UNREADABLE_LIST_REASON.to_owned()),
         }),
     }
@@ -67,10 +70,12 @@ pub(super) fn select(
     if confirmed.peek().is_none() {
         return ProjectHostChecks {
             checks: Vec::new(),
+            tests: Vec::new(),
             gap: Some(NO_CONFIRMED_CHECKS_REASON.to_owned()),
         };
     }
     let mut checks = Vec::new();
+    let mut tests = Vec::new();
     let mut elsewhere = Vec::new();
     for check in confirmed {
         let triggered = check.trigger_paths.is_empty()
@@ -90,20 +95,22 @@ pub(super) fn select(
             continue;
         }
         let cwd = check.cwd.trim_end_matches('/');
-        checks.push((
-            check.id.clone(),
-            HostCheckCommand {
-                program: check.program.clone(),
-                args: check.args.clone(),
-                workdir_rel: (!cwd.is_empty()).then(|| cwd.to_owned()),
-                when_touches_prefix: None,
-                pass_base_sha: false,
-                env: Vec::new(),
-            },
-        ));
+        let command = HostCheckCommand {
+            program: check.program.clone(),
+            args: check.args.clone(),
+            workdir_rel: (!cwd.is_empty()).then(|| cwd.to_owned()),
+            when_touches_prefix: None,
+            pass_base_sha: false,
+            env: Vec::new(),
+        };
+        if check.is_test && !tests.contains(&command) {
+            tests.push(command.clone());
+        }
+        checks.push((check.id.clone(), command));
     }
     ProjectHostChecks {
         checks,
+        tests,
         gap: (!elsewhere.is_empty()).then(|| {
             format!(
                 "registered host checks not run on {platform}, they require another platform: {}",

@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use tokio::net::TcpListener;
 
 mod hosted_job_branch;
+mod old_test_rerun;
 mod project_checks;
 mod reconciliation;
 mod workflow_checks;
