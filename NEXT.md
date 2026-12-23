@@ -2,6 +2,8 @@
 
 The user ended the design review and resumed development on 2026-12-22. **Only stage 0 is authorized.** Follow the [stage 0 work list](docs/superpowers/plans/2026-12-22-stage0-trusted-baseline.md) and the [roadmap](docs/superpowers/plans/v5/58-roadmap.md). When stage 0 is finished, report and stop. Stage 1 needs the user's confirmation.
 
+**Stage 0 is finished (2026-12-23 UTC).** See the [report](docs/handoff/stage0-report-2026-12-22.md). No job is active. Wait for the user.
+
 Claude is the planner, development manager and merge reviewer. Record: [HANDOFF.md](HANDOFF.md), [REVIEWER.md](REVIEWER.md). Decisions: [D11](docs/superpowers/specs/v5/11-decisions.md).
 
 ## Models (user, 2026-12-22)

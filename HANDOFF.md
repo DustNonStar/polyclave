@@ -121,7 +121,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
-| Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions, worktree reclaim, disk limit | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
+| Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions, worktree reclaim, disk limit, CI split. [Stage 0 report](docs/handoff/stage0-report-2026-12-22.md) | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 
 ## Current state (2026-12-22)
 
@@ -133,19 +133,21 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 22 | 24 |
-| Review | 17 | 19 |
+| Worker | 23 | 24 |
+| Review | 18 | 19 |
 | Infrastructure faults | 0 | 3 |
-| All | 39 | 43 |
+| All | 41 | 43 |
 
-- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery`, D `s0-ci-speed`, E `s0-remove-weekly-suggestions`, F `s0-worktree-reclaim` and G `s0-disk-limit`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
+- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery`, D `s0-ci-speed`, E `s0-remove-weekly-suggestions`, F `s0-worktree-reclaim`, G `s0-disk-limit` and H `s0-ci-split`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
 - Budget raised from 18, 12 and 30 to 20, 16 and 36 (user, 2026-12-22): F needed a rework and a re-review, and one Review Run was wasted. The user lets the lead decide such raises itself from now on.
-- Job H `s0-ci-split`, ticket t47d5f1e0: merged, see below. Job I `s0-ci-chrome-updater` is the last one, then the report follows.
+- **Stage 0 is complete.** All nine jobs are merged, see the [stage 0 report](docs/handoff/stage0-report-2026-12-22.md). Development waits for the user. Stage 1 has not started.
+- Job I `s0-ci-chrome-updater`, ticket tfea886f7: merged, see below.
 - Budget raised by the lead from 22, 18 and 40 to 24, 19 and 43 (2026-12-23 UTC): one Run was lost to a wrong Ticket path, and job I removes the cause of the slow macOS browser checks, the updater that Chrome starts.
 - r71db8e01 stopped without a commit. The lead had left the test that pins the CI split out of the paths of ticket t2b9fc950. That ticket is cancelled and t47d5f1e0 replaces it.
 - On 2026-12-23 (UTC) the lead deleted 27 build folders after the approval of the user and a check of identity, Cargo tag, Run state, tracked and open files: the `target` of the 18 stage 0 Worker worktrees, 8 old gate targets and the `target` of the old integration checkout. Free space rose from 255 to 408 GiB. All worktrees and checkouts remain. Not deleted: the `target` of this checkout, the daemon runs from it, and about 770 older worktrees, which need a list and a separate approval.
 - Budget raised by the lead from 20, 16 and 36 to 22, 18 and 40 (2026-12-22): G needed two reworks, and the user approved one more small job H that splits the slowest CI job.
 - The lead now waits for Runs, reviews and CI with background waiters instead of the 20-minute check, which stays as a fallback (user, 2026-12-22). Measured before: 12 finished Worker Runs waited about 12 minutes on average for the next step.
+- On 2026-12-23 (UTC), after the approval of the user, five more build folders went the same way, three old `target-b1` and the `target` of the two job H Runs. The user wants no more cache cleanups until the disk gets full, then all at once.
 - A, B, C, E, F and G act on this machine only after the daemon is rebuilt and restarted.
 - t771ac49e and tedcc7a1f stay open although their work is merged. New tests had to move out of files at the 400 KB limit of the privacy scan, so the Worker patches no longer match and both the merge evidence route and a plain close refuse. Nothing was forced. This goes into the stage 0 report.
 - Known UI gap, older than stage 0: the devices, mesh, notification, suggestion and skill lists in an open settings window do not redraw after an action. Close and reopen the window to see the result.
@@ -154,14 +156,14 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 ## Recent jobs
 
-## Stage 0 job H · s0-ci-split
+## Stage 0 job I · s0-ci-chrome-updater
 
-- f82c51f5 ci: test the hub crate in its own job
+- 4ff36ab5 ci: remove the Chrome updater before the macOS browser checks
 
-`polyclave-hub` has its own test job on macOS and Windows. The catch-all job excludes only the two packages with their own job, so new packages need no list. The test in main that pins the split checks the exact set of three commands with 17 mutations.
+After a test had closed Chrome, the updater that this Chrome started still held its output open and Playwright waited for it, up to 300 s. One macOS-only CI step removes `GoogleUpdater.app` from the Chrome of the runner. The browser checks are unchanged. The command never runs on a user's machine.
 
-### Merge review verdict — Claude, 2026-12-22
+### Merge review verdict — Claude, 2026-12-23 UTC
 
-APPROVE. Worker Claude Sonnet 5.6 medium: r335e4231, after r71db8e01 stopped on a missing path. Independent review AGY Gemini Helium high: re70c1313 APPROVE on f82c51f5, no findings. Host gate on f82c51f5: format, Clippy, 1546 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. The changed test fails with the old test code on the new workflow. Exact head f82c51f5 passed all eight jobs in [51206213603](https://github.com/DustNonStar/polyclave/actions/runs/51206213603) and [privacy 51206214172](https://github.com/DustNonStar/polyclave/actions/runs/51206214172). Merged by fast-forward.
+APPROVE. Worker Claude Sonnet 5.6 medium: re88d84e4. Independent review AGY Gemini Helium high: rb4c16471 APPROVE on 4ff36ab5, no findings. Host gate on 4ff36ab5: format, Clippy, 1546 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. The changed test fails with the old test code on the new workflow. Exact head 4ff36ab5 passed all eight jobs in [51215912736](https://github.com/DustNonStar/polyclave/actions/runs/51215912736) and [privacy 51215912808](https://github.com/DustNonStar/polyclave/actions/runs/51215912808). Merged by fast-forward.
 
-Measured in that run: the longest Rust test job took 491 s, before 499 to 774 s. The trial target of 8 minutes for the longest job is missed: the macOS UI and static job took 620 s, and 752 and 791 s in the two runs before. Single browser tests stall there for minutes and then pass, `turn-liveness` 320 s twice instead of 20 s and `qr-roundtrip` 181 s once instead of 55 s. The cause is not known yet.
+Measured in that run: 510 s for the whole run, longest job 505 s. The browser step took 249 s, before 294 to 700 s.
