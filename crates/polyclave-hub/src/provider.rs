@@ -4,7 +4,48 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{future::Future, pin::Pin};
 
-pub mod memory_brief;
+/// D16 briefs. The engine is `provider/memory_brief.rs`, compiled in
+/// `polyclave-adapters` so that the Worker MCP server runs the same code.
+pub mod memory_brief {
+    use crate::Result;
+    use polyclave_adapters::mcp::memory_brief as engine;
+    pub use polyclave_adapters::mcp::memory_brief::*;
+    use polyclave_store::Store;
+
+    impl From<BriefError> for crate::Error {
+        fn from(error: BriefError) -> Self {
+            match error {
+                BriefError::Policy => Self::Policy,
+                BriefError::Limit => Self::Limit,
+                BriefError::Refused(reason) => Self::Refused(reason),
+            }
+        }
+    }
+
+    /// Assemble the brief one role may read for one task.
+    pub fn build_role_memory_brief(
+        request: &BriefRequest,
+        snapshot: &MemorySnapshot,
+    ) -> Result<AssembledMemoryBrief> {
+        Ok(engine::build_role_memory_brief(request, snapshot)?)
+    }
+
+    /// Read the ledger and assemble the brief.
+    pub fn build_role_memory_brief_from_store(
+        store: &Store,
+        request: &BriefRequest,
+    ) -> Result<AssembledMemoryBrief> {
+        Ok(engine::build_role_memory_brief_from_store(store, request)?)
+    }
+
+    /// See [`engine::settle_adoption`].
+    pub fn settle_adoption(
+        records: &mut Vec<MemoryExposureRecord>,
+        evidence: &[AdoptionEvidence],
+    ) -> Result<()> {
+        Ok(engine::settle_adoption(records, evidence)?)
+    }
+}
 
 pub type ProviderFuture<'a> = Pin<Box<dyn Future<Output = Result<HubReply>> + Send + 'a>>;
 
@@ -84,6 +125,63 @@ pub struct HubReply {
     pub native_thread: Option<String>,
 }
 
+/// Marks the one item that carries a finished brief. Ledger rows have generated
+/// IDs, so a stored memory cannot take this one.
+const ASSEMBLED_BRIEF_ID: &str = "host:assembled-memory-brief";
+
+/// Read the ledger for one Hub turn and return its finished brief in the form
+/// the providers take memory. Selection happened here, with the store at hand;
+/// [`context_sections`] passes the text on unchanged.
+pub fn session_memory(
+    store: &polyclave_store::Store,
+    request: &memory_brief::BriefRequest,
+) -> Result<Vec<MemoryItemDto>> {
+    let brief = memory_brief::build_role_memory_brief_from_store(store, request)?;
+    Ok(vec![MemoryItemDto {
+        id: ASSEMBLED_BRIEF_ID.into(),
+        scope: polyclave_proto::MemoryScope::Project,
+        repo_cwd: Some(request.repo_cwd.clone()),
+        kind: MemoryKind::Constraint,
+        title: "Assembled memory brief".into(),
+        content: brief.text,
+        tags: vec![],
+        evidence: None,
+        status: MemoryStatus::Verified,
+        supersedes_id: None,
+        created_by: "host".into(),
+        source_run_id: None,
+        source_turn_id: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    }])
+}
+
+fn memory_section(memories: &[MemoryItemDto]) -> String {
+    use memory_brief::{build_role_memory_brief, BriefRequest, BriefRole, MemorySnapshot};
+    if let [item] = memories {
+        if item.id == ASSEMBLED_BRIEF_ID {
+            return item.content.clone();
+        }
+    }
+    if !memories.iter().any(|m| m.status == MemoryStatus::Verified) {
+        return "<project_memory_brief>\n</project_memory_brief>".into();
+    }
+    // Rows without a task: the same rules apply, and no target is known.
+    let repo = memories.iter().find_map(|m| m.repo_cwd.as_deref());
+    let request = BriefRequest::new(
+        BriefRole::Hub,
+        repo.unwrap_or("global"),
+        "session",
+        Default::default(),
+    );
+    build_role_memory_brief(&request, &MemorySnapshot::available(memories.to_vec())).map_or_else(
+        |_| {
+            "<project_memory_brief>\n- retrieval_unavailable: memory could not be assembled. Project conventions may exist.\n</project_memory_brief>".into()
+        },
+        |brief| brief.text,
+    )
+}
+
 /// The digest and wire representation must use the exact same normalized
 /// brief. Changes to ignored candidates or metadata do not invalidate it.
 pub(crate) fn context_sections(
@@ -91,34 +189,9 @@ pub(crate) fn context_sections(
     memories: &[MemoryItemDto],
     summary: &str,
 ) -> [String; 3] {
-    let mut candidates: Vec<_> = memories
-        .iter()
-        .filter(|m| m.status == MemoryStatus::Verified)
-        .collect();
-    fn rank(k: &MemoryKind) -> u8 {
-        match k {
-            MemoryKind::Constraint => 0,
-            MemoryKind::Decision => 1,
-            MemoryKind::Pitfall => 2,
-            MemoryKind::Progress => 3,
-            MemoryKind::Preference => 4,
-            _ => 5,
-        }
-    }
-    candidates.sort_by_key(|m| (rank(&m.kind), m.id.as_str()));
-    let mut brief = String::new();
-    for item in candidates {
-        let entry = format!("- {}: {}\n", item.title, item.content)
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        if brief.len() + entry.len() <= 1900 {
-            brief.push_str(&entry);
-        }
-    }
     [
         system.to_owned(),
-        format!("<project_memory_brief>\n{brief}</project_memory_brief>"),
+        memory_section(memories),
         summary.to_owned(),
     ]
 }

@@ -1201,3 +1201,36 @@ async fn live_list_and_direct_calls_recheck_caller_rights_and_revocation() {
     }
     assert_eq!(effect_counts(&store), before);
 }
+
+#[tokio::test]
+async fn worker_memory_brief_keeps_an_early_constraint_behind_newer_receipts() {
+    let (_dir, store, app) = fixture(None);
+    let rule = "Deferring must never cancel the task, except on project deletion.";
+    store
+        .write(move |db| {
+            let mut add = db.prepare(
+                "INSERT INTO memory_items(id,scope,repo_cwd,kind,title,content,tags_json,status,created_by,created_at,updated_at)
+                 VALUES(?1,'project','repo',?2,'Title',?3,'[]','verified','user',?4,?4)",
+            )?;
+            add.execute(["early", "constraint", rule, "2026-01-01"])?;
+            for n in 0..55 {
+                add.execute([
+                    format!("receipt-{n:02}").as_str(),
+                    "receipt",
+                    "A later receipt",
+                    &format!("2026-12-01T00:00:{n:02}"),
+                ])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for token in [WORKER, CONSULT] {
+        let (_, reply) = call(app.clone(), token, "memory_brief", json!({})).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(rule), "{text}");
+        assert!(!text.contains("A later receipt"), "{text}");
+    }
+    let (_, refused) = call(app, WORKER, "memory_brief", json!({"query":"x"})).await;
+    assert_eq!(refused["error"]["code"], -32602);
+}

@@ -23,7 +23,9 @@ use polyclave_hub::{
         ReviewerSpec, RunPrGateRequest, WorkerReviseExecutor,
     },
     provider::{
-        assemble, restore_api_history, ChatMessage, HubModelProvider, HubReply, HubRequest,
+        assemble,
+        memory_brief::{BriefRequest, BriefRole, TaskTargets},
+        restore_api_history, session_memory, ChatMessage, HubModelProvider, HubReply, HubRequest,
         ProviderEvent, ProviderFuture, Role,
     },
     repo_tools::RepoScope,
@@ -5619,13 +5621,7 @@ impl Hub {
         let (claim, role, kind, memory, hub_preset) = blocking(move || {
             let (role, _, kind) = store.hub_scope(&claim.session).map_err(|_| Error::Store)?;
             let grant = hub.checked_host_grant(&role)?;
-            let memory = store
-                .find_memory(MemoryFilter {
-                    repo: Some(&claim.repo),
-                    limit: Some(50),
-                    ..Default::default()
-                })
-                .map_err(|_| Error::Store)?;
+            let memory = session_memory(&store, &turn_brief_request(&claim, grant.role()))?;
             let hub_preset = if matches!(grant.role(), host_grants::HostRole::Hub) {
                 store
                     .get_role_presets()
@@ -5868,6 +5864,28 @@ impl Hub {
         Err(Error::Limit)
     }
 }
+/// What one Hub or Manager turn may read from memory. The turn's own messages
+/// say what it is about; its identity comes from the claimed session.
+fn turn_brief_request(claim: &HubTurn, role: host_grants::HostRole) -> BriefRequest {
+    let mut texts: Vec<_> = claim.inputs.iter().map(|m| m.text.as_str()).collect();
+    if texts.is_empty() {
+        texts.push(&claim.input.text);
+    }
+    let role = match role {
+        host_grants::HostRole::Hub => BriefRole::Hub,
+        host_grants::HostRole::Manager => BriefRole::Manager,
+    };
+    BriefRequest {
+        requester_id: Some(claim.session.clone()),
+        ..BriefRequest::new(
+            role,
+            &claim.repo,
+            &claim.session,
+            TaskTargets::from_text(&texts.join("\n")),
+        )
+    }
+}
+
 async fn forward_events(
     stream: broadcast::Sender<(String, StreamEvent)>,
     session: String,

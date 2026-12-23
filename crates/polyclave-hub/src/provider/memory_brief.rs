@@ -6,16 +6,30 @@
 //! is the ledger entry point; it never lets a failed or incomplete read look
 //! like "this project has no conventions".
 //!
+//! This file is compiled once, as `polyclave_adapters::mcp::memory_brief`,
+//! because the MCP server needs it and the Hub crate depends on that crate.
+//! `polyclave_hub::provider::memory_brief` re-exports it with the Hub's errors.
+//!
 //! [`AssembledMemoryBrief::text`] is what the model reads. Every other field is
 //! host-side accounting and must not be forwarded to a blind reviewer: even the
 //! reason an item was withheld says something about an earlier round.
 
-use crate::{Error, Result};
 use polyclave_proto::{MemoryItemDto, MemoryKind, MemoryScope, MemoryStatus};
 use polyclave_store::{MemoryFilter, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+#[derive(Debug, thiserror::Error)]
+pub enum BriefError {
+    #[error("the brief request has no repository or task")]
+    Policy,
+    #[error("the byte budget cannot hold the frame and its notices")]
+    Limit,
+    #[error("{0}")]
+    Refused(String),
+}
+type Result<T> = std::result::Result<T, BriefError>;
 
 /// Smallest accepted budget. It always holds the frame, every gap notice and
 /// the expansion list, so a tight budget can never hide that something is missing.
@@ -58,6 +72,57 @@ pub struct TaskTargets {
     pub symbols: Vec<String>,
     /// Goal words, error codes, versions.
     pub keywords: Vec<String>,
+}
+
+const MAX_TEXT_PATHS: usize = 6;
+const MAX_TEXT_KEYWORDS: usize = 16;
+
+impl TaskTargets {
+    /// Paths and words of a request or work order, in the order they appear.
+    /// Every term costs a ledger query, so their number is bounded.
+    pub fn from_text(text: &str) -> Self {
+        const COMMON: &[&str] = &[
+            "about", "after", "also", "before", "could", "does", "each", "from", "have", "into",
+            "must", "only", "please", "should", "that", "their", "then", "there", "these", "they",
+            "this", "those", "what", "when", "where", "which", "will", "with", "would", "your",
+        ];
+        fn push(list: &mut Vec<String>, term: &str, max: usize) {
+            if list.len() < max && !list.iter().any(|held| held == term) {
+                list.push(term.to_owned());
+            }
+        }
+        let mut targets = Self::default();
+        let part = |c: char| c.is_ascii_alphanumeric() || "_-./\\:".contains(c);
+        for raw in text.split(|c: char| c.is_ascii() && !part(c)) {
+            for run in raw.split(|c: char| !c.is_ascii()) {
+                let word = run
+                    .trim_end_matches(['.', ':', '-', '/', '\\'])
+                    .trim_start_matches([':', '-']);
+                if word.contains("://") {
+                    continue;
+                }
+                if word.contains(['/', '\\']) {
+                    if word.len() <= 256 && word.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                        push(&mut targets.paths, word, MAX_TEXT_PATHS);
+                    }
+                    continue;
+                }
+                let word = word.to_ascii_lowercase();
+                if (4..=64).contains(&word.len()) && !COMMON.contains(&word.as_str()) {
+                    push(&mut targets.keywords, &word, MAX_TEXT_KEYWORDS);
+                }
+            }
+            // Chinese has no word separators, so its runs become character pairs.
+            let chars: Vec<char> = raw.chars().collect();
+            for pair in chars.windows(2) {
+                if pair.iter().all(|c| !c.is_ascii() && c.is_alphabetic()) {
+                    let pair: String = pair.iter().collect();
+                    push(&mut targets.keywords, &pair, MAX_TEXT_KEYWORDS);
+                }
+            }
+        }
+        targets
+    }
 }
 
 /// One interface item of another repository that the host authorized by ID.
@@ -289,10 +354,10 @@ pub fn build_role_memory_brief(
     snapshot: &MemorySnapshot,
 ) -> Result<AssembledMemoryBrief> {
     if request.repo_cwd.trim().is_empty() || request.task_id.trim().is_empty() {
-        return Err(Error::Policy);
+        return Err(BriefError::Policy);
     }
     if request.byte_budget < MIN_BRIEF_BYTES {
-        return Err(Error::Limit);
+        return Err(BriefError::Limit);
     }
 
     let latest = latest_revisions(&snapshot.items);
@@ -1082,7 +1147,7 @@ pub fn settle_adoption(
         .collect();
     for e in evidence {
         if e.evidence_ref.trim().is_empty() || !delivered.iter().any(|r| proves(e, r)) {
-            return Err(Error::Refused(format!(
+            return Err(BriefError::Refused(format!(
                 "adoption of memory {} needs an evidence reference and a matching delivery",
                 e.memory_id
             )));

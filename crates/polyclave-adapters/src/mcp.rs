@@ -1,4 +1,8 @@
 mod grants;
+// The D16 engine lives with the Hub's provider code. The Hub crate depends on
+// this one, so it is compiled here and re-exported there.
+#[path = "../../polyclave-hub/src/provider/memory_brief.rs"]
+pub mod memory_brief;
 
 use axum::{
     body::{to_bytes, Body},
@@ -8,6 +12,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
+use memory_brief::{build_role_memory_brief_from_store, BriefRequest, BriefRole, TaskTargets};
 use polyclave_proto::MemoryKind;
 use polyclave_store::{now, CandidateMemory, Error, MemoryFilter, Store};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -504,8 +509,38 @@ impl Mcp {
                 }
                 Ok(tool_text(&safe_text(response, token, 16_384)?, false))
             }
-            "memory_brief" | "memory_search" => {
-                let items = query_memory(&self.store, name, &attempt.repo, args)?;
+            "memory_brief" => {
+                no_arguments(args)?;
+                // The role comes from the authenticated Run, never from the caller.
+                // Review grants do not offer this tool today; should one ever do,
+                // the blind-review allowlist already applies.
+                let role = if turn.review_only {
+                    BriefRole::Reviewer
+                } else {
+                    BriefRole::Worker
+                };
+                let work = self.store.read(|db| {
+                    Ok(db.query_row(
+                        "SELECT t.title||char(10)||r.instructions FROM runs r
+                         JOIN tickets t ON t.id=r.ticket_id WHERE r.id=?1",
+                        [&attempt.run],
+                        |r| r.get::<_, String>(0),
+                    )?)
+                })?;
+                let request = BriefRequest {
+                    // A review Run is based on the commit under review.
+                    candidate_sha: turn.review_only.then(|| attempt.base.clone()),
+                    baseline_sha: Some(attempt.base.clone()),
+                    ..brief_request(role, &attempt.repo, &attempt.run, &work)
+                };
+                let text = brief_text(&self.store, &request)?;
+                if self.auth(token)? != Some(turn) {
+                    return Err(CallError::Expired);
+                }
+                Ok(tool_text(&safe_text(text, token, MCP_BRIEF_BYTES)?, false))
+            }
+            "memory_search" => {
+                let items = search_memory(&self.store, &attempt.repo, args)?;
                 if self.auth(token)? != Some(turn) {
                     return Err(CallError::Expired);
                 }
@@ -555,26 +590,45 @@ impl Mcp {
     }
 }
 
-fn query_memory(
+const MCP_BRIEF_BYTES: usize = 6000;
+
+fn no_arguments(args: Value) -> std::result::Result<(), CallError> {
+    match decode::<Search>(args)?.query {
+        None => Ok(()),
+        Some(_) => Err(CallError::Invalid),
+    }
+}
+
+fn brief_request(role: BriefRole, repo: &str, task: &str, work: &str) -> BriefRequest {
+    BriefRequest {
+        byte_budget: MCP_BRIEF_BYTES,
+        ..BriefRequest::new(role, repo, task, TaskTargets::from_text(work))
+    }
+}
+
+/// Only the text leaves the host. The other fields say what was withheld.
+fn brief_text(store: &Store, request: &BriefRequest) -> std::result::Result<String, CallError> {
+    build_role_memory_brief_from_store(store, request)
+        .map(|brief| brief.text)
+        .map_err(|_| CallError::Invalid)
+}
+
+fn search_memory(
     store: &Store,
-    name: &str,
     repo: &str,
     args: Value,
 ) -> std::result::Result<Vec<polyclave_proto::MemoryItemDto>, CallError> {
     let Search { query } = decode(args)?;
-    if name == "memory_brief" && query.is_some() {
-        return Err(CallError::Invalid);
-    }
-    if name == "memory_search" && query.as_deref().is_none_or(|q| q.trim().is_empty()) {
+    if query.as_deref().is_none_or(|q| q.trim().is_empty()) {
         return Err(CallError::Invalid);
     }
     let memory = store.find_memory(MemoryFilter {
         repo: Some(repo),
         query: query.as_deref(),
-        limit: Some(if name == "memory_brief" { 12 } else { 20 }),
+        limit: Some(20),
         ..Default::default()
     })?;
-    let budget = if name == "memory_brief" { 6000 } else { 12_000 };
+    let budget = 12_000;
     let mut kept = Vec::new();
     let mut used = 2usize; // "[]"
     for mut item in memory {
@@ -614,18 +668,45 @@ fn query_memory(
     Ok(kept)
 }
 
+/// The Hub's and Managers' own memory tools. What they are working on is read
+/// from the ledger: the messages their running turns were claimed for.
+fn host_brief(store: &Store, repo: &str, args: Value) -> std::result::Result<String, CallError> {
+    no_arguments(args)?;
+    let work = store.read(|db| {
+        let mut query = db.prepare(
+            "SELECT m.text FROM messages m JOIN turns t ON t.id=m.turn_id
+             JOIN sessions s ON s.id=t.session_id
+             WHERE s.repo_cwd=?1 AND s.role IN ('hub','manager')
+               AND t.status='running' AND m.source!='agent' ORDER BY m.id",
+        )?;
+        let texts = query
+            .query_map([repo], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(texts.join("\n"))
+    })?;
+    brief_text(
+        store,
+        &brief_request(BriefRole::Hub, repo, "session", &work),
+    )
+}
+
 pub fn memory_tool_result(
     store: &Store,
     name: &str,
     repo: &str,
     args: Value,
 ) -> std::result::Result<Value, Error> {
-    let items = query_memory(store, name, repo, args).map_err(|e| match e {
+    let result = match name {
+        "memory_brief" => host_brief(store, repo, args).map(Value::String),
+        "memory_search" => search_memory(store, repo, args)
+            .and_then(|items| serde_json::to_value(items).map_err(|e| Error::from(e).into())),
+        _ => Err(CallError::Invalid),
+    };
+    result.map_err(|e| match e {
         CallError::Invalid => Error::Invalid("invalid memory tool arguments"),
         CallError::Expired | CallError::Conflict => Error::ConflictError,
         CallError::Storage => Error::Closed,
-    })?;
-    serde_json::to_value(items).map_err(Error::from)
+    })
 }
 
 fn active(db: &Connection, token: &str, host: &str) -> Result<Option<ActiveTurn>> {
@@ -1414,5 +1495,72 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, CallError::Invalid));
+    }
+
+    /// The review grant refuses `memory_brief` before this code runs, so the
+    /// handler is called directly. The turn is the one authentication returns.
+    #[test]
+    fn memory_brief_on_a_review_only_turn_applies_the_blind_allowlist() {
+        let (_dir, store, _app) = fixture();
+        store
+            .write(|db| {
+                let mut add = db.prepare(
+                    "INSERT INTO memory_items(id,scope,repo_cwd,kind,title,content,tags_json,evidence_json,status,created_by,source_run_id,created_at,updated_at)
+                     VALUES(?1,'project','repo','decision','Title',?2,?3,?4,'verified',?5,?6,'2026','2026')",
+                )?;
+                for (id, content, tag, evidence, by, run) in [
+                    ("rule", "Never delete rows", "[]", None, "user", None),
+                    ("claim", "claim-text", "[\"self_claim\"]", None, "user", None),
+                    ("own", "own-text", "[]", None, "codex", Some("run")),
+                    ("verdict", "verdict-text", "[\"review_verdict\"]", None, "user", None),
+                    ("score", "score-text", "[]", Some("{\"score\":9}"), "user", None),
+                    ("note", "note-text", "[\"private_note\"]", None, "user", None),
+                    ("mixed", "mixed-text. Verdict: APPROVE", "[]", None, "user", None),
+                ] {
+                    add.execute(params![id, content, tag, evidence, by, run])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mcp = Mcp::new(store.clone(), "host", Arc::new(DummyHost));
+        let brief = || {
+            let turn = mcp.auth(WORKER).unwrap().unwrap();
+            let grant = grants::checked_worker_grant(false, false, false).unwrap();
+            let reply = mcp
+                .call("memory_brief", json!({}), WORKER, turn, grant)
+                .unwrap();
+            reply["content"][0]["text"].as_str().unwrap().to_owned()
+        };
+        let hidden = [
+            "claim-text",
+            "own-text",
+            "verdict-text",
+            "score-text",
+            "mixed-text",
+        ];
+
+        let worker = brief();
+        for text in hidden {
+            assert!(worker.contains(text), "{text}: {worker}");
+        }
+        assert!(!worker.contains("note-text"), "{worker}");
+
+        store
+            .write(|db| {
+                db.execute("UPDATE runs SET review_only=1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let reviewer = brief();
+        assert!(reviewer.contains("role=\"reviewer\""), "{reviewer}");
+        assert!(reviewer.contains("Never delete rows"), "{reviewer}");
+        for text in hidden.iter().chain(&["note-text"]) {
+            assert!(!reviewer.contains(text), "{text}: {reviewer}");
+        }
+        // Withheld, without saying why: the reason would describe an earlier round.
+        assert!(reviewer.contains("- withheld:"), "{reviewer}");
+        for reason in ["self_claim", "prior_review", "private"] {
+            assert!(!reviewer.contains(reason), "{reason}: {reviewer}");
+        }
     }
 }

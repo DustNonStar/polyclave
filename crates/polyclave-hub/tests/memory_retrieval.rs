@@ -751,3 +751,54 @@ fn adoption_needs_evidence_and_silence_stays_unknown() {
         [Delivered, Unknown, VerifiedAdopted]
     );
 }
+
+// The live prompt path.
+
+#[test]
+fn session_prompt_marks_what_the_budget_left_out() {
+    use polyclave_hub::provider::{assemble, session_memory, ChatMessage, Role};
+    let (_dir, store) = open_store();
+    let filler = "Background detail about the queue and its history\n".repeat(80);
+    let mut items = vec![item(
+        "early",
+        MemoryKind::Constraint,
+        "Defer is not cancel",
+        &format!("{filler}Never cancel, except on project deletion.\n{filler}"),
+    )];
+    items.extend((0..55).map(|n| receipt(n, "old")));
+    insert(&store, items.clone());
+    let input = || ChatMessage::text(Role::User, "go");
+    let prompt = |memory: &[MemoryItemDto]| {
+        assemble("system", memory, "", &[], &Value::Null, input()).unwrap()[0]
+            .content
+            .clone()
+    };
+    let live = session_memory(&store, &request(BriefRole::Hub)).unwrap();
+    // Rows handed over directly follow the same rules as the ledger path.
+    for text in [prompt(&live), prompt(&items)] {
+        assert!(
+            text.contains("Never cancel, except on project deletion."),
+            "{text}"
+        );
+        assert!(text.contains("[summary; expand before acting]"), "{text}");
+        assert!(text.contains(" items): early"), "{text}");
+    }
+}
+
+#[test]
+fn task_targets_come_from_the_words_of_a_request() {
+    let targets = TaskTargets::from_text(
+        "Please fix src/db.rs, crates\\hub\\api.rs and presettings (see https://example.invalid/x). 修复设置 E0499",
+    );
+    assert_eq!(targets.paths, ["src/db.rs", "crates\\hub\\api.rs"]);
+    assert_eq!(
+        targets.keywords,
+        ["presettings", "修复", "复设", "设置", "e0499"]
+    );
+    let long = (0..500)
+        .map(|n| format!("word{n} dir/file{n} "))
+        .collect::<String>();
+    let bounded = TaskTargets::from_text(&long);
+    assert!(bounded.paths.len() + bounded.keywords.len() <= 24);
+    assert_eq!(TaskTargets::from_text(" \n/ :: "), TaskTargets::default());
+}
