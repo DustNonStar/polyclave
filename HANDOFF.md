@@ -126,31 +126,31 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-23 UTC)
 
-**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, and Job D (`s1-explicit-gate-kind`) are merged. Next: Job E (shared durable step record and host-side hosted JobBranch delivery/merge). [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
+**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, Job D (`s1-explicit-gate-kind`), and Job E (`s1-hosted-job-delivery`) are merged. The host can now publish, open PRs, verify CI, merge on GitHub, settle, close Tickets, and clean up local branches for hosted `JobBranch` gates after human approval. Next: rebuild/restart daemon (with user approval) or continue remaining Stage 1 work (Job F onwards). [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
 
 | Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 10 | 20 |
-| Review | 9 | 15 |
+| Worker | 13 | 20 |
+| Review | 10 | 15 |
 | Infrastructure faults | 0 | 4 |
-| All | 19 | 36 |
+| All | 23 | 36 |
 
-No Run is active, no job branch is open. The daemon and the installed command run build 2694c8e8 (not yet rebuilt for `7235deec`). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+No Run is active, no job branch is open. The daemon and the installed command still run build 2694c8e8 (rebuilding and restarting requires user approval). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
 
 ## Recent jobs
 
-## Stage 1 job D · s1-explicit-gate-kind
+## Stage 1 job E · s1-hosted-job-delivery
 
-- 00299c73 feat(gate): accept explicit gate kind at admission without changing defaults
-- 7235deec feat(gate): expose explicit gate kind on Hub tool and lead MCP open_pr_gate
+- fdf28d82 feat(delivery): publish and open PR for hosted job-branch gates
+- 9dd975c7 feat(delivery): allow approving and merging hosted job-branch gates through the host
 
-PR gate admission now accepts an explicit `kind` (`per_run` or `job_branch`) across HTTP `POST /api/pr-gates/{id}/run`, auto-gate `offer_pr_gate_for_done_locked`, Hub tool `run_pr_gate`, and lead MCP `open_pr_gate`. Contradictory requests and kind mismatches on resume are refused before any gate mutation, explicit `per_run` on a `lead/`-based Run publishes `polyclave/<run>` rather than the job branch, and omitting `kind` preserves every existing default for local and hosted projects.
+Hosted (`ScmPolicy != LocalOnly`) `JobBranch` gates now share the hosted publication path (`pr_gate/hosted_publish.rs`) with `PerRun` gates: after review and host checks pass, the host verifies the baseline, runs draft/privacy checks, pushes `lead/<job>` without force, opens/records the PR, publishes sanitized reviews (skipping already-linked reviews on restart), and stops at `awaiting_human_approval`. Human approval now merges the PR on GitHub (never auto-merging or arming `SingleAccount`, checking target-branch CI, exact head, reviews, host checks, and scope), checkpoints `Delivery::Hosted`, settles and closes the Ticket once (including GitHub squash merges), and deletes local `lead/<job>` (only if still at merged head) and local Run branches without touching the remote branch.
 
 ### Merge checklist — AGY Neon, 2026-12-23 UTC
 
-MERGED (fast-forward to `7235deec`). Ticket `t81979f06`, settled and closed.
-- Workers (`claude-opus-5-6` medium): D1 `r66bc3012` (9 min, 0 required findings, 0 rework), D2 `raa159306` (6 min, 0 required findings, 0 rework).
-- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `r368ce3e5` (3 min) -> **`VERDICT: APPROVE`** (0 blockers, 0 follow-ups). Confirmed no existing test weakened and all files under 400 KB.
-- Host gate on `7235deec`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1604 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 47 browser checks passed).
-- Native CI on `7235deec`: `check` [51263693297](https://github.com/DustNonStar/polyclave/actions/runs/51263693297) green in all 8 jobs (longest 498 s), `privacy-scan` [51263693313](https://github.com/DustNonStar/polyclave/actions/runs/51263693313) green (5 s).
-- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `f7d9a17b`.
+MERGED (fast-forward to `9dd975c7`). Tickets `ta0fdad95` (E1) and `t1931f082` (E2), both settled and closed (superseded E2 ticket `tda7155df` cancelled after `ra14a00ca` stopped on missing `allowed_paths` for `stage2.rs`, `hub.rs`, `branch_cleanup.rs`).
+- Workers (`claude-opus-5-6` medium): E1 `r04c552fa` (21 min, 0 required findings, 0 rework), E2 attempt 1 `ra14a00ca` (4 min, blocked on missing Ticket `allowed_paths`), E2 `rb6ea9c52` (20 min, 0 required findings, 0 rework).
+- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `r60eb0361` (5 min) -> **`VERDICT: APPROVE WITH NITS`** (0 blockers, 1 non-blocking nit: `prepare_pr_gate_run_with_resume` reads `effective_policy` from `existing_gate` before `resume_snapshot` when resuming by `resume_gate_id` on another Run/Ticket, failing closed). Confirmed all 3 updated pre-existing tests are named in commit bodies with no weakening and all files are under 400 KB.
+- Host gate on `9dd975c7`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1628 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 47 browser checks passed).
+- Native CI on `9dd975c7`: `check` [51273946606](https://github.com/DustNonStar/polyclave/actions/runs/51273946606) green in all 8 jobs, `privacy-scan` [51273946366](https://github.com/DustNonStar/polyclave/actions/runs/51273946366) green.
+- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `52020008`.
