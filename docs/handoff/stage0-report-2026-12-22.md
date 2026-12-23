@@ -2,7 +2,7 @@
 
 2026-12-23 UTC · nine jobs merged, `main` at 4ff36ab5 plus documents · [work list](../superpowers/plans/2026-12-22-stage0-trusted-baseline.md) · [job records](stage0-2026-12-22.md). Stage 1 has not started and waits for the user.
 
-The daemon of the owner's machine runs this code since 2026-12-23 01:26 UTC. No real vendor Run has used it yet.
+The daemon of the owner's machine runs this code since 2026-12-23 01:26 UTC. A trial with one real Worker and one real review Run followed (job J, baff1233): 1.1 GiB of build output went to the own folder of the Attempt, none to the worktree. The automatic removal after 24 hours is not seen yet.
 
 ## What changed
 
@@ -27,22 +27,22 @@ The daemon of the owner's machine runs this code since 2026-12-23 01:26 UTC. No 
 
 - Trial target of less than 15 minutes with three green runs in a row: met. A test group within 3 minutes: missed, the daemon and catch-all groups take 6 to 8.5 minutes.
 - Unreliable tests found and repaired: vendor timeouts in one-shot reviewer tests, the daemon start port on Windows (main 2 of 150 rounds failed, new helper 0 of 450), the fake mcode start, and Git's background maintenance in the reclaim tests (likely cause, not reproduced).
-- Bytes freed: 8 MiB per test in the real-path tests with fake CLIs. No real vendor Worker has run on the new build, so there is no real figure. Deleted by hand after approval: 76 old folders (162 to 356 GiB free), 27 folders (255 to 408 GiB free) and 5 folders.
+- Bytes freed: 8 MiB per test in the real-path tests with fake CLIs. No build folder of a real Worker is old enough yet, so there is no real figure. Deleted by hand after approval: 76 old folders (162 to 356 GiB free), 27 folders (255 to 408 GiB free) and 5 folders.
 
 ## Runs
 
 | Line | Started | Limit |
 |---|---:|---:|
-| Worker | 23 | 24 |
-| Review | 18 | 19 |
+| Worker | 24 | 24 |
+| Review | 19 | 19 |
 | Infrastructure faults | 0 | 3 |
-| All | 41 | 43 |
+| All | 43 | 43 |
 
 The first limits were 18, 12 and 30. Wasted: two Workers at a wrong effort, one Worker with a Ticket path missing and one review of the wrong commit, all faults of the lead. The independent review asked for changes on five of the nine jobs, B, C, D, F and G, on G twice.
 
 ## Not verified
 
-- Real vendor Runs, a real reboot and a real push provider with the new build. Windows only through CI.
+- Automatic removal after a real vendor Run, a real reboot and a real push provider with the new build. Windows only through CI.
 - Notices of B, F and G are in the attention list but send no push message. The page does not show the disk limit or failed maintenance and notifications.
 - Lists in an open settings window do not redraw after an action. Older than stage 0.
 
@@ -54,5 +54,5 @@ The first limits were 18, 12 and 30. Wasted: two Workers at a wrong effort, one 
 
 ## Decisions for the user
 
-1. Rebuild, sign and restart the daemon. Approved and done on 2026-12-23 UTC. A trial with one real Worker Run is still open.
+1. Rebuild, sign and restart the daemon. Approved and done on 2026-12-23 UTC. The trial Run is done, see above.
 2. Start stage 1, and with what. Confirmed as a candidate on 2026-12-22: wake the external lead by vendor capability, see [D37 §4.1](../superpowers/specs/v5/37-host-autonomous-scheduling.md), with a small Claude Code trial first.
