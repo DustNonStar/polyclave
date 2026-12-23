@@ -126,16 +126,16 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-23 UTC)
 
-**Stage 1 complete — awaiting user confirmation for daemon rebuild and Stage 2.** Under external lead AGY Neon (`external_hub`, epoch 4), all Stage 1 jobs (A, B, C, `s1-sweep-and-sandbox-test`, D, E, F, G, H, I, J, K, and L `s1-delivery-drill`) are merged, settled, and verified on both macOS and Windows native CI. Local Run concurrency cap is back at 3. No Run is active, no job branch is open. Next actions require user decision: (1) rebuild, sign, and restart `polyclaved` from `main` to pick up Jobs F–L; (2) authorize Stage 2 (`58-roadmap.md`). Note: `PerRun` remains intact until every D50 §10 deletion condition (including local default switch if desired and draining remaining fixture gates) is explicitly approved. Reminder: after `2026-12-24 01:29 UTC`, verify the build-cache sweep reclaims Run `ree9a4450`'s 1.1 GiB build dir. [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
+**Active — Stage 2 (`autonomous stage progression`).** Under external lead AGY Neon (`external_hub`, epoch 4), Stage 1 code deliverables (Jobs A–L) were accepted with two open carryover integration obligations confirmed by Astra's independent stage review: (1) live verification of 5 consecutive real development tickets delivered via `JobBranch` (Job L `ab058924` used seeded Worker/Reviewer ledger rows; live `polyclave.sqlite` currently has 0 `job_branch` gates); (2) production wiring of `verify_stage_combination()`, `requires_full_gate_on_combined_sha`, and `StructuredFailureReceipt` (addressed first in Stage 2 Job S2-A). The 11-doc stage-review & retrospective design update (`60035002`) and Stage 1 lessons retrospective (`22f5373f`) are committed and pushed. `polyclaved` was backed up, rebuilt, signed (`Identifier=dev.polyclave.polyclaved`), and restarted on build `22f5373f` (`local.polyclave.stage2.22f5373f`, PID `30910`, port `4310`), with `/api/settings/local-runs` (`max_concurrent_runs: 3`), `/api/projects/checks`, `get_control_mode` (`external_hub`, epoch 4), and `polyclaved wait` verified live. Reminder: after `2026-12-24 01:29 UTC`, verify the build-cache sweep reclaims Run `ree9a4450`'s 1.1 GiB build dir. [NEXT.md](NEXT.md) holds the active Stage 2 authorization; [stage 2 work list](docs/superpowers/plans/2026-12-23-stage2-autonomous-progression.md) holds the plan.
 
-| Stage 1 budget | Started | Trial limit |
+| Stage 2 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 30 | 40 |
-| Review | 23 | 25 |
+| Worker | 0 | 35 |
+| Review (task + stage) | 0 | 25 |
 | Infrastructure faults | 0 | 4 |
-| All | 53 | 69 |
+| All | 0 | 64 |
 
-No Run is active, no job branch is open. The daemon and installed command currently run build `9dd975c7` (`local.polyclave.stage1.9dd975c7`, port 4310; rebuilding/restarting requires user approval). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+Stage 1 final budget tally: Worker `30/40`, Review `23/25`, Infrastructure faults `0/4`, All `53/69`. No Run is active, no job branch is open. Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
 
 ## Recent jobs
 

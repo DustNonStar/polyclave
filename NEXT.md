@@ -1,24 +1,26 @@
-# Active · Stage 1 single-repository delivery · 2026-12-23 UTC
+# Active · Stage 2 autonomous stage progression · 2026-12-23 UTC
 
-The user accepted the [stage 0 report](docs/handoff/stage0-report-2026-12-22.md) and started stage 1 on 2026-12-22 (local date), beginning with the trial that wakes the external lead. **Only stage 1 is authorized.** Follow the [stage 1 work list](docs/superpowers/plans/2026-12-23-stage1-single-repo-delivery.md) and the [roadmap](docs/superpowers/plans/v5/58-roadmap.md). When stage 1 is finished, report and stop. Stage 2 needs the user's confirmation.
+The user accepted Stage 1's code deliverables with two carryover integration obligations (see below), approved the 11-doc stage-review/retrospective design update (`60035002`) and Stage 1 lessons retrospective (`22f5373f`), authorized rebuilding and restarting `polyclaved` (`22f5373f`, running as `local.polyclave.stage2.22f5373f`), and **authorized autonomous progression through Stage 2 completion**. Follow the [stage 2 work list](docs/superpowers/plans/2026-12-23-stage2-autonomous-progression.md) and the [roadmap](docs/superpowers/plans/v5/58-roadmap.md). When Stage 2 is finished, run the independent stage review (D28 §8), complete the Stage 2 retrospective (D15), generate the full Stage 2 report, and **stop** for user confirmation before Stage 3.
 
-**Paused since 2026-12-23** after job C, until the user starts the new lead. The external lead moves from Claude to AGY Neon (`gemini-4-neon-medium`). It starts with the [lead handover](docs/handoff/lead-handover-2026-12-23.md). No model holds a merge reviewer role any more: the Reviewer Run judges the code, and the lead merges with the checklist in the handover until the host can do it. Record: [HANDOFF.md](HANDOFF.md). Decisions: [D11](docs/superpowers/specs/v5/11-decisions.md).
+External lead: AGY Neon (`gemini-4-neon-medium`, `external_hub`, epoch 4). No model holds a merge reviewer role: the independent Reviewer Run judges each job, and the lead merges strictly per the [lead handover](docs/handoff/lead-handover-2026-12-23.md) checklist while migrating toward Polyclave's own host delivery (`JobBranch`) where ready. Record: [HANDOFF.md](HANDOFF.md). Decisions: [D11](docs/superpowers/specs/v5/11-decisions.md).
 
-## Models (user, 2026-12-22, on trial)
+## Stage 1 Carryover Obligations (remain open until live-verified)
 
-- Worker, two on trial: `codex` / `gpt-6.3-astra` and `claude` / `claude-opus-5-6`, both effort `medium`. Use Opus first, and Astra when the 5-hour Claude quota is used up (this switch is approved). Record per Run: result, rework, findings of the review, time.
-- Independent review, on trial: `agy` / `gemini-4-neon-medium`, effort `medium`, `review_only=true`. Every review also covers simplicity, see the [reviewer notes](docs/lessons/reviewer.md).
-- Before: Worker `claude` / `claude-sonnet-5-6` medium, review `agy` / `gemini-helium-high` high.
-- When a quota is exhausted, pause that role and tell the user. Never switch vendor, model or account without the user.
+1. **Five consecutive real development tickets delivered via `JobBranch` without manual merge**: Stage 1 Job L (`ab058924`) seeded Worker/Reviewer ledger rows and live `polyclave.sqlite` has 0 `job_branch` gates. Verify using real Stage 2 development tickets (no throwaway fake tasks).
+2. **Production wiring of `verify_stage_combination()`, `requires_full_gate_on_combined_sha`, and `StructuredFailureReceipt`**: Closed in Job S2-A.
+
+## Models (user, 2026-12-23)
+
+- **Hub / External Lead**: `agy` / `gemini-4-neon-medium`, effort `medium`.
+- **Worker**: `claude` / `claude-opus-5-6` (`medium`) first; switch automatically to `codex` / `gpt-6.3-astra` (`medium`) when Claude's 5-hour quota is exhausted, and switch back when reset.
+- **Independent Task Reviewer**: `agy` / `gemini-4-neon-medium`, effort `medium`, `review_only=true`. Every review also checks simplicity, production call-chain reachability, and real-vs-simulated evidence boundaries ([reviewer notes](docs/lessons/reviewer.md)).
+- **Independent Stage Reviewer (D28 §8)**: `codex` / `gpt-6.3-astra`, effort `medium`, fresh read-only session (heterogeneous relative to Hub; blind initial verdict before Hub summary).
+- Record per Run: model, actual consumption/duration, rework, review findings, and failure causes.
 
 ## Rules in force
 
-- Order: the work list. Small jobs that merge on their own.
-- Code is written by Polyclave Runs. Independent review, exact-head CI on macOS and Windows, privacy scan and merge gates stay unchanged.
-- The lead is woken by background waiters and decides ordinary rework, dispatch, CI reruns, small trial Runs and raises of the Run budget (user, 2026-12-22). It records each raise and its reason in HANDOFF.md.
-- Build caches stay until the disk is low, then one cleanup with the approval of the user. Other deletions need a separate approval too.
-- CI and test-time numbers are trial targets, never a reason to remove tests.
-- Do not build on parts that are about to be replaced. Reopen the design only for a major architecture problem.
-- Never use RunPod by any means.
-
-Previous work lists remain available with `git show 886b9c8:NEXT.md`. They carry no current authorization.
+- Order: the Stage 2 work list. Small jobs that merge on their own; local Run concurrency cap is `3`.
+- Code is written by Polyclave Runs. Independent review, exact-head CI on macOS and Windows, privacy scan, and merge gates stay unchanged.
+- End every stage with the fixed sequence: independent stage review (D28 §8) -> necessary rework -> stage retrospective & `docs/LESSONS.md` / `docs/lessons/` update (D15) -> final stage report -> **stop**.
+- Ordinary technical decisions, rework, CI reruns, and Run budget raises are handled by the lead and recorded in `HANDOFF.md`; direction changes, permission expansion, destructive actions, or out-of-budget work require user approval.
+- Never use RunPod by any means. Use GitHub MCP only for assigned work in `DustNonStar/polyclave`. Read only unless the role and job both authorize the specific write under `AGENTS.md`. No live writes in tests or probes.
