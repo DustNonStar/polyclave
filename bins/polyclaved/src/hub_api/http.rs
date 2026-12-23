@@ -9,7 +9,11 @@ use polyclave_hub::{
         notification_channel_kind_str, test_notification_channels, validate_notification_channel,
         validate_private_endpoint, HttpPrivateNotifier,
     },
-    pr_gate::{resume_all as pr_gate_resume_all, ReviewerSpec},
+    pr_gate::{
+        resume_all as pr_gate_resume_all, verify_and_record_stage_combination, ReviewerSpec,
+        StageCombinationError,
+    },
+    stage_delivery::{DeliveryTarget, StageTicketCandidate},
 };
 use polyclave_proto::{
     ClientKind, CouncilLevel, EvolutionStatus, MeshNodeStatus, NotificationChannelStatusDto,
@@ -345,7 +349,12 @@ pub fn router(hub: Hub) -> Router {
         )
         .route("/runs/{id}/events", axum::routing::get(run_events))
         .route("/pr-gates", axum::routing::get(pr_gates))
+        .route("/pr-gates/stage-combination", post(stage_combination))
         .route("/pr-gates/{id}", axum::routing::get(pr_gate))
+        .route(
+            "/pr-gates/{id}/failure-receipt",
+            axum::routing::get(pr_gate_failure_receipt),
+        )
         .route("/pr-gates/{id}/run", post(run_pr_gate))
         .route("/pr-gates/{id}/diff", axum::routing::get(pr_gate_diff))
         .route("/pr-gates/{id}/approve", post(approve_pr_gate))
@@ -668,7 +677,8 @@ fn project_checks_query(query: ProjectChecksQueryResult) -> Result<String, HttpE
 }
 
 /// Confirming a check lets the host run it, and suggesting reads a directory
-/// that need not be a registered project. Both need the project's owner.
+/// that need not be a registered project. A stage combination also reads such a
+/// directory, and can escalate a gate. All of them need the project's owner.
 fn require_project_owner(
     device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
 ) -> Result<(), HttpError> {
@@ -2349,6 +2359,89 @@ async fn approve_pr_gate(
 async fn pr_gate(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
     let gate = run_blocking(move || hub.store.pr_gate(&id).map_err(HttpError::from)).await?;
     Ok(Json(json!(gate)))
+}
+
+/// The latest recorded failure of a gate, or `null`.
+async fn pr_gate_failure_receipt(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
+    let receipt = run_blocking(move || {
+        hub.store
+            .pr_gate_failure_receipt(&id)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(receipt)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StageCombinationBody {
+    repo_cwd: String,
+    gate_id: Option<String>,
+    target: DeliveryTarget,
+    candidates: Vec<StageTicketCandidate>,
+}
+
+/// Verifies the combined commit of several candidates. It moves no ref. A 409
+/// for a refused combination carries the failure receipt as its body; every
+/// other error has the usual `code` and `message`.
+async fn stage_combination(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    body: Result<Json<StageCombinationBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, HttpError> {
+    require_project_owner(device)?;
+    let Json(body) = body.map_err(|_| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid stage combination request",
+        )
+    })?;
+    let repo_cwd = absolute_repo_cwd(&body.repo_cwd)?;
+    let (store, gate_id) = (hub.store.clone(), body.gate_id.clone());
+    let repo_dir = run_blocking(move || {
+        let repo_dir = polyclave_os::canonical_real_path(FsPath::new(&repo_cwd))
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| {
+                HttpError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "repo_cwd is not a directory",
+                )
+            })?;
+        // The gate layer reports a missing gate as a plain refusal.
+        if let Some(gate_id) = gate_id {
+            store.pr_gate(&gate_id)?;
+        }
+        Ok(repo_dir)
+    })
+    .await?;
+    let verified = verify_and_record_stage_combination(
+        &hub.store,
+        body.gate_id.as_deref(),
+        &repo_dir,
+        &body.target,
+        &body.candidates,
+    )
+    .await;
+    match verified {
+        Ok(result) => Ok(Json(result).into_response()),
+        Err(StageCombinationError::Refused(receipt)) => {
+            Ok((StatusCode::CONFLICT, Json(receipt)).into_response())
+        }
+        Err(StageCombinationError::Gate(err)) => Err(match err {
+            // The gate's own state, not an answer from GitHub.
+            Error::Http {
+                status: 409,
+                detail,
+            } => HttpError(StatusCode::CONFLICT, "conflict", detail),
+            Error::Store if hub.store.ensure_writable().is_err() => {
+                HttpError::from(polyclave_store::Error::WriterUnavailable)
+            }
+            other => map_hub_err(other),
+        }),
+    }
 }
 
 async fn branch_cleanup_reports(State(hub): State<Hub>) -> Reply {
