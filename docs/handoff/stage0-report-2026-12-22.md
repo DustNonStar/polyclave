@@ -2,7 +2,7 @@
 
 2026-12-23 UTC · nine jobs merged, `main` at 4ff36ab5 plus documents · [work list](../superpowers/plans/2026-12-22-stage0-trusted-baseline.md) · [job records](stage0-2026-12-22.md). Stage 1 has not started and waits for the user.
 
-**Nothing of jobs A, B, C, E, F and G acts on the owner's machine yet.** The running daemon is the build of 2026-12-20. It must be rebuilt, signed and restarted first.
+The daemon of the owner's machine runs this code since 2026-12-23 01:26 UTC. No real vendor Run has used it yet.
 
 ## What changed
 
@@ -54,5 +54,5 @@ The first limits were 18, 12 and 30. Wasted: two Workers at a wrong effort, one 
 
 ## Decisions for the user
 
-1. Rebuild, sign and restart the daemon, so that stage 0 takes effect.
+1. Rebuild, sign and restart the daemon. Approved and done on 2026-12-23 UTC. A trial with one real Worker Run is still open.
 2. Start stage 1, and with what. Confirmed as a candidate on 2026-12-22: wake the external lead by vendor capability, see [D37 §4.1](../superpowers/specs/v5/37-host-autonomous-scheduling.md), with a small Claude Code trial first.
