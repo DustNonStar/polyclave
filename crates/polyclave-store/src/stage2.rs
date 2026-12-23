@@ -2083,43 +2083,32 @@ impl Store {
         expected_head_sha: &str,
         detail: Option<&str>,
     ) -> Result<PrGateDto> {
-        let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
-        let detail = detail.map(str::to_owned);
-        self.write(move |db| {
-            let (status, armed, head) = gate_state(db, &gate_id)?;
-            if matches!(
-                status,
-                PrGateStatus::Escalated | PrGateStatus::Merged | PrGateStatus::Failed
-            ) {
-                return load_pr_gate(db, &gate_id);
-            }
-            if armed
-                || head != expected
-                || !matches!(
-                    status,
-                    PrGateStatus::Approved | PrGateStatus::AwaitingChecks
-                )
-            {
-                return Err(Error::ConflictError);
-            }
-            db.execute(
-                "UPDATE pr_gates SET status='awaiting_human_approval',status_detail=?2 WHERE id=?1",
-                rusqlite::params![gate_id, detail],
-            )?;
-            publish_pr_gate(db, &gate_id)
-        })
+        const FROM: &[PrGateStatus] = &[PrGateStatus::Approved, PrGateStatus::AwaitingChecks];
+        self.await_human_from(gate_id, expected_head_sha, detail, FROM)
     }
 
     /// The review pipeline's single hand-over to a person, for a path that can
     /// lead nowhere else. Unlike a stop between `approved` and
     /// [`Store::await_human_approval`], a stop around this write leaves either
     /// the review state or the waiting gate. A terminal gate is returned
-    /// unchanged.
+    /// unchanged. The pipeline comes from `reviewing`, or from
+    /// `awaiting_checks` when it resumes; any other status is a conflict.
     pub fn await_human_after_review(
         &self,
         gate_id: &str,
         expected_head_sha: &str,
         detail: Option<&str>,
+    ) -> Result<PrGateDto> {
+        const FROM: &[PrGateStatus] = &[PrGateStatus::Reviewing, PrGateStatus::AwaitingChecks];
+        self.await_human_from(gate_id, expected_head_sha, detail, FROM)
+    }
+
+    fn await_human_from(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        detail: Option<&str>,
+        from: &'static [PrGateStatus],
     ) -> Result<PrGateDto> {
         let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
         let detail = detail.map(str::to_owned);
@@ -2128,7 +2117,54 @@ impl Store {
             if terminal_gate(status) {
                 return load_pr_gate(db, &gate_id);
             }
-            if armed || head != expected {
+            if armed || head != expected || !from.contains(&status) {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "UPDATE pr_gates SET status='awaiting_human_approval',status_detail=?2 WHERE id=?1",
+                params![gate_id, detail],
+            )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    /// An earlier version wrote `approved` just before handing a local gate to
+    /// a person. No local approval leaves that status and every approval
+    /// receipt sets `approved_at`, so such a gate was interrupted there. It
+    /// only returns to the human decision; nothing is delivered. `Ok` means
+    /// that this write changed the gate, anything else is a conflict.
+    pub fn recover_interrupted_hand_over(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        detail: &str,
+    ) -> Result<PrGateDto> {
+        let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
+        let detail = detail.to_owned();
+        self.write(move |db| {
+            let gate = load_pr_gate(db, &gate_id)?;
+            let mut reviews = gate
+                .reviews
+                .iter()
+                .filter(|r| r.reviewed_sha == expected)
+                .peekable();
+            if gate.status != PrGateStatus::Approved
+                || gate.head_sha != expected
+                || gate.scm_policy != Some(polyclave_proto::ScmPolicy::LocalOnly)
+                || gate.approved_at.is_some()
+                || gate.merged_sha.is_some()
+                || gate.pr_number.is_some()
+                || gate.auto_merge_armed
+                || !gate.scope_violations.is_empty()
+                // The reviewers must still have approved this exact commit.
+                || reviews.peek().is_none()
+                || reviews.any(|r| r.verdict != ReviewVerdict::Approve)
+                // A check that is still running also counts as not passed.
+                || gate
+                    .host_checks
+                    .iter()
+                    .any(|c| c.checked_sha == expected && !c.passed)
+            {
                 return Err(Error::ConflictError);
             }
             db.execute(
@@ -2345,10 +2381,7 @@ impl Store {
             if local && (auto || gate.pr_number.is_some()) {
                 return Err(Error::ConflictError);
             }
-            let journal = match &effect {
-                ApprovalEffect::Publish(progress) => Some((**progress).clone()),
-                _ => None,
-            };
+            let mut journal = None;
             let is_local_job_merge = matches!(effect, ApprovalEffect::Merge { .. });
             let (status, action, detail, merged_sha) = match effect {
                 ApprovalEffect::Remote if !local && gate.kind == PrGateKind::PerRun => {
@@ -2361,12 +2394,15 @@ impl Store {
                         (PrGateStatus::Approved, "approve", None, None)
                     }
                 }
-                ApprovalEffect::Publish(_) if local && gate.kind == PrGateKind::PerRun => (
-                    PrGateStatus::Merged,
-                    "result_published",
-                    Some(format!("Published polyclave/{} at {expected}; not integrated", gate.run_id)),
-                    None,
-                ),
+                ApprovalEffect::Publish(progress) if local && gate.kind == PrGateKind::PerRun => {
+                    journal = Some(progress);
+                    (
+                        PrGateStatus::Merged,
+                        "result_published",
+                        Some(format!("Published polyclave/{} at {expected}; not integrated", gate.run_id)),
+                        None,
+                    )
+                }
                 ApprovalEffect::Merge { sha, detail }
                     if local && gate.kind == PrGateKind::JobBranch && sha == expected =>
                 {
@@ -2433,7 +2469,8 @@ impl Store {
                          COALESCE(approval_history_json,'[]'),'$[#]',json(?6)),
                      settlement_json=COALESCE(?9, settlement_json)
                  WHERE id=?1 AND (approval_history_json IS NULL OR json_type(approval_history_json)='array')
-                   AND (?7=0 OR remote_intent IS NULL)",
+                   AND (?7=0 OR remote_intent IS NULL)
+                   AND (?9 IS NULL OR merger_anomaly IS NULL)",
                 params![id, enum_value(status)?, detail, at, merged_sha, serde_json::to_string(&receipt)?, local, result_published_sha, journal],
             )?;
             if changed != 1 {

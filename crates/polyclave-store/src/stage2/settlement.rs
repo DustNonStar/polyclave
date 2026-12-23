@@ -195,7 +195,6 @@ impl Store {
             if current.status != snapshot.status
                 || current.status == PrGateStatus::Merged
                 || current.status == PrGateStatus::Failed
-                || matches!(progress.delivery, Delivery::LocalJob { .. })
                 || progress.next != SettlementStep::Ticket
                 || journal(db, &snapshot.id)?.is_some()
             {

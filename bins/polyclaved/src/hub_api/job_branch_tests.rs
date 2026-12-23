@@ -7963,3 +7963,37 @@ async fn interrupted_local_merge_requires_fresh_matching_approval() {
     );
     hub.close().await;
 }
+
+#[tokio::test]
+async fn startup_hand_over_of_a_job_gate_respects_its_current_state() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (_, id, _) = settlement_fixture(dir.path(), &hub).await;
+    let gate = hub.store.pr_gate(&id).unwrap();
+    let run = hub.runs.get(&gate.run_id).unwrap();
+    let key = Hub::job_gate_key(&run.repo_cwd, "lead/restart");
+    super::local_landing::hand_over_respects_current_state(&hub, &id, &key).await;
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn repeated_approval_reports_a_store_failure_as_it_is() {
+    use super::local_landing::approve;
+
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, id, head) = settlement_fixture(dir.path(), &hub).await;
+    settlement_sql(
+        &hub,
+        "CREATE TRIGGER gap BEFORE UPDATE OF status ON pr_gates
+        WHEN NEW.status='merged' BEGIN SELECT RAISE(ABORT, 'git-before-db'); END;",
+    );
+    // Both branches are delivered, only the record is missing. That is no
+    // reason to try the merge again.
+    let first = approve(&hub, &id, &head).await;
+    assert!(first.is_server_error(), "{first}");
+    assert_eq!(git_cmd(&repo, &["rev-parse", "main"]), head);
+    assert_eq!(approve(&hub, &id, &head).await, first);
+    settlement_sql(&hub, "DROP TRIGGER gap");
+    assert_eq!(approve(&hub, &id, &head).await, StatusCode::OK);
+    assert_eq!(settlement_counts(&hub), ("done".into(), 1, 1, 1));
+    hub.close().await;
+}

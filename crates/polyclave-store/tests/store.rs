@@ -3135,6 +3135,61 @@ fn awaiting_checks_approval_is_exact_and_fallback_keeps_detail() {
     );
 }
 
+#[test]
+fn hand_over_after_review_starts_only_from_the_review_pipeline() {
+    use polyclave_proto::PrGateStatus::*;
+    let (_dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(polyclave_store::NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    for from in [
+        Pending,
+        ScopeViolation,
+        ReviseRequested,
+        AwaitingHumanApproval,
+        AwaitingMerger,
+        Approved,
+        Paused,
+    ] {
+        let before = store.set_pr_gate_status(&gate.id, from).unwrap();
+        assert!(
+            matches!(
+                store.await_human_after_review(&gate.id, "head", Some("detail")),
+                Err(polyclave_store::Error::ConflictError)
+            ),
+            "{from:?}"
+        );
+        assert_eq!(store.pr_gate(&gate.id).unwrap(), before, "{from:?}");
+    }
+    for from in [Reviewing, AwaitingChecks] {
+        store.set_pr_gate_status(&gate.id, from).unwrap();
+        assert!(store
+            .await_human_after_review(&gate.id, "other", None)
+            .is_err());
+        let waiting = store
+            .await_human_after_review(&gate.id, "head", Some("detail"))
+            .unwrap();
+        assert_eq!(waiting.status, AwaitingHumanApproval, "{from:?}");
+        assert_eq!(waiting.status_detail.as_deref(), Some("detail"));
+    }
+    store.set_pr_gate_status(&gate.id, Escalated).unwrap();
+    assert_eq!(
+        store
+            .await_human_after_review(&gate.id, "head", None)
+            .unwrap()
+            .status,
+        Escalated,
+        "a terminal gate is returned unchanged"
+    );
+}
+
 fn is_iso_utc_millis(ts: &str) -> bool {
     let b = ts.as_bytes();
     b.len() == 24

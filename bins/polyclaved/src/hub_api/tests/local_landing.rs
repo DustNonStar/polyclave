@@ -333,3 +333,119 @@ async fn published_gate_without_a_journal_is_never_settled_by_itself() {
     );
     landing.hub.close().await;
 }
+
+/// Recovery waits for the lock under which a gate of that kind is started, then
+/// decides on what it finds there. `gate` waits for the human.
+pub(super) async fn hand_over_respects_current_state(hub: &Hub, gate: &str, key: &str) {
+    let status = || hub.store.pr_gate(gate).unwrap().status;
+    let notices = || {
+        let messages = hub.store.hub_messages("hub").unwrap();
+        messages
+            .iter()
+            .filter(|m| m.text.contains("review finished before an interruption"))
+            .count()
+    };
+    // The earlier version stopped before the notice, which is sent only once.
+    sql(hub, "DELETE FROM hub_input_requests; DELETE FROM messages");
+    hub.store
+        .set_pr_gate_status(gate, PrGateStatus::Approved)
+        .unwrap();
+
+    // Another owner still runs the gate.
+    let running = tokio::spawn(std::future::pending());
+    hub.lifecycle
+        .pr_gate_tasks
+        .lock()
+        .await
+        .insert(gate.to_owned(), running);
+    hub.recover_job_branch_gates().await;
+    assert_eq!((status(), notices()), (PrGateStatus::Approved, 0));
+    let running = hub.lifecycle.pr_gate_tasks.lock().await.remove(gate);
+    running.unwrap().abort();
+
+    // The gate settles while recovery waits with its older snapshot.
+    let lock = hub.lifecycle.gate_lock(key);
+    let guard = lock.lock().await;
+    let mut recover = std::pin::pin!(hub.recover_job_branch_gates());
+    tokio::select! {
+        biased;
+        _ = &mut recover => panic!("recovery did not wait"),
+        _ = std::future::ready(()) => {}
+    }
+    hub.store
+        .set_pr_gate_status(gate, PrGateStatus::Escalated)
+        .unwrap();
+    drop(guard);
+    recover.await;
+    assert_eq!((status(), notices()), (PrGateStatus::Escalated, 0));
+}
+
+#[tokio::test]
+async fn startup_hand_over_of_a_result_gate_respects_its_current_state() {
+    let landing = reviewed(None).await;
+    hand_over_respects_current_state(&landing.hub, &landing.gate, &landing.run).await;
+    landing.hub.close().await;
+}
+
+#[tokio::test]
+async fn startup_refuses_a_hand_over_with_open_scope_or_checks() {
+    let landing = reviewed(None).await;
+    let (hub, gate, head) = (&landing.hub, &landing.gate, &landing.head);
+    let check = |sha: &str, passed: bool| polyclave_store::NewPrGateCheck {
+        checked_sha: sha.to_owned(),
+        command: "check".into(),
+        exit_status: i32::from(!passed),
+        output: String::new(),
+        passed,
+        skipped: false,
+    };
+    let record = |sha: &str, passed| {
+        hub.store
+            .record_pr_gate_check(gate, check(sha, passed))
+            .unwrap();
+    };
+    let recovered = || async {
+        hub.recover_job_branch_gates().await;
+        hub.store.pr_gate(gate).unwrap().status
+    };
+    let approved = PrGateStatus::Approved;
+    hub.store.set_pr_gate_status(gate, approved).unwrap();
+
+    sql(
+        hub,
+        "UPDATE pr_gates SET scope_violations_json='[\"outside\"]'",
+    );
+    assert_eq!(recovered().await, approved, "scope");
+    sql(hub, "UPDATE pr_gates SET scope_violations_json='[]'");
+    hub.store.begin_pr_gate_check(gate, head, "check").unwrap();
+    assert_eq!(recovered().await, approved, "unfinished");
+    record(head, false);
+    assert_eq!(recovered().await, approved, "failed");
+
+    // A failure of another commit says nothing about this one.
+    record("another", false);
+    record(head, true);
+    assert_eq!(recovered().await, PrGateStatus::AwaitingHumanApproval);
+    landing.hub.close().await;
+}
+
+#[tokio::test]
+async fn a_held_gate_records_no_local_publication() {
+    let landing = reviewed(None).await;
+    let (gate, head) = (landing.gate.clone(), landing.head.clone());
+    sql(&landing.hub, "UPDATE pr_gates SET merger_anomaly='held'");
+    let answer = approve(&landing.hub, &gate, &head).await;
+    assert_eq!(
+        facts(&landing.hub, &gate),
+        (
+            "awaiting_human_approval".into(),
+            0,
+            None,
+            "active".into(),
+            0,
+            0
+        )
+    );
+    assert_eq!(answer, StatusCode::CONFLICT);
+    landing.hub.close().await;
+}
