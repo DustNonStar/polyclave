@@ -116,12 +116,14 @@ Paths: `crates/polyclave-core/`, `crates/polyclave-store/`, `crates/polyclave-pr
 After job G, one Run, commit `ci: test the hub crate in its own job`. Approved by the user on 2026-12-22.
 
 - "Rust tests, all but polyclaved" took 499 to 687 s on Windows. The `polyclave-hub` library tests alone took 216 s of 687 s.
-- Move `polyclave-hub` into its own job on both systems. The three Rust test jobs together must run exactly what `cargo test --locked --workspace` runs: the catch-all job excludes only the two packages that have their own job, so new packages need no list. A misspelled or renamed package must fail and not match nothing.
+- Move `polyclave-hub` into its own job on both systems. The three Rust test jobs together must run exactly what `cargo test --locked --workspace` runs: the catch-all job excludes only the two packages that have their own job, so new packages need no list. A misspelled or renamed package must fail and not match nothing. The job that names it with `-p` does that already.
 - Keep the job id `check`, the cache rules, the timeouts and every other job. The new job builds the UI only if the package needs it.
 - Trial target: the longest job below 8 minutes in a normal run. Report the measured times, also if they miss it.
 - Known and not part of this job: the macOS browser checks usually take 4 to 8 minutes and once took 11.
 
-Paths: `.github/workflows/check.yml`.
+- `ci_aligned_host_checks_match_github_workflows` in main pins the exact pair of test commands. Extend the pair to the exact set of three and repeat every mutation for the new half. It must stay as strict as today.
+
+Paths: `.github/workflows/check.yml`, `crates/polyclave-hub/src/pr_gate/tests/workflow_checks.rs`.
 
 ## Historical caches
 
