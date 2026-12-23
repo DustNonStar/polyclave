@@ -161,6 +161,12 @@ async fn live_worker_mcp_memory_brief_keeps_an_early_constraint() {
     fix.hub
         .store
         .write(move |db| {
+            // A worker session owns one Run, and the shared fixture's Run has `worker-1`.
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('worker-run','worker-run','worker',?1,'api','m1','now')",
+                [&repo],
+            )?;
             db.execute(
                 "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,
                    status,created_at,updated_at)
@@ -171,17 +177,23 @@ async fn live_worker_mcp_memory_brief_keeps_an_early_constraint() {
                 "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,
                    repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,
                    current_attempt,created_at,updated_at)
-                 VALUES('run','t','hub','worker-1','r',?1,'codex','Change src/db.rs','mirror',
+                 VALUES('run','t','hub','worker-run','r',?1,'codex','Change src/db.rs','mirror',
                    'main','base','running',1,'now','now')",
                 [&repo],
             )?;
-            db.execute_batch(
-                "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at)
-                   VALUES(1,'run',1,'agent/run/a1','worktree','running','now');
-                 INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,
+            // The shared fixture already owns an attempt, so take the id SQLite gives.
+            db.execute(
+                "INSERT INTO attempts(run_id,attempt_no,branch,worktree_path,status,created_at)
+                 VALUES('run',1,'agent/run/a1','worktree','running','now')",
+                [],
+            )?;
+            let attempt_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,
                    host_instance_id,boot_epoch,mcp_token,started_at)
-                   VALUES('worker-1','run',1,'start','running','authorized','fixture-host',
-                     'boot','worker-token','now');",
+                 VALUES('worker-run','run',?1,'start','running','authorized','fixture-host',
+                   'boot','worker-token','now')",
+                [attempt_id],
             )?;
             Ok(())
         })
