@@ -1,4 +1,5 @@
-//! An explicit gate kind at admission, through `POST /api/pr-gates/{id}/run`.
+//! An explicit gate kind at admission, through `POST /api/pr-gates/{id}/run`
+//! and the Hub tool `run_pr_gate`.
 use super::*;
 use polyclave_proto::{PrGateDto, PrGateKind, PrGateStatus, ScmPolicy};
 
@@ -223,4 +224,107 @@ async fn omitted_explicit_kind_keeps_the_inferred_default() {
             f.hub.close().await;
         }
     }
+}
+
+/// Calls `run_pr_gate` as the Hub session that owns the Run.
+async fn call_gate_tool(f: &Fixture, run: &str, mut args: Value) -> Result<Value, Error> {
+    let repo = f.hub.runs.get(run).unwrap().repo_cwd;
+    let scope = ToolScope::new(0, "hub", "hub", &repo);
+    args["run_id"] = json!(run);
+    f.hub.call_tool(&scope, "run_pr_gate", args).await
+}
+
+#[test]
+fn explicit_kind_is_in_the_run_pr_gate_tool_schema() {
+    let tools = tool_list(true);
+    let gate = tools.iter().find(|t| t["name"] == "run_pr_gate").unwrap();
+    assert_eq!(
+        gate["inputSchema"]["properties"]["kind"],
+        json!({"type": "string", "enum": ["per_run", "job_branch"]})
+    );
+    assert_eq!(gate["inputSchema"]["required"], json!(["run_id"]));
+}
+
+#[tokio::test]
+async fn explicit_kind_is_forwarded_by_the_run_pr_gate_tool() {
+    for (from_main, args, kind) in [
+        (false, json!({"kind": "per_run"}), PrGateKind::PerRun),
+        (false, json!({"kind": "job_branch"}), PrGateKind::JobBranch),
+        (
+            true,
+            json!({"kind": "job_branch", "job_branch": JOB}),
+            PrGateKind::JobBranch,
+        ),
+        // Omitted: the inferred defaults.
+        (false, json!({}), PrGateKind::JobBranch),
+        (true, json!({}), PrGateKind::PerRun),
+    ] {
+        let f = fixture(ScmPolicy::LocalOnly).await;
+        let run = if from_main { &f.main_run } else { &f.lead_run };
+        let reply = call_gate_tool(&f, run, args.clone()).await.unwrap();
+        let id = reply["id"].as_str().unwrap();
+        f.hub.wait_pr_gate(id).await;
+        let gate = f.hub.store.pr_gate(id).unwrap();
+        assert_eq!(reply["kind"], json!(kind), "{args}");
+        if kind == PrGateKind::JobBranch {
+            assert_job_gate(&gate, &f);
+        } else {
+            assert_eq!(gate.kind, PrGateKind::PerRun, "{args}");
+            assert_eq!(gate.job_branch, None);
+            assert_eq!(gate.branch, format!("polyclave/{run}"));
+        }
+        f.hub.close().await;
+    }
+}
+
+#[tokio::test]
+async fn explicit_kind_invalid_or_contradictory_is_refused_by_the_run_pr_gate_tool() {
+    let f = fixture(ScmPolicy::LocalOnly).await;
+    for kind in [
+        json!("bogus"),
+        json!("PerRun"),
+        json!(""),
+        json!(1),
+        json!(["per_run"]),
+    ] {
+        let result = call_gate_tool(&f, &f.lead_run, json!({"kind": kind})).await;
+        assert!(matches!(result, Err(Error::Policy)), "{kind}: {result:?}");
+    }
+    let per_run = "kind per_run cannot carry";
+    for (run, args, reason) in [
+        (
+            &f.lead_run,
+            json!({"kind": "per_run", "job_branch": JOB}),
+            per_run,
+        ),
+        (
+            &f.lead_run,
+            json!({"kind": "per_run", "branch": JOB}),
+            per_run,
+        ),
+        (
+            &f.main_run,
+            json!({"kind": "job_branch"}),
+            "job branch must start with lead/",
+        ),
+    ] {
+        let err = call_gate_tool(&f, run, args.clone()).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Refused(m) if m.contains(reason)),
+            "{args}: {err}"
+        );
+    }
+    assert!(f.hub.store.list_pr_gates().unwrap().is_empty());
+
+    // An existing gate of the other kind stays as it was.
+    let job = admitted(&f.hub, &f.lead_run, json!({"kind": "job_branch"})).await;
+    let before = f.hub.store.list_pr_gates().unwrap();
+    let args = json!({"kind": "per_run", "resume_gate_id": job.id});
+    let err = call_gate_tool(&f, &f.lead_run, args).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Refused(m) if m.contains("kind does not match the existing PR gate")),
+        "{err}"
+    );
+    assert_eq!(f.hub.store.list_pr_gates().unwrap(), before);
+    f.hub.close().await;
 }

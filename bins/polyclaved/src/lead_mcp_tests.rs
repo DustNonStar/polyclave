@@ -2169,6 +2169,100 @@ fn open_pr_gate_forwards_job_branch_fields_and_rejects_invalid_types() {
 }
 
 #[test]
+fn open_pr_gate_schema_exposes_kind() {
+    let tools = crate::lead_mcp_tools::lead_tool_list();
+    let arr = tools.as_array().unwrap();
+    let open = arr.iter().find(|t| t["name"] == "open_pr_gate").unwrap();
+    assert_eq!(
+        open["inputSchema"]["properties"]["kind"],
+        json!({"type": "string", "enum": ["per_run", "job_branch"]})
+    );
+    assert_eq!(open["inputSchema"]["required"], json!(["run_id"]));
+}
+
+fn open_pr_gate_reply(cfg: &LeadMcpConfig, arguments: Value) -> Value {
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"open_pr_gate","arguments":arguments}});
+    run_rpc(cfg, &[request]).remove(0)
+}
+
+/// No daemon runs here, so a request that got past validation would end in a
+/// connection error instead of the expected message.
+#[test]
+fn open_pr_gate_rejects_an_invalid_kind_before_any_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(crate::local_auth_path(tmp.path()), "lead-tok\n").unwrap();
+    let cfg = LeadMcpConfig {
+        port: 1,
+        state_dir: tmp.path().to_path_buf(),
+    };
+    let unknown = "kind must be one of: per_run, job_branch";
+    let not_text = "kind must be a non-empty string";
+    for (kind, reason) in [
+        (json!("bogus"), unknown),
+        (json!("PerRun"), unknown),
+        (json!(" per_run"), unknown),
+        (json!(""), not_text),
+        (json!(" "), not_text),
+        (json!(null), not_text),
+        (json!(1), not_text),
+        (json!(true), not_text),
+        (json!(["per_run"]), not_text),
+        (json!({"per_run": null}), not_text),
+    ] {
+        let reply = open_pr_gate_reply(&cfg, json!({"run_id": "r1", "kind": kind}));
+        assert_eq!(reply["result"]["isError"], true, "{kind}: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(reason), "{kind}: {text}");
+    }
+}
+
+#[test]
+fn open_pr_gate_forwards_kind_in_the_post_body() {
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let calls = seen.clone();
+    let hold_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (port, handle) = spawn_mock_daemon(hold_release, move |method, path, _auth, body| {
+        let parsed = serde_json::from_str(body).unwrap_or(Value::Null);
+        calls
+            .lock()
+            .unwrap()
+            .push((format!("{method} {path}"), parsed));
+        (200, json!({ "id": "g1", "status": "pending" }).to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(crate::local_auth_path(tmp.path()), "lead-tok\n").unwrap();
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: tmp.path().to_path_buf(),
+    };
+    // Omitted stays omitted, so the daemon keeps its own default.
+    for body in [
+        json!({"kind": "per_run"}),
+        json!({"kind": "job_branch", "job_branch": "lead/x"}),
+        json!({}),
+    ] {
+        let mut arguments = body.clone();
+        arguments["run_id"] = json!("r1");
+        let reply = open_pr_gate_reply(&cfg, arguments);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let calls = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(calls, [("POST /api/pr-gates/r1/run".to_owned(), body)]);
+    }
+
+    let _ = http_json_call(
+        port,
+        "POST",
+        "/__shutdown",
+        "lead-tok",
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
+}
+
+#[test]
 fn cancel_run_and_control_mode_schemas_are_strict() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = LeadMcpConfig {

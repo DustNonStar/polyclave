@@ -25,6 +25,7 @@ const ALLOWED_REVIEW_MODES: &[&str] = &[
     "token_saver_blind",
     "milestone_cross_review",
 ];
+const ALLOWED_GATE_KINDS: &[&str] = &["per_run", "job_branch"];
 const ALLOWED_CONTROL_MODES: &[&str] = &["internal_hub", "external_hub"];
 
 pub(crate) fn lead_tool_list() -> Value {
@@ -267,6 +268,7 @@ pub(crate) fn lead_tool_list() -> Value {
                     "run_id": { "type": "string" },
                     "hub_session_id": { "type": "string" },
                     "repo_slug": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["per_run", "job_branch"] },
                     "branch": { "type": "string" },
                     "job_branch": { "type": "string" },
                     "work_list": { "type": "string" },
@@ -961,6 +963,7 @@ fn tool_open_pr_gate(
             "run_id"
                 | "hub_session_id"
                 | "repo_slug"
+                | "kind"
                 | "branch"
                 | "job_branch"
                 | "work_list"
@@ -977,6 +980,9 @@ fn tool_open_pr_gate(
     }
     if let Some(slug) = optional_non_empty_str(args, "repo_slug")? {
         body.insert("repo_slug".to_owned(), json!(slug));
+    }
+    if let Some(kind) = optional_enum(args, "kind", ALLOWED_GATE_KINDS)? {
+        body.insert("kind".to_owned(), json!(kind));
     }
     if let Some(branch) = optional_non_empty_str(args, "branch")? {
         body.insert("branch".to_owned(), json!(branch));
