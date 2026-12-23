@@ -126,31 +126,31 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-23 UTC)
 
-**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C and the small fix `s1-sweep-and-sandbox-test` are merged. Next: Job D onwards (explicit gate kind at admission and host-side GitHub job-branch delivery). [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
+**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, and Job D (`s1-explicit-gate-kind`) are merged. Next: Job E (shared durable step record and host-side hosted JobBranch delivery/merge). [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
 
 | Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 8 | 20 |
-| Review | 8 | 15 |
+| Worker | 10 | 20 |
+| Review | 9 | 15 |
 | Infrastructure faults | 0 | 4 |
-| All | 16 | 36 |
+| All | 19 | 36 |
 
-No Run is active, no job branch is open. The daemon and the installed command run build 2694c8e8 (not yet rebuilt for `bffe05ed`; Task 1 affects runtime sweep accounting once rebuilt). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+No Run is active, no job branch is open. The daemon and the installed command run build 2694c8e8 (not yet rebuilt for `7235deec`). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
 
 ## Recent jobs
 
-## Stage 1 small fix · s1-sweep-and-sandbox-test
+## Stage 1 job D · s1-explicit-gate-kind
 
-- ba3a50df fix(core): do not mark build cache sweep partial when a removal failed
-- bffe05ed fix(tests): fail fast or skip hub_close_cancels_active_workers_and_waits_for_settlement in blocked sandboxes
+- 00299c73 feat(gate): accept explicit gate kind at admission without changing defaults
+- 7235deec feat(gate): expose explicit gate kind on Hub tool and lead MCP open_pr_gate
 
-`TurnRunner::sweep_build_caches` now sets `partial` only when a busy gate interrupted work and every eligible removal succeeded (`busy && done == eligible`, matching `BuildDirSweep::only_interrupted()`), so a busy item no longer masks a failed removal when zero bytes are freed. `hub_close_cancels_active_workers_and_waits_for_settlement` now probes loopback reachability upfront (failing fast with `host-only test` in restricted sandboxes) and uses async `TcpListener::accept()` under the existing 10 s timeout instead of a blocking `spawn_blocking` thread that hung Tokio runtime shutdown.
+PR gate admission now accepts an explicit `kind` (`per_run` or `job_branch`) across HTTP `POST /api/pr-gates/{id}/run`, auto-gate `offer_pr_gate_for_done_locked`, Hub tool `run_pr_gate`, and lead MCP `open_pr_gate`. Contradictory requests and kind mismatches on resume are refused before any gate mutation, explicit `per_run` on a `lead/`-based Run publishes `polyclave/<run>` rather than the job branch, and omitting `kind` preserves every existing default for local and hosted projects.
 
 ### Merge checklist — AGY Neon, 2026-12-23 UTC
 
-MERGED (fast-forward to `bffe05ed`). Ticket `t230d5d8f`, settled and closed.
-- Workers (`claude-opus-5-6` medium): Task 1 `re7003ccc` (4 min, 0 required findings, 0 rework), Task 2 `re3daf8b1` (6 min, 0 required findings, 0 rework).
-- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `ra7af30cc` (4 min) -> **`VERDICT: APPROVE`** (0 blockers, 0 nits). Verified `hub_close_cancels_active_workers_and_waits_for_settlement` change is named with reason in the commit body and has zero weakening on the host.
-- Host gate on `bffe05ed`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1593 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 47 browser checks passed).
-- Native CI on `bffe05ed`: `check` [51256989762](https://github.com/DustNonStar/polyclave/actions/runs/51256989762) green in all 8 jobs (longest 455 s), `privacy-scan` [51256989695](https://github.com/DustNonStar/polyclave/actions/runs/51256989695) green (6 s).
-- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `4b38cd0c`.
+MERGED (fast-forward to `7235deec`). Ticket `t81979f06`, settled and closed.
+- Workers (`claude-opus-5-6` medium): D1 `r66bc3012` (9 min, 0 required findings, 0 rework), D2 `raa159306` (6 min, 0 required findings, 0 rework).
+- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `r368ce3e5` (3 min) -> **`VERDICT: APPROVE`** (0 blockers, 0 follow-ups). Confirmed no existing test weakened and all files under 400 KB.
+- Host gate on `7235deec`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1604 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 47 browser checks passed).
+- Native CI on `7235deec`: `check` [51263693297](https://github.com/DustNonStar/polyclave/actions/runs/51263693297) green in all 8 jobs (longest 498 s), `privacy-scan` [51263693313](https://github.com/DustNonStar/polyclave/actions/runs/51263693313) green (5 s).
+- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `f7d9a17b`.
