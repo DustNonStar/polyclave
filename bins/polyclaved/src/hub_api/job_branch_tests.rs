@@ -7898,3 +7898,68 @@ mod delivery_push_tests {
         hub.close().await;
     }
 }
+
+#[tokio::test]
+async fn interrupted_local_merge_requires_fresh_matching_approval() {
+    use super::local_landing::{approve, restart};
+
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, id, head) = settlement_fixture(dir.path(), &hub).await;
+    let job = "lead/restart";
+    let tip = |branch: &str| git_cmd(&repo, &["rev-parse", branch]);
+    let base = tip("main");
+    let old = tip("lead/restart^");
+    git_cmd(&repo, &["branch", "-f", job, &old]);
+    // First stop before either update, then retry and fail only the base update.
+    git_cmd(&repo, &["checkout", "--detach"]);
+    let job_lock = repo.join(".git/refs/heads/lead/restart.lock");
+    std::fs::write(&job_lock, "").unwrap();
+    assert_eq!(approve(&hub, &id, &head).await, StatusCode::CONFLICT);
+    std::fs::remove_file(job_lock).unwrap();
+    assert_eq!(tip(job), old);
+    let intent = hub.store.gate_settlement(&id).unwrap().unwrap();
+
+    let lock = repo.join(".git/refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    assert_eq!(approve(&hub, &id, &head).await, StatusCode::CONFLICT);
+    std::fs::remove_file(lock).unwrap();
+    assert_eq!(tip(job), head);
+    assert_eq!(tip("main"), base);
+    assert_eq!(hub.store.gate_settlement(&id).unwrap().unwrap(), intent);
+
+    let hub = restart(dir.path(), hub).await;
+    hub.recover_job_branch_gates().await;
+    hub.recover_job_branch_gates().await;
+    assert_eq!(tip("main"), base);
+    assert_eq!(tip(job), head);
+    assert!(hub
+        .approve_pr_gate(&id, &head, Some("hub".into()))
+        .await
+        .is_err());
+    assert_eq!(approve(&hub, &id, &old).await, StatusCode::CONFLICT);
+    // Even a fast-forwardable base other than the admitted one must be held.
+    git_cmd(&repo, &["branch", "-f", "main", &old]);
+    assert_eq!(approve(&hub, &id, &head).await, StatusCode::CONFLICT);
+    assert_eq!(tip("main"), old);
+    assert_eq!(tip(job), head);
+    assert_eq!(hub.store.gate_settlement(&id).unwrap().unwrap(), intent);
+    assert_eq!(settlement_counts(&hub), ("active".into(), 0, 0, 0));
+
+    git_cmd(&repo, &["branch", "-f", "main", &base]);
+    assert_eq!(approve(&hub, &id, &head).await, StatusCode::OK);
+    assert_eq!(tip(job), head);
+    assert_eq!(tip("main"), head);
+    hub.recover_job_branch_gates().await;
+    assert_eq!(settlement_counts(&hub), ("done".into(), 1, 1, 1));
+    let notices = hub.store.hub_messages("hub").unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|m| m.text.contains("local merge interrupted")
+                && m.text.contains(&head)
+                && m.text.contains("original approver"))
+            .count(),
+        1
+    );
+    hub.close().await;
+}

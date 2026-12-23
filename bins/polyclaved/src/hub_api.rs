@@ -3359,6 +3359,7 @@ impl Hub {
         if gate.head_sha != expected_sha {
             return Err(Error::StaleCandidate);
         }
+        let mut retry = None;
         match gate.status {
             PrGateStatus::Merged => {
                 if self
@@ -3384,11 +3385,7 @@ impl Hub {
                         .gate_settlement(gate_id)
                         .map_err(|_| Error::Store)?
                     {
-                        if progress
-                            .approver
-                            .as_ref()
-                            .is_some_and(|orig| *orig != actor)
-                        {
+                        if progress.approver.as_ref() != Some(&actor) {
                             return Err(Error::Policy);
                         }
                         if let Ok(reconciled) = polyclave_hub::settlement::reconcile_local(
@@ -3400,6 +3397,7 @@ impl Hub {
                         {
                             return Ok(reconciled);
                         }
+                        retry = Some(progress);
                     }
                 }
             }
@@ -3525,7 +3523,7 @@ impl Hub {
                 let jb_for_verify = job_branch.clone();
                 let head_for_verify = head.clone();
                 let base_for_verify = expected_base_sha.clone();
-                let verified_job = blocking(move || {
+                let (verified_job, retry) = blocking(move || {
                     let live_head = polyclave_core::mirror::MirrorManager::branch_tip_oid(
                         FsPath::new(&repo_cwd_owned),
                         &jb_for_verify,
@@ -3541,6 +3539,30 @@ impl Hub {
                         status: 409,
                         detail: format!("job branch {jb_for_verify} does not exist"),
                     })?;
+                    // Refuse drift before staging anything. Guarded merge checks
+                    // both tips again under the repository lock.
+                    if let Some(progress) = &retry {
+                        let polyclave_store::Delivery::LocalJob {
+                            old_job, target, ..
+                        } = &progress.delivery
+                        else {
+                            return Err(Error::Policy);
+                        };
+                        let live_base = polyclave_core::mirror::MirrorManager::branch_tip_oid(
+                            FsPath::new(&repo_cwd_owned),
+                            target,
+                        )
+                        .map_err(|_| Error::Store)?;
+                        if (&live_head != old_job && live_head != head_for_verify)
+                            || live_base.as_ref() != Some(&base_for_verify)
+                        {
+                            return Err(Error::Http {
+                                status: 409,
+                                detail: "branches no longer match the interrupted local merge"
+                                    .into(),
+                            });
+                        }
+                    }
                     polyclave_hub::pr_gate::verify_job_branch_ticket_ownership(
                         &store_for_verify,
                         &ticket_owned,
@@ -3565,7 +3587,7 @@ impl Hub {
                         status: 409,
                         detail,
                     })?;
-                    Ok(live_head)
+                    Ok((live_head, retry))
                 })
                 .await?;
                 let runs = self.runs.clone();
@@ -3591,14 +3613,17 @@ impl Hub {
                                 if old != Some(verified_job.as_str()) {
                                     return Err(polyclave_core::GitError::Invalid("job branch moved after ownership check"));
                                 }
-                                let delivery = polyclave_store::Delivery::LocalJob {
-                                    repo: run.repo_cwd.clone(),
-                                    job: job_branch_for_merge.clone(),
-                                    target: base_branch_for_merge.clone(),
-                                    old_job: verified_job,
-                                };
-                                let progress = polyclave_store::GateSettlement::new(&snapshot, delivery, hub_session_id)
-                                    .with_approver(merge_actor.clone());
+                                // Keep the pre-move tip and original notice destination.
+                                let progress = retry.unwrap_or_else(|| {
+                                    let delivery = polyclave_store::Delivery::LocalJob {
+                                        repo: run.repo_cwd.clone(),
+                                        job: job_branch_for_merge.clone(),
+                                        target: base_branch_for_merge.clone(),
+                                        old_job: verified_job,
+                                    };
+                                    polyclave_store::GateSettlement::new(&snapshot, delivery, hub_session_id)
+                                        .with_approver(merge_actor)
+                                });
                                 store.begin_local_job_merge(&snapshot, progress)
                                     .map_err(|_| polyclave_core::GitError::Invalid("could not persist matching local merge intent"))
                             },
@@ -3994,6 +4019,29 @@ impl Hub {
                 .await
                 {
                     eprintln!("local settlement pending for {}: {err}", gate.id);
+                    if current.kind == polyclave_proto::PrGateKind::JobBranch
+                        && current.status == polyclave_proto::PrGateStatus::AwaitingHumanApproval
+                        && matches!(err, Error::Policy)
+                    {
+                        let Ok(run) = self.runs.get(&current.run_id) else {
+                            continue;
+                        };
+                        let Ok(hub) = gate_notice_owner(&self.store, &run, None) else {
+                            continue;
+                        };
+                        let job = current.job_branch.as_ref().unwrap_or(&current.branch);
+                        let base = current.base_branch.as_deref().unwrap_or("main");
+                        let _ = self.store.hub_enqueue_external(
+                            &hub,
+                            &format!("pr_gate:{}:interrupted_merge:{}", current.id, current.head_sha),
+                            &format!(
+                                "PR gate {} local merge interrupted. Could not verify clean branches \
+                                 {job} and {base} at {}. If {base} is still at {}, the original \
+                                 approver must approve the same head again.",
+                                current.id, current.head_sha, current.base_sha
+                            ),
+                        );
+                    }
                 }
                 continue;
             }

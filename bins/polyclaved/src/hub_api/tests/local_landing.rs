@@ -71,7 +71,7 @@ async fn reviewed(before: Option<&'static str>) -> Landing {
     }
 }
 
-async fn approve(hub: &Hub, gate: &str, head: &str) -> StatusCode {
+pub(super) async fn approve(hub: &Hub, gate: &str, head: &str) -> StatusCode {
     let request: Request<Body> = authed_post(
         &format!("/api/pr-gates/{gate}/approve"),
         json!({"expected_sha": head, "hub_session_id": "hub"}),
@@ -80,7 +80,7 @@ async fn approve(hub: &Hub, gate: &str, head: &str) -> StatusCode {
 }
 
 /// A new process: nothing of the old Hub but what is on disk.
-async fn restart(dir: &FsPath, hub: Hub) -> Hub {
+pub(super) async fn restart(dir: &FsPath, hub: Hub) -> Hub {
     hub.close().await;
     drop(hub);
     let store = Store::open(dir.join("hub.db")).unwrap();
