@@ -3,6 +3,9 @@ use polyclave_proto::{MemoryItemDto, MemoryKind, MemoryStatus, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{future::Future, pin::Pin};
+
+pub mod memory_brief;
+
 pub type ProviderFuture<'a> = Pin<Box<dyn Future<Output = Result<HubReply>> + Send + 'a>>;
 
 pub trait HubModelProvider: Send + Sync {
