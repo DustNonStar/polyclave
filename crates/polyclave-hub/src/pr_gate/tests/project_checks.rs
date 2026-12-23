@@ -1,7 +1,8 @@
 //! Registered project check lists through the real gate and store.
+#[cfg(unix)]
+use super::super::project_checks::workdir_problem;
 use super::super::project_checks::{
-    may_reuse_result, select, workdir_problem, NO_CONFIRMED_CHECKS_REASON, PLATFORM,
-    UNREADABLE_LIST_REASON,
+    may_reuse_result, select, NO_CONFIRMED_CHECKS_REASON, PLATFORM, UNREADABLE_LIST_REASON,
 };
 use super::*;
 use polyclave_store::{ProjectCheckEntry, ProjectCheckExecutor, ProjectCheckPolicy};
