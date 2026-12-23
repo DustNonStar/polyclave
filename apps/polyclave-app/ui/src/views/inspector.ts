@@ -10,7 +10,7 @@ import { withFocusPreserved } from '../state/focus.js';
 import { button, byId, h, short, svgEl } from './elements.js';
 import { icon } from './icons.js';
 import type { IconName } from './icons.js';
-import { dispatchWorker, openPrGateDialog, rememberRule, startCouncilDialog } from './flows.js';
+import { dispatchWorker, gateKindBadge, gateKindLabel, openPrGateDialog, rememberRule, startCouncilDialog } from './flows.js';
 import { areaField } from './dialog.js';
 import { approvalEvidence, evidenceCard } from './evidence.js';
 import { t } from '../i18n.js';
@@ -492,7 +492,8 @@ function prGatesSection(api: Api, act: Actions): Node[] {
   if (list.length > 1) {
     const picker = h('select', { class: 'field run-picker', 'aria-label': t('inspector.prGate'), 'data-focus-key': 'pr-gate-picker' });
     for (const g of list.slice().reverse()) {
-      picker.add(new Option(g.id + ' · ' + displayGateStatus(g) + ' · ' + g.repo_slug, g.id));
+      const kind = gateKindLabel(g);
+      picker.add(new Option(g.id + ' · ' + displayGateStatus(g) + ' · ' + g.repo_slug + (kind ? ' · ' + kind : ''), g.id));
     }
     picker.value = active.id;
     picker.addEventListener('change', () => { S.activePrGate = picker.value; void renderInspector(api, act); });
@@ -512,6 +513,7 @@ function prGatesSection(api: Api, act: Actions): Node[] {
       safePr ? h('a', { href: safePr, target: '_blank', rel: 'noopener noreferrer', class: 'pill-tag', 'data-pr-link': 'true', text: t('inspector.githubPr') }) : null,
       h('span', { class: 'pill-tag', 'data-tone': cardTone, text: displayGateStatus(active) })),
     h('div', { class: 'chips' },
+      gateKindBadge(active),
       h('span', { class: 'sha' }, h('b', { text: t('inspector.branch') }), active.branch),
       h('span', { class: 'sha' }, h('b', { text: t('inspector.base') }), short(active.base_sha)),
       h('span', { class: 'sha', 'data-tone': 'done' }, h('b', { text: t('inspector.head') }), short(active.head_sha)),
@@ -533,7 +535,7 @@ function prGatesSection(api: Api, act: Actions): Node[] {
     // Exactly the SHA a person is being asked to approve, and what it contains.
     active.status === 'awaiting_human_approval'
       ? h('div', { class: 'diff-well', 'data-approval': 'pending' },
-          h('div', { class: 'diff-title', text: t('inspector.waitingApproval', { sha: short(active.head_sha) }) }),
+          h('div', { class: 'diff-title' }, h('span', { class: 'grow', text: t('inspector.waitingApproval', { sha: short(active.head_sha) }) }), gateKindBadge(active)),
           h('p', { class: 'field-hint', text: t(active.review_mode === 'off' ? 'inspector.approvalExplanationReviewOff' : 'inspector.approvalExplanation') }),
           approvalDiffSlot(api, act, active))
       : null,
@@ -689,8 +691,11 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
     );
     const latestGate = runGates[runGates.length - 1];
     if (latestGate) {
+      const shownGate = activeOrMergedGate ?? latestGate;
+      const kindBadge = gateKindBadge(shownGate);
+      if (kindBadge) ops.append(kindBadge);
       ops.append(button([icon('review', 'ic--sm'), t('inspector.viewPrGate')], () => {
-        S.activePrGate = (activeOrMergedGate ?? latestGate).id;
+        S.activePrGate = shownGate.id;
         S.reviewView = 'pr_gates';
         act.setPanel('Review');
       }, 'btn-ghost', { 'data-focus-key': 'view-pr-gate' }));

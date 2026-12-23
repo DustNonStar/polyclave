@@ -1,7 +1,7 @@
 // Dialog flows that create durable records. Each one shows the exact data and saves only on explicit confirmation.
 import { t } from '../i18n.js';
 import type { Api } from '../api/client.js';
-import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDefaultsDto, PrGateDto, ReviewMode, RunDto, Vendor } from '../generated/proto.js';
+import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDefaultsDto, PrGateDto, PrGateKind, ReviewMode, RunDto, Vendor } from '../generated/proto.js';
 import { S, activeRunDto, selectedSession, vendorLabel } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, h } from './elements.js';
@@ -172,6 +172,20 @@ export function tokenDialog(act: Actions): void {
   ], { footer: [go] });
 }
 
+const GATE_KINDS: readonly PrGateKind[] = ['per_run', 'job_branch'];
+const gateKindNames = (): Record<PrGateKind, string> => ({ per_run: t('gateKind.per_run'), job_branch: t('gateKind.job_branch') });
+
+/** The gate's kind in words, or null when the host did not send a known one. */
+export function gateKindLabel(gate: PrGateDto): string | null {
+  return GATE_KINDS.includes(gate.kind) ? gateKindNames()[gate.kind] : null;
+}
+
+/** Tells a per-run publication from a job-branch merge; never guesses a missing kind. */
+export function gateKindBadge(gate: PrGateDto): HTMLElement | null {
+  const label = gateKindLabel(gate);
+  return label ? h('span', { class: 'pill-tag gate-kind', 'data-gate-kind': gate.kind, title: t('gateKind.label'), text: label }) : null;
+}
+
 // `rerun` re-runs that gate (failed, escalated, scope violation or paused):
 // the reviewer is chosen again here, because a re-run without one falls back
 // to repository defaults that rarely hold a heterogeneous reviewer.
@@ -212,6 +226,30 @@ function showPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto
   slug.readOnly = localOnly;
   if (localOnly) slug.classList.add('field--readonly');
   const [branchL, branch] = textField(t('flows.pRBranch'), { value: defaults?.branch ?? rerun?.branch ?? 'polyclave/' + run.id, mono: true });
+  // Auto sends no kind, so the host keeps choosing it as before.
+  let selectedKind: 'auto' | PrGateKind = 'auto';
+  let branchEdited = false;
+  branch.addEventListener('input', () => { branchEdited = true; });
+  const suggestedBranch = branch.value;
+  const rerunKind = rerun ? gateKindLabel(rerun) : null;
+  const kindHint = h('p', { class: 'field-hint', 'data-gate-kind-hint': '' });
+  const syncKindUi = () => {
+    // The host refuses a per-run gate on a lead/ branch, so an untouched
+    // job-branch suggestion moves to the Run's own branch, and back.
+    if (!rerun && !branchEdited) {
+      branch.value = selectedKind === 'per_run' && suggestedBranch.startsWith('lead/') ? 'polyclave/' + run.id : suggestedBranch;
+    }
+    kindHint.textContent = rerunKind ? t('gateKind.hintRerun', { kind: rerunKind })
+      : t(selectedKind === 'per_run' ? 'gateKind.hintPerRun' : selectedKind === 'job_branch' ? 'gateKind.hintJobBranch' : 'gateKind.hintAuto');
+  };
+  const kindSeg = segmented(
+    t('gateKind.label'),
+    ['auto', ...GATE_KINDS] as const,
+    selectedKind,
+    v => { selectedKind = v; syncKindUi(); },
+    { auto: t('gateKind.auto'), ...gateKindNames() },
+  );
+  syncKindUi();
   const [titleL, title] = textField(t('flows.pRTitle'), { value: defaults?.pr_title ?? (run.instructions.split('\n')[0] || 'Polyclave ' + run.id).slice(0, 80) });
   const [modelL, model] = textField(t('flows.reviewerModel'), { value: defaults?.reviewer.model ?? preset?.model ?? (reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default'), mono: true });
   model.addEventListener('input', () => { modelEdited = true; });
@@ -276,6 +314,7 @@ function showPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto
       pr_title: title.value.trim() || undefined,
       review_mode: selectedMode,
       hub_session_id: run.hub_session_id,
+      ...(selectedKind !== 'auto' ? { kind: selectedKind } : {}),
     };
     if (selectedMode !== 'off' && !usesConfiguredBlindSeats) {
       payload.reviewers = [{
@@ -298,6 +337,7 @@ function showPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto
     ...(policy ? [h('p', { class: 'field-hint', text: policy === 'local_only' ? t('flows.mergeLocal') : policy === 'designated_merger' ? t('flows.mergeDesignated', { login: mergerLogin ?? '' }) : t(policy === 'strict' ? 'flows.mergeSecond' : 'flows.mergeSingle') })] : []),
     h('div', { class: 'field-label' }, h('span', { text: t('flows.reviewMode') }), modeSeg),
     seatsSummary,
+    h('div', { class: 'field-label' }, h('span', { text: t('gateKind.label') }), kindSeg), kindHint,
     slugL, h('div', { class: 'grid-2' }, branchL, titleL),
     reviewerWrap, err,
   ], { footer: [button(t('flows.cancel'), closeDialog, 'btn-ghost'), go] });

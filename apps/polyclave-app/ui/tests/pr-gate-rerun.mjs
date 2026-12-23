@@ -101,3 +101,6 @@ try {
 } finally {
   await browser.close();
 }
+
+// `npm run test:browser` lists its files by name; run the gate kind check here.
+await import('./pr-gate-kind.mjs');

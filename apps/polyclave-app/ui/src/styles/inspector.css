@@ -66,7 +66,12 @@
 .proposal-card[data-chosen="true"] { border-color: color-mix(in srgb, var(--done) 55%, var(--line)); }
 .proposal-summary { font-size: var(--fs-sm); color: var(--ink); font-weight: 500; line-height: 1.45; }
 .risk-chips, .pr-gate-card .chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.pr-gate-card { display: grid; gap: 10px; }
+.pr-gate-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.pr-gate-card .card-title { overflow-wrap: anywhere; }
+.pr-gate-card .chips .sha { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.gate-kind { color: var(--ink-2); background: var(--chip); flex: none; }
+.gate-kind[data-gate-kind="job_branch"] { color: var(--ink); border-color: var(--ink-2); font-weight: 600; }
+.actions > .gate-kind { align-self: center; }
 .vendor-tag[data-vendor="agy"] { color: var(--v-gemini); }
 .vendor-tag[data-vendor="dsh"] { color: var(--v-deepseek); }
 .review-head { display: grid; gap: 8px; }
