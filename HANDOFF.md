@@ -126,30 +126,31 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-23 UTC)
 
-**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, Job D (`s1-explicit-gate-kind`), Job E (`s1-hosted-job-delivery`), Job F (`s1-three-tier-scope`), Job H (`s1-old-test-rerun`), and Job J (`s1-ui-gate-kind`) are merged. Parallel Stage 1 jobs G (`s1-project-check-list`), I (`s1-stage-branch-and-receipt`), and L (`s1-delivery-drill`) are finishing up (local Run concurrency temporarily at 5 per user request, to be restored to 3 after this batch finishes). [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
+**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, Job D (`s1-explicit-gate-kind`), Job E (`s1-hosted-job-delivery`), Job F (`s1-three-tier-scope`), Job H (`s1-old-test-rerun`), Job J (`s1-ui-gate-kind`), and Job I (`s1-stage-branch-and-receipt`) are merged. Remaining from the parallel batch: Job G (`s1-project-check-list`, reviewed and rebasing onto `main` now) and Job L (`s1-delivery-drill`, waiting for Job K local `lead/<job>` cleanup fix). Local Run concurrency cap will be restored from 5 to 3 as soon as Job G merges. [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
 
 | Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 25 | 40 |
-| Review | 18 | 25 |
+| Worker | 27 | 40 |
+| Review | 20 | 25 |
 | Infrastructure faults | 0 | 4 |
-| All | 43 | 69 |
+| All | 47 | 69 |
 
-Active branches: `lead/s1-project-check-list`, `lead/s1-stage-branch-and-receipt`, `lead/s1-delivery-drill`. The daemon and installed command run build `9dd975c7` (`local.polyclave.stage1.9dd975c7`, port 4310). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+Active branches: `lead/s1-project-check-list-r2`, `lead/s1-delivery-drill`. The daemon and installed command run build `9dd975c7` (`local.polyclave.stage1.9dd975c7`, port 4310). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
 
 ## Recent jobs
 
-## Stage 1 job J · s1-ui-gate-kind
+## Stage 1 job I · s1-stage-branch-and-receipt
 
-- 894187a2 feat(ui): display PR gate kind badge and allow explicit kind selection on gate run
+- b5ed179b feat(delivery): add D08 stage-branch combination verifier and structured failure receipt
+- beb0bf9c fix(delivery): allow clippy permissions_set_readonly_false in windows-only cleanup
 
-Added explicit PR gate `kind` (`Job branch` / `Per run`, with zh-CN translations) badges on PR gate cards, picker options, inspector/review actions, and approval blocks, plus an optional `Gate kind` segmented control (`auto` | `per_run` | `job_branch`, defaulting to `auto` which omits `kind`) when opening/re-running a PR gate. Added real-path browser test `apps/polyclave-app/ui/tests/pr-gate-kind.mjs` verifying EN/zh-CN badges, 1440px and 375x812 zero-overflow layout, explicit `kind` POST payloads, and zero external requests.
+Implemented D08's stage-branch vs per-ticket delivery target verification (`DeliveryTarget::PerTicketMain` and `DeliveryTarget::StageBranch`, `verify_stage_combination`) in `crates/polyclave-hub/src/stage_delivery.rs` and structured failure receipts (`FailureCategory`, `ProtectedActionTier`, `StructuredFailureReceipt`) in `crates/polyclave-proto/src/delivery_receipt.rs` without touching `generated/proto.ts`. Verifies exact target refs via `git show-ref --verify --hash`, integrates candidate ranges in a private scratch repository with `alternates` (zero mutation to real repo refs), detects merge conflicts and moved targets cleanly with `StructuredFailureReceipt`, enforces `requires_full_gate_on_combined_sha`, and cleans up Windows read-only loose git objects safely.
 
 ### Merge checklist — AGY Neon, 2026-12-23 UTC
 
-MERGED (fast-forward to `894187a2`, conflict-free cherry-pick of `e0aa5ee7` onto `5433c084`). Ticket `t51541948`, settled and closed.
-- Worker (`claude-opus-5-6` medium): J1 `rb0b4376d` (7 min, 0 required findings, 0 rework).
-- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `rc42e8523` (3 min) -> **`VERDICT: APPROVE`** (0 blockers, 0 follow-ups; confirmed 3-line addition to `pr-gate-rerun.mjs` is named with reason in commit body with zero assertion weakening).
-- Host gate on `894187a2`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1661 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 55 browser checks passed).
-- Native CI on `894187a2`: `check` [51290773595](https://github.com/DustNonStar/polyclave/actions/runs/51290773595) green in all 8 jobs, `privacy-scan` [51290773563](https://github.com/DustNonStar/polyclave/actions/runs/51290773563) green. (Prior pre-rebase CI `51286874130` had a Windows flake in unrelated `mesh_dispatch_uses_the_project_hub` and was superseded by the rebased `894187a2` green run.)
-- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `5433c084`.
+MERGED (fast-forward to `beb0bf9c`, conflict-free cherry-pick of `eb24da49` + `40654f05` onto `cae0ed96`). Ticket `ta788ce26`, settled and closed.
+- Workers: I1 `r9045e0d3` (`claude-opus-5-6` medium, 8 min), privacy/nit fix `r6f75bc7d` (`codex / gpt-6.3-astra` medium, 8 min — switched non-example placeholder committer email -> `hub@example.invalid`, `git show-ref --verify --hash`, Windows cleanup), Windows clippy fix `rc978d099` (`codex / gpt-6.3-astra` medium, 3 min — `#[allow(clippy::permissions_set_readonly_false)]` on `#[cfg(windows)]` helper).
+- Independent reviews (`agy / gemini-4-neon-medium` medium, `review_only=true`): Round 1 `r7c9b5174` (`APPROVE WITH NITS`), Round 2 `r21c1ffbb` (`REQUEST CHANGES` solely on pre-squash `395f5911` failing cumulative `privacy-scan.sh`), Round 3 `rc80eeef4` (`APPROVE` on clean squash `eb24da49`), Round 4 `r5a0d3ea7` (**`VERDICT: APPROVE`** on `40654f05`, 0 blockers, 0 follow-ups). Confirmed zero existing tests weakened and all files under 400 KB.
+- Host gate on `beb0bf9c`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1673 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 55 browser checks passed).
+- Native CI on `beb0bf9c`: `check` [51294611244](https://github.com/DustNonStar/polyclave/actions/runs/51294611244) green in all 8 jobs, `privacy-scan` [51294611236](https://github.com/DustNonStar/polyclave/actions/runs/51294611236) green.
+- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `cae0ed96`.
