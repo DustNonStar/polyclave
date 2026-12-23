@@ -126,16 +126,28 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-23 UTC)
 
-**Active — Stage 2 (`autonomous stage progression`).** Under external lead AGY Neon (`external_hub`, epoch 4), Stage 1 code deliverables (Jobs A–L) were accepted with two open carryover integration obligations confirmed by Astra's independent stage review: (1) live verification of 5 consecutive real development tickets delivered via `JobBranch` (Job L `ab058924` used seeded Worker/Reviewer ledger rows; live `polyclave.sqlite` currently has 0 `job_branch` gates); (2) production wiring of `verify_stage_combination()`, `requires_full_gate_on_combined_sha`, and `StructuredFailureReceipt` (addressed first in Stage 2 Job S2-A). The 11-doc stage-review & retrospective design update (`60035002`) and Stage 1 lessons retrospective (`22f5373f`) are committed and pushed. `polyclaved` was backed up, rebuilt, signed (`Identifier=dev.polyclave.polyclaved`), and restarted on build `22f5373f` (`local.polyclave.stage2.22f5373f`, PID `30910`, port `4310`), with `/api/settings/local-runs` (`max_concurrent_runs: 3`), `/api/projects/checks`, `get_control_mode` (`external_hub`, epoch 4), and `polyclaved wait` verified live. Reminder: after `2026-12-24 01:29 UTC`, verify the build-cache sweep reclaims Run `ree9a4450`'s 1.1 GiB build dir. [NEXT.md](NEXT.md) holds the active Stage 2 authorization; [stage 2 work list](docs/superpowers/plans/2026-12-23-stage2-autonomous-progression.md) holds the plan.
+**Paused — Stage 2 (`autonomous stage progression`) code, rework, independent re-reviews, live daemon rebuild, and D15 retrospective are complete on `main` (`aefeb0e9` code / `14e5c596` lessons); awaiting user confirmation before entering Stage 3.**
 
-| Stage 2 budget | Started | Trial limit |
-|---|---:|---:|
-| Worker | 0 | 35 |
-| Review (task + stage) | 0 | 25 |
-| Infrastructure faults | 0 | 4 |
-| All | 0 | 64 |
+- **External lead**: AGY Neon (`gemini-4-neon-medium`, `external_hub`, epoch 4, Hub session `s51f53f46`, `max_concurrent_runs: 3`). No Run is active, no `lead/*` job branch is open.
+- **Protected design branch**: `wip/stage2-design-freeze` (`74e8b0c1`, 21 Codex design docs) is preserved untouched; `main` stays clean.
+- **Rebuilt live daemon (`aefeb0e9`)**: Backed up previous binary and SQLite DB to `~/Library/Application Support/polyclave/backups/20261223-stage2-final/`, rebuilt `polyclaved` offline from `aefeb0e9`, signed both `target/debug/polyclaved` and `/opt/homebrew/bin/polyclaved` (`Identifier=dev.polyclave.polyclaved`), and restarted `local.polyclave.stage2.22f5373f` (PID `91137`, port `4310`). Verified live: `get_control_mode` (`external_hub`, epoch 4), live SQLite migrations (`stage_authorizations`, `stage_outcome_corrections`, `pr_gates.bound_tips_json`, `pr_gates.failure_receipt_json`), `GET /api/projects/checks` (`configured: true`, 3 checks), `GET /api/pr-gates/g39c25c2d/failure-receipt` (`200 null`), `POST /api/stage2/memory-brief` (`200`), `POST /api/stage2/stage/state` (`200 null`), and `POST /api/stage2/stage/authorize` auth/validation (`401` unauth, `400` bad body). Live local API config for `JobBranch` is registered and read back (`DustNonStar/polyclave` `merge_mode: "human"`, `ci_policy.mode: "required"`; 3 `project_checks`; global `review_policy` `daily_heterogeneous` unchanged).
+- **Stage 2 final budget tally** (exact SQLite count since `t52906164` `2026-12-23T11:27:36Z`; live `runs`/`attempts`/`turns` have no persisted token/cost columns so vendor token usage & spend are **`unknown`**):
 
-Stage 1 final budget tally: Worker `30/40`, Review `23/25`, Infrastructure faults `0/4`, All `53/69`. No Run is active, no job branch is open. Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+| Stage 2 budget | Started | Trial limit | Breakdown |
+|---|---:|---:|---|
+| Worker | 20 | 35 | `claude / claude-opus-5-6 / medium`: 20 (18 done, 2 failed, 0 corrections) |
+| Review (task + stage) | 24 | 25 | `agy / gemini-4-neon-medium`: 18/18 done; `claude / claude-opus-5-6`: 3/3 done (`r72321411`, `r37a8e3d3`, `r249d3ef2`); `codex / gpt-6.3-astra`: 0/3 done (3 infra-failed, 6 wasted corrections) |
+| Infrastructure faults | 3 | 4 | All 3 are Codex `review_only=true` sandbox connection failures (`rd1545827`, `r0ae1b474`, `r2311fb75`) |
+| All | 44 | 64 | Within trial budget; token/cost `unknown` |
+
+- **Open EvidenceGaps & Tech Debt carried into Stage 3**:
+  1. **F15 (`JobBranch` 5 consecutive real tickets without manual merge)**: remains **`0/5`** (`EvidenceGap`). Real attempt `g39c25c2d` escalated cleanly on `pr_gate.rs:3245` high-risk 2-seat heterogeneity because Codex `review_only=true` is offline; never fabricated fake tickets.
+  2. **F17 (isolated live restart/recovery & threadless acceptance)**: in-process SQLite reopen is verified by daemon tests (`stage_control.rs`), and live `polyclaved` rebuild/migration/routes are verified (F16), while live multi-ticket autonomous stage-endpoint run on the live daemon remains open for supervised Stage 3.
+  3. **Codex `review_only=true` connection failure & infra-fault-in-correction-loop debt**: `rd1545827`, `r0ae1b474`, `r2311fb75` (3 runs, 6 wasted corrections, 9 failed executions) all failed on `failed to refresh available models: Connection failed: error sending request` and entered the output correction loop. Root cause TBD without weakening sandbox isolation; add infra vs output failure classification in Stage 3.
+  4. **Stage 3 experiment candidate**: controlled quota-efficiency comparison between interactive Claude Code CLI and Polyclave non-interactive `sdk-cli` (`claude -p`) per `anthropics/claude-code#97074` (same task, model, reasoning effort; comparing actual tokens, cache, 5h window, weekly window, and qualified delivery cost; no fixed 1.8x multiplier assumed).
+  5. **Delivery accounting note (S2-B..H & R2..R6)**: external-lead fast-forward merges land on `main` without a host `JobBranch` delivery row, so `close_ticket(status="done")` returns 409; earlier S2-B..H tickets were marked `cancelled` despite commits merging to `main`, while R2..R6 tickets remain untouched in SQLite to preserve raw audit history. True delivery is accounted below by exact git SHA, independent review Run ID, and 9/9 native CI Run ID.
+
+Reminder: after `2026-12-24 01:29 UTC`, verify the build-cache sweep reclaims Run `ree9a4450`'s 1.1 GiB build dir. Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action. [NEXT.md](NEXT.md) holds the Stage 2 pause notice and Stage 3 prerequisites.
 
 ## Recent jobs
 
@@ -153,3 +165,38 @@ MERGED (fast-forward to `ab058924`, conflict-free cherry-pick of `6e435f59` onto
 - Host gate on `ab058924`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1724 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 55 browser checks passed).
 - Native CI on `ab058924`: `check` [51309546859](https://github.com/DustNonStar/polyclave/actions/runs/51309546859) green in all 8 jobs (all 6 real-daemon drill tests passed on both `macos-latest` and `windows-latest`), `privacy-scan` [51309546888](https://github.com/DustNonStar/polyclave/actions/runs/51309546888) green.
 - Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `c96a8d65`.
+
+## Stage 2 · autonomous stage progression (`4b787ee2..aefeb0e9` + lessons `14e5c596`)
+
+### Initial Wave (S2-A through S2-I — merged `4b787ee2..9e94f0e9`)
+- `4a73b7f3`, `9a5fed6d` (S2-A, `t52906164`): initial `verify_stage_combination()` + `requires_full_gate_on_combined_sha` + `StructuredFailureReceipt` wiring.
+- `c9f45cfd` (S2-B): D15 S5a-C04 protected-memory supersede guard + stage retrospective curation.
+- `d48dffc3..8c4d1936` (S2-C..H, combined via `lead/s2-core-modules`, CI `51335723403` 9/9 green): D28 §8 stage review (`stage_review.rs`), D19/D50 budget & endpoint pause (`usage/stage_budget.rs`), D16 role-scoped retrieval (`provider/memory_brief.rs`), D39/D46 workflows/notepad/coalescer (`triage/workflows.rs`), D34/M12/M08 manager acceptance (`notify/manager_acceptance.rs`), M14 stage report & D28 §7 code health (`stage_report.rs`).
+- `9e94f0e9` (S2-I, `t2ccc3ece`, CI `51343642035` 9/9 green, 1873 Rust + 55 browser): exposed Stage 2 engines over `/api/stage2/*`.
+
+### Independent Stage 2 Blind Review (`r72321411`)
+- Codex `review_only=true` Runs `rd1545827` and `r0ae1b474` failed on sandbox network refresh (`Connection failed`, 4 wasted corrections); per user one-time authorization, blind initial review ran as `claude / claude-opus-5-6 / medium` (`r72321411`, `review_only=true`, `4b787ee2..9e94f0e9`).
+- Verdict: **`REQUEST CHANGES`** (`0 P0`, `4 P1` [F1–F4], `8 P2` [F5–F12], `2 P3` [F13–F14], `3 EvidenceGap` [F15–F17]).
+
+### Rework Wave (R1 through R6 — merged `a4533def..aefeb0e9`)
+- **R1 (`a4533def`, `tc2d9fdb3`, F1+F5+F6)**: Worker `r3ef674ab`, Review `rf380df78` (`APPROVE WITH NITS`), host gate 1884/0 + 55 browser, CI `51379345535`/`51379345494` 9/9 green. Materializes combined commit into both repo ref and Run mirror (`mirror.rs:1345`), enforces full registered `project_checks`, guards healthy gates against bad input/host faults, updates/clears `failure_receipt_json` on observer escalations.
+- **R2 (`94bad08e`, `t93ee4334`, F3+F10)**: Worker `r7d0a7e47`, Review `rb172c4a3` (`APPROVE`). Enforces verifiable stored `review_only` Run receipt (`LESSON-DIGEST:`) and digest-bound `curate_memory_approved` on `http.rs`.
+- **R3 (`4392d2ac`, `td3af7748`, F4) + fixture fix (`f3a43bce`)**: Workers `r4efe9fe2` + `r38278f69`, Reviews `r27deb0cf` (`APPROVE WITH NITS`) + `r85703773` (`APPROVE`). Wires D16 `build_role_memory_brief_from_store` into live Hub/Manager prompts, Hub tool, Worker MCP `memory_brief`, and Reviewer blind-review allowlist.
+- **R4 (`2b9d44c5`, `t040541e0`, F2 part 1 + F7 + F8)**: Worker `rcd30b6b3`, Review `rbd3eb16a` (`APPROVE WITH NITS`). Enforces FIFO serial stage admission, cap check, and stage/ticket budget in `runs.rs:1063` SQLite transaction; classifies new tables in `project_delete.rs`; adds shared review account (F7) and audited `correct_outcome` (F8).
+- **R5 (`1e4ac95c`, `tfa96ef00`, F11+F13+live report+lazy archive+telemetry)**: Worker `r38cd4957` (squashed to `edae3784` for clean cumulative privacy scan), Review `rf38f5145` (`APPROVE`). Adds `StageReviewPlan::blind_initial_view()`, `notify.rs` bridge + deprecated `NotificationOutbox`, lazy 6h idle archive + configurable 15m compaction, live SQLite `collect_stage_report_from_store`, and generic + Claude native Run usage/quota telemetry (`run_telemetry.rs`). Combined R2–R5 (`f3a43bce`) passed host gate **1933 passed / 0 failed** + 55 browser and CI `51395425023`/`51395425154` 9/9 green.
+- **Incremental Re-Review Round 1 (`r37a8e3d3`, `9e94f0e9..f3a43bce`)**: Codex `r2311fb75` again hit `Connection failed` (2 wasted corrections); heterogeneous fallback `claude / claude-opus-5-6 / medium` (`r37a8e3d3`) closed F1/F3/F4 and raised 1 remaining P1 blocker **B1** (no HTTP route to authorize/pause/endpoint/revoke/correct stage mode) + **P2-1** (stale `expected_stage_sha` could still escalate healthy gate) -> `REQUEST CHANGES`.
+- **R6 (`aefeb0e9`, `t101e5579`, B1+P2-1)**: Worker `r48698c2a`, Task Review `r95f200cb` (`APPROVE`), Targeted Stage 2 Incremental Re-Review `r249d3ef2` (**`VERDICT: APPROVE WITH NITS`**, 0 P0/P1 blockers), host gate **1938 passed / 0 failed** + 55 browser, CI `51405872500`/`51405872606` **9/9 green**, `privacy-scan: clean`.
+- **Stage 2 D15 Lessons Retrospective (`14e5c596`)**: Added Lessons 64–68 to `docs/LESSONS.md` and updated `docs/lessons/{lead,worker,reviewer}.md`; `privacy-scan: clean`.
+
+### Three-State Status Summary (Engine Ready / Integrated / Verified)
+
+| Capability | State | Basis |
+|---|---|---|
+| F1/F5/F6 combined commit, registered checks, stale-request guard, observer receipts | **Integrated** (live route verified) | HTTP/daemon tests (`stage_combination*`, 11/11) + live `GET /api/projects/checks` & `/failure-receipt` on rebuilt `aefeb0e9` |
+| F2/B1 FIFO serial admission, local cap, owner-only `/api/stage2/stage/*` routes | **Integrated** (live routes & schema verified) | `stage_admission` (7/7), `stage_control.rs` (3/3 across SQLite reopen) + live `/stage/state` & `/stage/authorize` auth/validation on rebuilt `aefeb0e9` |
+| F3/F10 verifiable `review_only` retrospective receipts & digest-bound confirmation | **Integrated** (server; UI page does not yet pass digest) | `stage2_wiring` (16/16); P2-4 UI follow-up noted |
+| F4 D16 role-scoped memory brief (Hub, Manager, Worker MCP, Reviewer allowlist) | **Integrated** (live route verified) | `live_memory.rs` (3/3) + live `POST /api/stage2/memory-brief` (`200 OK`) on rebuilt `aefeb0e9` |
+| F7/F8 persisted review budget & outcome correction | **Integrated** | Wired through `/api/stage2/stage/*` and `runs.rs` transaction |
+| F11 blind-view route filter, F13 `DurableAlert`, lazy 6h archive / 15m compaction, live SQLite stage report caller, `run_telemetry.rs` | **Engine Ready** | Implemented and unit-tested (`143+` hub tests), production callers deferred to Stage 3 |
+| F15 5 consecutive real `JobBranch` deliveries without manual merge | **Open EvidenceGap (`0/5`)** | High-risk 2-seat heterogeneity blocked by Codex `review_only` offline; never faked |
+| F16/F17 live rebuilt daemon & migration | **F16 Verified / F17 Partially Open** | Rebuilt signed `aefeb0e9` (PID `91137`) live-verified for migrations, MCP control mode, checks, memory-brief, and stage-control auth; live multi-ticket autonomous stage run deferred to supervised Stage 3 |
