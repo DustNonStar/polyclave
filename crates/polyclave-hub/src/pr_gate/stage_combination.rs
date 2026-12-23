@@ -6,7 +6,7 @@
 //! path can go around it.
 use super::*;
 use crate::stage_delivery::{
-    has_commit, receipt, verify_and_materialize_stage_combination as materialize,
+    branch_tip, has_commit, receipt, verify_and_materialize_stage_combination as materialize,
     verify_stage_combination, CombinationGate, DeliveryTarget, StageCombinationResult,
     StageTicketCandidate,
 };
@@ -14,8 +14,9 @@ use crate::stage_delivery::{
 #[derive(Debug, thiserror::Error)]
 pub enum StageCombinationError {
     /// The candidates cannot be delivered as requested. A named gate holds this
-    /// receipt. It is escalated only when the candidates conflict or the target
-    /// really moved; otherwise its status is what it was.
+    /// receipt, unless the request was only stale. It is escalated only when the
+    /// candidates conflict or a target branch left the tip the gate was opened or
+    /// bound on; otherwise its status is what it was.
     #[error("{}", .0.summary)]
     Refused(Box<StructuredFailureReceipt>),
     /// The gate could not be used for this request; it was not changed.
@@ -64,23 +65,14 @@ pub async fn verify_and_materialize_stage_combination(
             .map_err(map_store_err)?
             .is_some(),
     };
+    let known = known_tips(store, &gate, &for_gate)?;
     let (store_for_scope, gate_for_scope) = (store.clone(), gate.clone());
     let verified = blocking(move || {
         let (result, stored) = match materialize(&repo, &wanted, &tickets, &for_gate) {
             Ok(done) => done,
-            Err(receipt) => {
-                let confirmed = match receipt.category {
-                    FailureCategory::MergeConflict => true,
-                    FailureCategory::TargetMoved => {
-                        receipt.observed_sha.is_some()
-                            && receipt
-                                .expected_sha
-                                .as_deref()
-                                .is_some_and(|sha| has_commit(&repo, sha))
-                    }
-                    _ => false,
-                };
-                return Err((Box::new(receipt), confirmed));
+            Err(mut receipt) => {
+                let effect = refusal_effect(&repo, &wanted, &known, &mut receipt);
+                return Err((Box::new(receipt), effect));
             }
         };
         let scope = stored.then(|| {
@@ -101,33 +93,128 @@ pub async fn verify_and_materialize_stage_combination(
             match scope.transpose()? {
                 Some(paths) => store
                     .materialize_verified_combination(&gate, &result.combined_head_sha, &paths)
-                    .map(|_| ()),
+                    .and_then(|bound| {
+                        store.record_pr_gate_tips(gate_id, &bound.head_sha, &owned_tips(target))
+                    }),
                 None => store.record_verified_combination(&gate, &result.combined_head_sha, false),
             }
             .map_err(phase_err)?;
             Ok(result)
         }
-        Err((mut receipt, confirmed)) => {
+        Err((mut receipt, effect)) => {
             receipt.evidence_refs.push(format!("pr_gate:{gate_id}"));
-            if confirmed {
-                let escalated = store
-                    .escalate_pr_gate_with_receipt(gate_id, Some(&receipt.summary), &receipt)
-                    .map_err(map_store_err)?;
-                enqueue_hub_notice(
-                    store,
-                    gate_owner(store, &gate.run_id).as_deref(),
-                    &format!("pr_gate:{}:stage_combination", escalated.id),
-                    &format!("PR gate {} escalated: {}", escalated.id, receipt.summary),
-                );
-            } else {
+            match effect {
+                RefusalEffect::Escalate => {
+                    let escalated = store
+                        .escalate_pr_gate_with_receipt(gate_id, Some(&receipt.summary), &receipt)
+                        .map_err(map_store_err)?;
+                    enqueue_hub_notice(
+                        store,
+                        gate_owner(store, &gate.run_id).as_deref(),
+                        &format!("pr_gate:{}:stage_combination", escalated.id),
+                        &format!("PR gate {} escalated: {}", escalated.id, receipt.summary),
+                    );
+                }
                 // A mistyped request or a local fault says nothing about the gate.
-                store
+                RefusalEffect::Record => store
                     .record_pr_gate_failure_receipt(gate_id, &receipt)
-                    .map_err(map_store_err)?;
+                    .map_err(map_store_err)?,
+                RefusalEffect::Nothing => {}
             }
             Err(StageCombinationError::Refused(receipt))
         }
     }
+}
+
+/// What a refused combination does to its gate.
+enum RefusalEffect {
+    /// The candidates or the target can no longer be delivered as they are.
+    Escalate,
+    /// The gate keeps its status and holds the receipt.
+    Record,
+    /// The request was out of date and the gate is not: nothing is written, so
+    /// an earlier receipt of the gate survives too.
+    Nothing,
+}
+
+/// The tips the gate stands on, as far as the host knows them.
+type KnownTips = Vec<(String, String)>;
+
+fn owned_tips(target: &DeliveryTarget) -> KnownTips {
+    target
+        .expected_tips()
+        .into_iter()
+        .map(|(branch, sha)| (branch.to_owned(), sha.to_owned()))
+        .collect()
+}
+
+/// Remembers where the branches of a new gate are. The gate's head cannot stand
+/// in for its job branch: a combination replaces it, and the branch may stay.
+pub(super) fn record_opening_tips(
+    store: &Store,
+    gate: &PrGateDto,
+    repo: &Path,
+    base_branch: &str,
+) -> Result<()> {
+    let tips: KnownTips = std::iter::once(base_branch)
+        .chain(gate.job_branch.as_deref())
+        .filter_map(|branch| Some((branch.to_owned(), branch_tip(repo, branch)?)))
+        .collect();
+    store
+        .record_pr_gate_tips(&gate.id, &gate.head_sha, &tips)
+        .map_err(map_store_err)
+}
+
+/// The recorded tips. A gate from before the record, or one whose candidate a
+/// revision replaced, stands on its base and head instead.
+fn known_tips(store: &Store, gate: &PrGateDto, for_gate: &CombinationGate) -> Result<KnownTips> {
+    if let Some(tips) = store.pr_gate_tips(&gate.id).map_err(map_store_err)? {
+        return Ok(tips);
+    }
+    let mut tips = vec![(for_gate.base_branch.clone(), gate.base_sha.clone())];
+    // The head of a bound gate is the combined commit, which no branch is on.
+    if let Some(job_branch) = gate.job_branch.clone().filter(|_| !for_gate.is_bound) {
+        tips.push((job_branch, gate.head_sha.clone()));
+    }
+    Ok(tips)
+}
+
+/// Judges a refusal by the live branches, not by what the request expected.
+fn refusal_effect(
+    repo: &Path,
+    target: &DeliveryTarget,
+    known: &KnownTips,
+    receipt: &mut StructuredFailureReceipt,
+) -> RefusalEffect {
+    match receipt.category {
+        FailureCategory::MergeConflict => return RefusalEffect::Escalate,
+        FailureCategory::TargetMoved => {}
+        _ => return RefusalEffect::Record,
+    }
+    let expects_commit = receipt
+        .expected_sha
+        .as_deref()
+        .is_some_and(|sha| has_commit(repo, sha));
+    if receipt.observed_sha.is_none() || !expects_commit {
+        return RefusalEffect::Record;
+    }
+    // The request may be stale on one branch while another one really moved.
+    for (branch, _) in target.expected_tips() {
+        let Some((_, stood_on)) = known.iter().find(|(name, _)| name == branch) else {
+            continue;
+        };
+        if let Some(live) = branch_tip(repo, branch).filter(|live| live != stood_on) {
+            receipt.summary = format!("{branch} moved from its expected commit");
+            receipt.expected_sha = Some(stood_on.clone());
+            receipt.observed_sha = Some(live);
+            receipt.evidence_refs = vec![format!("refs/heads/{branch}")];
+            return RefusalEffect::Escalate;
+        }
+    }
+    receipt.summary =
+        "The request names an outdated target commit; the gate was not changed".into();
+    receipt.next_action = "Read the current target tips and send the request again".into();
+    RefusalEffect::Nothing
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {

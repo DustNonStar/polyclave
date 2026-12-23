@@ -1,10 +1,11 @@
 //! HTTP entry points of the Stage 2 engines. Every route needs the project's
 //! owner.
 //!
-//! Only the retrospective writes, and only to the memory ledger. The budget
-//! guard, the notepad and the outbox travel in the request and the changed copy
-//! in the reply: the caller keeps them. No route starts a Run, a model or a
-//! notification.
+//! The retrospective writes to the memory ledger, and the `/stage/*` routes write
+//! the stage authorization that every Run admission reads. Nothing else writes:
+//! the budget guard, the notepad and the outbox travel in the request and the
+//! changed copy in the reply, and the caller keeps them. No route starts a Run, a
+//! model or a notification.
 use super::{
     http::{absolute_repo_cwd, map_hub_err, require_project_owner, run_blocking},
     Hub,
@@ -44,8 +45,8 @@ use polyclave_hub::{
 };
 use polyclave_proto::{MemoryKind, MemoryScope};
 use polyclave_store::{
-    memory_digest, StageRetroCandidate, StageRetroCategory, StageRetroIntake, StageRetroOutcome,
-    StageRetroReview, Store,
+    memory_digest, StageDispatchState, StageRetroCandidate, StageRetroCategory, StageRetroIntake,
+    StageRetroOutcome, StageRetroReview, Store,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -68,6 +69,13 @@ pub(super) fn router() -> Router<Hub> {
         .route("/workflow-select", post(workflow_select))
         .route("/notepad/recover", post(recover_notepad))
         .route("/manager-acceptance/verify", post(verify_acceptance))
+        .route("/stage/authorize", post(authorize_stage))
+        .route("/stage/state", post(stage_state))
+        .route("/stage/endpoint", post(reach_stage_endpoint))
+        .route("/stage/pause", post(pause_stage))
+        .route("/stage/resume", post(resume_stage))
+        .route("/stage/revoke", post(revoke_stage))
+        .route("/stage/correct", post(correct_stage_outcome))
 }
 
 fn invalid(message: impl Into<String>) -> HttpError {
@@ -320,6 +328,238 @@ async fn admit_budget(device: Device, body: Body<AdmitBody>) -> Reply {
         "pause_state": guard.pause_state(),
         "guard": guard,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// D50 stage control: the state in SQLite that `RunManager` admits Runs under
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizeStageBody {
+    repo_cwd: String,
+    stage_id: String,
+    auth_epoch: u64,
+    planned_tasks: u32,
+    tickets: Vec<String>,
+    cleanup_ticket: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StageStateBody {
+    repo_cwd: String,
+}
+
+/// The stage and epoch the caller saw. Any other one in force is a 409.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReachEndpointBody {
+    repo_cwd: String,
+    stage_id: String,
+    auth_epoch: u64,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PauseKind {
+    User,
+    Fault,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseStageBody {
+    repo_cwd: String,
+    stage_id: String,
+    auth_epoch: u64,
+    kind: PauseKind,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeStageBody {
+    repo_cwd: String,
+    stage_id: String,
+    auth_epoch: u64,
+    kind: PauseKind,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeStageBody {
+    repo_cwd: String,
+    stage_id: String,
+    auth_epoch: u64,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectStageBody {
+    /// Repeating an ID with the same facts changes nothing.
+    correction_id: String,
+    run_id: String,
+    attempt_no: u32,
+    new_outcome: String,
+    reason: String,
+}
+
+/// Who the audit names. Only authentication knows it, so no body can claim it.
+fn stage_actor(device: &Device) -> String {
+    match device {
+        Some(Extension(device)) => format!("device:{}", device.0.device.id),
+        None => "local_client".into(),
+    }
+}
+
+fn required(name: &str, value: &str) -> Result<(), HttpError> {
+    if value.trim().is_empty() {
+        return Err(invalid(format!("{name} must not be blank")));
+    }
+    Ok(())
+}
+
+/// Runs one write on the project's stage and replies with the persisted state.
+async fn change_stage(
+    hub: Hub,
+    repo_cwd: &str,
+    stage_id: &str,
+    write: impl FnOnce(&Store, &str) -> polyclave_store::Result<StageDispatchState> + Send + 'static,
+) -> Reply {
+    let repo_cwd = absolute_repo_cwd(repo_cwd)?;
+    required("stage_id", stage_id)?;
+    let state = run_blocking(move || Ok(write(&hub.store, &repo_cwd)?)).await?;
+    Ok(Json(json!(state)))
+}
+
+/// Puts the project in stage mode, or renews its stage under a newer epoch.
+async fn authorize_stage(
+    State(hub): State<Hub>,
+    device: Device,
+    body: Body<AuthorizeStageBody>,
+) -> Reply {
+    let actor = stage_actor(&device);
+    let body = owner_body(device, body)?;
+    // Either would persist an authorization that can never admit planned work.
+    if body.planned_tasks == 0 {
+        return Err(invalid("planned_tasks must be at least 1"));
+    }
+    if body.tickets.is_empty() {
+        return Err(invalid("tickets must name at least one ticket"));
+    }
+    let (repo_cwd, stage_id) = (body.repo_cwd.clone(), body.stage_id.clone());
+    change_stage(hub, &repo_cwd, &stage_id, move |store, repo| {
+        store.authorize_stage(
+            repo,
+            &body.stage_id,
+            body.auth_epoch,
+            body.planned_tasks,
+            &body.tickets,
+            body.cleanup_ticket.as_deref(),
+            &actor,
+        )
+    })
+    .await
+}
+
+/// `null` when the project is not in stage mode.
+async fn stage_state(State(hub): State<Hub>, device: Device, body: Body<StageStateBody>) -> Reply {
+    let body = owner_body(device, body)?;
+    let repo_cwd = absolute_repo_cwd(&body.repo_cwd)?;
+    let state = run_blocking(move || Ok(hub.store.stage_dispatch_state(&repo_cwd)?)).await?;
+    Ok(Json(json!(state)))
+}
+
+async fn reach_stage_endpoint(
+    State(hub): State<Hub>,
+    device: Device,
+    body: Body<ReachEndpointBody>,
+) -> Reply {
+    let actor = stage_actor(&device);
+    let body = owner_body(device, body)?;
+    let (repo_cwd, stage_id) = (body.repo_cwd.clone(), body.stage_id.clone());
+    change_stage(hub, &repo_cwd, &stage_id, move |store, repo| {
+        store.reach_stage_endpoint(repo, &body.stage_id, body.auth_epoch, &actor)
+    })
+    .await
+}
+
+async fn pause_stage(State(hub): State<Hub>, device: Device, body: Body<PauseStageBody>) -> Reply {
+    let actor = stage_actor(&device);
+    let body = owner_body(device, body)?;
+    required("reason", &body.reason)?;
+    let (repo_cwd, stage_id) = (body.repo_cwd.clone(), body.stage_id.clone());
+    change_stage(hub, &repo_cwd, &stage_id, move |store, repo| {
+        let (stage, epoch) = (&body.stage_id, body.auth_epoch);
+        match body.kind {
+            PauseKind::User => store.pause_stage_for_user(repo, stage, epoch, &body.reason, &actor),
+            PauseKind::Fault => {
+                store.pause_stage_for_fault(repo, stage, epoch, &body.reason, &actor)
+            }
+        }
+    })
+    .await
+}
+
+/// Lifts one kind of pause. The other kind stays.
+async fn resume_stage(
+    State(hub): State<Hub>,
+    device: Device,
+    body: Body<ResumeStageBody>,
+) -> Reply {
+    let actor = stage_actor(&device);
+    let body = owner_body(device, body)?;
+    let (repo_cwd, stage_id) = (body.repo_cwd.clone(), body.stage_id.clone());
+    change_stage(hub, &repo_cwd, &stage_id, move |store, repo| {
+        let (stage, epoch) = (&body.stage_id, body.auth_epoch);
+        match body.kind {
+            PauseKind::User => store.resume_stage_user(repo, stage, epoch, &actor),
+            PauseKind::Fault => store.resume_stage_fault(repo, stage, epoch, &actor),
+        }
+    })
+    .await
+}
+
+async fn revoke_stage(
+    State(hub): State<Hub>,
+    device: Device,
+    body: Body<RevokeStageBody>,
+) -> Reply {
+    let actor = stage_actor(&device);
+    let body = owner_body(device, body)?;
+    required("reason", &body.reason)?;
+    let (repo_cwd, stage_id) = (body.repo_cwd.clone(), body.stage_id.clone());
+    change_stage(hub, &repo_cwd, &stage_id, move |store, repo| {
+        store.revoke_stage(repo, &body.stage_id, body.auth_epoch, &body.reason, &actor)
+    })
+    .await
+}
+
+/// Moves the charge of a Run without a result to the infrastructure account. The
+/// reply is the state of the Run's project, which this may have paused.
+async fn correct_stage_outcome(
+    State(hub): State<Hub>,
+    device: Device,
+    body: Body<CorrectStageBody>,
+) -> Reply {
+    let actor = stage_actor(&device);
+    let body = owner_body(device, body)?;
+    required("run_id", &body.run_id)?;
+    let state = run_blocking(move || {
+        let run = hub.runs.get(&body.run_id)?;
+        hub.store.correct_stage_outcome(
+            &body.correction_id,
+            &body.run_id,
+            body.attempt_no,
+            &body.new_outcome,
+            &body.reason,
+            &actor,
+        )?;
+        Ok(hub.store.stage_dispatch_state(&run.repo_cwd)?)
+    })
+    .await?;
+    Ok(Json(json!(state)))
 }
 
 // ---------------------------------------------------------------------------

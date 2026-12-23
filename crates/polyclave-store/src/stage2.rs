@@ -101,6 +101,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "settlement_json",
         "failure_receipt_json",
         "combined_head_sha",
+        "bound_tips_json",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -287,17 +288,18 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            merger_anomaly        TEXT,
            settlement_json       TEXT,
            failure_receipt_json  TEXT,
-           combined_head_sha     TEXT);
+           combined_head_sha     TEXT,
+           bound_tips_json       TEXT);
          INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
                   base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly,settlement_json,
-                  failure_receipt_json,combined_head_sha)
+                  failure_receipt_json,combined_head_sha,bound_tips_json)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
                   base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly,settlement_json,
-                  failure_receipt_json,combined_head_sha
+                  failure_receipt_json,combined_head_sha,bound_tips_json
            FROM pr_gates_parked;
          DROP TABLE pr_gates_parked;
          CREATE INDEX IF NOT EXISTS pr_gates_armed ON pr_gates(auto_merge_armed) WHERE auto_merge_armed = 1;",
@@ -485,7 +487,8 @@ CREATE TABLE IF NOT EXISTS pr_gates (
   created_at            TEXT NOT NULL,
   updated_at            TEXT NOT NULL,
   failure_receipt_json  TEXT,
-  combined_head_sha     TEXT
+  combined_head_sha     TEXT,
+  bound_tips_json       TEXT
 );
 CREATE INDEX IF NOT EXISTS pr_gates_armed ON pr_gates(auto_merge_armed) WHERE auto_merge_armed = 1;
 CREATE TABLE IF NOT EXISTS pr_reviews (
@@ -1903,6 +1906,49 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::NotFound)
+        })
+    }
+
+    /// Records the live `(branch, sha)` tips under which the gate was opened, or
+    /// bound to a combination, with the candidate `head_sha`.
+    pub fn record_pr_gate_tips(
+        &self,
+        gate_id: &str,
+        head_sha: &str,
+        tips: &[(String, String)],
+    ) -> Result<()> {
+        let gate_id = gate_id.to_owned();
+        let record = serde_json::to_string(&(head_sha, tips))?;
+        self.write(move |db| {
+            let changed = db.execute(
+                "UPDATE pr_gates SET bound_tips_json=?2 WHERE id=?1",
+                [&gate_id, &record],
+            )?;
+            if changed == 0 {
+                return Err(Error::NotFound);
+            }
+            Ok(())
+        })
+    }
+
+    /// The tips recorded for the gate's present candidate. `None` when there are
+    /// none, or when the candidate has changed since.
+    pub fn pr_gate_tips(&self, gate_id: &str) -> Result<Option<Vec<(String, String)>>> {
+        let gate_id = gate_id.to_owned();
+        self.read(move |db| {
+            let (head, raw): (String, Option<String>) = db
+                .query_row(
+                    "SELECT head_sha,bound_tips_json FROM pr_gates WHERE id=?1",
+                    [&gate_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(Error::NotFound)?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let (recorded, tips): (String, Vec<(String, String)>) = serde_json::from_str(&raw)?;
+            Ok((recorded == head).then_some(tips))
         })
     }
 

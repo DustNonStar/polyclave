@@ -73,7 +73,7 @@ impl DeliveryTarget {
         }
     }
 
-    fn expected_tips(&self) -> Vec<(&str, &str)> {
+    pub(crate) fn expected_tips(&self) -> Vec<(&str, &str)> {
         match self {
             Self::PerTicketMain {
                 main_branch,
@@ -272,17 +272,32 @@ fn validate_input(target: &DeliveryTarget, candidates: &[StageTicketCandidate]) 
     Ok(())
 }
 
+/// The commit a branch of `repo` is on now. `None` when it does not exist.
+fn read_tip(git: &Path, repo: &Path, branch: &str) -> Verified<Option<String>> {
+    let mut cmd = local_git(git, repo);
+    cmd.args([
+        "show-ref",
+        "--verify",
+        "--hash",
+        &format!("refs/heads/{branch}"),
+    ]);
+    let tip = output(&mut cmd, "read the target branch")?;
+    Ok(tip
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&tip.stdout).trim_end().to_owned()))
+}
+
+/// Like [`read_tip`]. A host that cannot run git also gives `None`.
+pub(crate) fn branch_tip(repo: &Path, branch: &str) -> Option<String> {
+    let git = resolve_cli_binary(Path::new("git")).ok()?;
+    read_tip(&git, repo, branch).ok().flatten()
+}
+
 /// Refuse unless every target branch is still at its expected tip.
 fn check_target(git: &Path, repo: &Path, target: &DeliveryTarget) -> Verified<()> {
     for (branch, expected) in target.expected_tips() {
-        let full = format!("refs/heads/{branch}");
-        let mut cmd = local_git(git, repo);
-        cmd.args(["show-ref", "--verify", "--hash", &full]);
-        let tip = output(&mut cmd, "read the target branch")?;
-        let observed = tip
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&tip.stdout).trim_end().to_owned());
+        let observed = read_tip(git, repo, branch)?;
         if observed.as_deref() != Some(expected) {
             let summary = match &observed {
                 Some(_) => format!("{branch} moved from its expected commit"),
@@ -291,7 +306,7 @@ fn check_target(git: &Path, repo: &Path, target: &DeliveryTarget) -> Verified<()
             return Err(StructuredFailureReceipt {
                 expected_sha: Some(expected.to_owned()),
                 observed_sha: observed,
-                evidence_refs: vec![full],
+                evidence_refs: vec![format!("refs/heads/{branch}")],
                 ..receipt(
                     FailureCategory::TargetMoved,
                     summary,

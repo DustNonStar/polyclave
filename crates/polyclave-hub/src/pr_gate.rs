@@ -3415,6 +3415,12 @@ pub fn admit_pr_gate(
         }
     };
 
+    // Later requests are compared with these tips. Without the record the gate's
+    // own base and head stand in, so a failed write must not stop the gate.
+    if let Some(repo) = &req.repo_cwd {
+        let _ = stage_combination::record_opening_tips(store, &gate, repo, &req.base_branch);
+    }
+
     Ok((gate, selected_reviewers))
 }
 

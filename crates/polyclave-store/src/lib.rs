@@ -45,7 +45,7 @@ pub use stage2::{
     host_check_sandbox_available, ApprovalActor, CouncilCheckpoint, Delivery, GateActionWindow,
     GateSettlement, MergeBranchCleanupRecord, NewCouncil, NewJobBranchPrGate, NewPrGate,
     NewPrGateCheck, NewPrReview, NewProposal, PrGateTestCounts, ProjectBranchCleanupRecord,
-    RunCleanupInfo, ScmCursor, SettlementStep,
+    RunCleanupInfo, ScmCursor, SettlementStep, StageDispatchState,
 };
 pub use stage4::local_embedding;
 pub use test_results::{record_test_result, test_results_for_sha, NewTestResult, TestResultChange};

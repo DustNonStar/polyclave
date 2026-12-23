@@ -20,6 +20,7 @@ mod old_test_rerun;
 mod project_checks;
 mod reconciliation;
 mod stage_combination;
+mod stage_combination_stale_request;
 mod workflow_checks;
 
 #[tokio::test]

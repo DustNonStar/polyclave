@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 mod live_memory;
+mod stage_control;
 
 const OWNER: &str = "owner";
 const RETRO: &str = "/api/stage2/retrospective";
