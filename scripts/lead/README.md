@@ -84,6 +84,27 @@ Use the existing findings and verdict format. When the distinction matters, incl
   - `isolated-homes/`: the per-vendor CLI homes.
 - **Restart** the daemon after merging code that it runs. Stop it at the end of a session if the user asks.
 
+## Waiting for what needs the lead
+
+In `external_hub` mode, after each dispatch start this in the background, one at a time, from the project folder:
+
+```
+polyclaved wait [--repo <path>] [--ack <cursor>] [--timeout-secs <n>]
+```
+
+The default time is 3 hours. When something needs the lead it prints one JSON line and ends. Treat the wake as a hint: read the state of the items before acting. After handling them, pass the `cursor` from that line to the next wait as `--ack`; without it the same items come again. The first wait of a project answers at once (`resync`), also when the item list is empty.
+
+| Exit | Meaning |
+|---|---|
+| 0 | An answer was printed |
+| 124 | Time over |
+| 5 | The project is not under external control at this epoch |
+| 4 | No answer from the daemon for two minutes |
+| 2 | Usage error, or the daemon refused the request (such as a cursor past the journal head) |
+| 1 | Anything else, such as a token without the right to acknowledge |
+
+A daemon restart does not end the wait. It never starts a daemon. It finds the daemon like `wait.sh`: `POLYCLAVE_DAEMON_URL`, else a non-zero `POLYCLAVE_PORT`, else the one running on `POLYCLAVE_STATE_DIR`.
+
 ## Dispatching a batch
 
 All calls send `Authorization: Bearer <token>` and JSON.

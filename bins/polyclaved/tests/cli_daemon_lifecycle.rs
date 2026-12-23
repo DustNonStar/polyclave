@@ -343,3 +343,227 @@ fn service_reports_unsupported_os() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported"));
     }
 }
+
+fn ready_daemon(dir: &std::path::Path, path: &std::ffi::OsStr) -> Daemon {
+    let mut daemon = Daemon(
+        command(dir)
+            .env("POLYCLAVE_PORT", available_port().to_string())
+            .env("PATH", path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // `status` takes the host lock to test it, so it must not run before the
+    // daemon holds it.
+    while !dir.join("daemon.json").exists() {
+        assert!(daemon.0.try_wait().unwrap().is_none(), "startup failed");
+        assert!(Instant::now() < deadline, "daemon did not write metadata");
+        std::thread::yield_now();
+    }
+    while !command(dir)
+        .args(["status", "--json"])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    {
+        assert!(daemon.0.try_wait().unwrap().is_none(), "startup failed");
+        assert!(Instant::now() < deadline, "daemon failed to become ready");
+        std::thread::yield_now();
+    }
+    daemon
+}
+
+fn stop_daemon(dir: &std::path::Path, daemon: &mut Daemon) {
+    assert!(command(dir).arg("stop").status().unwrap().success());
+    assert!(daemon.0.wait().unwrap().success());
+}
+
+fn wait_command(dir: &std::path::Path, repo: &std::path::Path, secs: u32) -> Command {
+    let mut cmd = command(dir);
+    cmd.env_remove("POLYCLAVE_DAEMON_URL")
+        .args(["wait", "--timeout-secs", &secs.to_string(), "--repo"])
+        .arg(repo);
+    cmd
+}
+
+fn answered(code: Option<i32>, stdout: &[u8]) -> Value {
+    assert_eq!(code, Some(0));
+    let text = std::str::from_utf8(stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    serde_json::from_str(text).unwrap()
+}
+
+fn answer_of(mut command: Command) -> Value {
+    let output = command.output().unwrap();
+    answered(output.status.code(), &output.stdout)
+}
+
+fn post(dir: &std::path::Path, path: &str, body: Value) -> Value {
+    let metadata: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("daemon.json")).unwrap()).unwrap();
+    let port = metadata["port"].as_u64().unwrap() as u16;
+    let token = std::fs::read_to_string(dir.join("local-auth.token")).unwrap();
+    let body = body.to_string();
+    let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    write!(socket, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", token.trim(), body.len()).unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+/// Reads diagnostics up to the line that holds `marker`.
+fn read_until(lines: &mut impl std::io::BufRead, marker: &str) {
+    let mut line = String::new();
+    while !line.contains(marker) {
+        line.clear();
+        assert_ne!(lines.read_line(&mut line).unwrap(), 0, "no line: {marker}");
+    }
+}
+
+#[test]
+fn wait_reports_an_ended_run_over_a_daemon_restart() {
+    use polyclave_store::ControlMode;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = scratch.path().join("state");
+    let repo = scratch.path().join("repo");
+    let fake_bin = scratch.path().join("bin");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    std::fs::write(repo.join("hello.txt"), "hello\n").unwrap();
+    for args in [
+        &["init", "-b", "main", "--template="][..],
+        &["config", "user.name", "Wait Test"],
+        &["config", "user.email", "wait@example.invalid"],
+        &["add", "hello.txt"],
+        &["commit", "-m", "initial"],
+    ] {
+        let git = Command::new("git").current_dir(&repo).args(args).output();
+        assert!(git.unwrap().status.success(), "git {args:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = fake_bin.join("codex");
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    std::fs::write(fake_bin.join("codex.cmd"), "@exit /b 1\r\n").unwrap();
+    let path = std::env::join_paths(std::iter::once(fake_bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+
+    let mut daemon = ready_daemon(&state, &path);
+    // The stored spelling need not be the one the CLI sends.
+    let repo_cwd = repo.to_str().unwrap().to_owned();
+    let store = polyclave_store::Store::open(state.join("polyclave.sqlite")).unwrap();
+    let stored = repo_cwd.clone();
+    store
+        .write(move |db| {
+            db.execute_batch(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('api','API','openai_compat','[\"m1\"]','now');",
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('hub','Hub','hub',?1,'api','m1','now')",
+                [&stored],
+            )?;
+            db.execute(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                 VALUES('t1','hub',?1,'wait','{\"allowed_paths\":[\"hello.txt\"]}','explicit_user','active','now','now')",
+                [&stored],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .set_project_control_state(&repo_cwd, ControlMode::ExternalHub, None, Some("lead"))
+        .unwrap();
+
+    // Nothing was confirmed yet, so the first answer comes at once.
+    let first = answer_of(wait_command(&state, &repo, 120));
+    assert_eq!(first["resync"], true);
+    assert_eq!(first["total"], 0);
+
+    let mut waiting = Daemon(
+        wait_command(&state, &repo, 120)
+            .args(["--ack", &first["cursor"].to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut diagnostics = std::io::BufReader::new(waiting.0.stderr.take().unwrap());
+    read_until(&mut diagnostics, "wait: waiting");
+    stop_daemon(&state, &mut daemon);
+    read_until(&mut diagnostics, "no answer");
+    let mut daemon = ready_daemon(&state, &path);
+    let run = post(
+        &state,
+        "/api/runs",
+        json!({"ticket_id":"t1", "hub_session_id":"hub", "request_id":"wait-1",
+               "vendor":"codex", "repo_cwd":repo_cwd, "instructions":"fail",
+               "base_branch":"main"}),
+    );
+    let mut stdout = Vec::new();
+    let mut pipe = waiting.0.stdout.take().unwrap();
+    pipe.read_to_end(&mut stdout).unwrap();
+    let woke = answered(waiting.0.wait().unwrap().code(), &stdout);
+    let item = woke["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == run["id"])
+        .unwrap_or_else(|| panic!("{woke}"));
+    assert_eq!(item["topic"], "run");
+    assert!(!["pending", "running"].contains(&item["status"].as_str().unwrap()));
+
+    // Without an ack the same items come again.
+    let again = answer_of(wait_command(&state, &repo, 120));
+    assert_eq!(again["items"], woke["items"]);
+
+    // A closed stdout ends the command.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut closed = Daemon(
+        wait_command(&state, &repo, 120)
+            .stdout(writer)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(closed.0.wait().unwrap().code(), Some(1));
+
+    let acked = wait_command(&state, &repo, 1)
+        .args(["--ack", &again["cursor"].to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(acked.status.code(), Some(124));
+    assert!(acked.stdout.is_empty());
+
+    let usage = command(&state).args(["wait", "--other"]).output().unwrap();
+    assert_eq!(usage.status.code(), Some(2));
+
+    store
+        .set_project_control_state(&repo_cwd, ControlMode::InternalHub, None, None)
+        .unwrap();
+    let lost = wait_command(&state, &repo, 120).output().unwrap();
+    assert_eq!(lost.status.code(), Some(5));
+    assert!(lost.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("not in external_hub mode"));
+
+    // It never starts a daemon.
+    stop_daemon(&state, &mut daemon);
+    let down = wait_command(&state, &repo, 1).output().unwrap();
+    assert_eq!(down.status.code(), Some(124));
+    assert!(!state.join("daemon.json").exists());
+}

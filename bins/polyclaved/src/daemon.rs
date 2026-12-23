@@ -211,6 +211,11 @@ fn running(state: &Path) -> Result<Metadata, String> {
     }
     Ok(meta)
 }
+/// Port of the daemon that answers on this state directory. Unlike `status`
+/// it never takes the host lock, which would make a starting daemon fail.
+pub(crate) fn running_port(state: &Path) -> Result<u16, String> {
+    running(state).map(|meta| meta.port)
+}
 pub(crate) fn command(args: &[OsString]) -> i32 {
     let status = args[0] == "status";
     let json_output = status && args.len() == 2 && args[1] == "--json";

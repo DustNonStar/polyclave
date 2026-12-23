@@ -6,6 +6,7 @@ mod lead_mcp;
 #[cfg(test)]
 mod lead_mcp_tests;
 mod lead_mcp_tools;
+mod lead_wait_cli;
 mod maintenance;
 mod routes;
 mod service;
@@ -58,6 +59,9 @@ fn main() {
     }
     if args.first().is_some_and(|s| s == "status" || s == "stop") {
         std::process::exit(daemon::command(&args));
+    }
+    if args.first().is_some_and(|s| s == "wait") {
+        std::process::exit(lead_wait_cli::command(&args[1..]));
     }
     let outcome = (|| -> io::Result<()> {
         let state = state_dir()?;

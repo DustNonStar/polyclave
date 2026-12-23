@@ -934,7 +934,7 @@ fn require_allowed_args(args: &Value, tool: &str, allowed: &[&str]) -> Result<()
     Ok(())
 }
 
-fn percent_encode_query_component(input: &str) -> String {
+pub(crate) fn percent_encode_query_component(input: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
