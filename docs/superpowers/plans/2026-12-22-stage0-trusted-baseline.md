@@ -12,7 +12,7 @@
 
 ## Budget (trial values, D19)
 
-Planned Tasks N = 12. Worker 22, review 18, infrastructure faults 3, tidying 0 in this stage. Overall limit 40 started Runs. The first limits were 18, 12 and 30. The user approved the raise on 2026-12-22 and lets the lead raise Run limits itself from now on. The lead records each raise with its reason, and each count, in HANDOFF.md. Ticket `max_runs` is a per-ticket guard, not permission to exceed these limits.
+Planned Tasks N = 12. Worker 24, review 19, infrastructure faults 3, tidying 0 in this stage. Overall limit 43 started Runs. The first limits were 18, 12 and 30. The user approved the raise on 2026-12-22 and lets the lead raise Run limits itself from now on. The lead records each raise with its reason, and each count, in HANDOFF.md. Ticket `max_runs` is a per-ticket guard, not permission to exceed these limits.
 
 | Job | Tasks | Depends on |
 |---|---:|---|
@@ -24,6 +24,7 @@ Planned Tasks N = 12. Worker 22, review 18, infrastructure faults 3, tidying 0 i
 | F `s0-worktree-reclaim` | 2 | A, B |
 | G `s0-disk-limit` | 1 | F |
 | H `s0-ci-split` | 1 | G |
+| I `s0-ci-chrome-updater` | 1 | H |
 
 Inventory of versions, open tickets and unfinished actions is read-only lead work without a Run.
 
@@ -122,6 +123,17 @@ After job G, one Run, commit `ci: test the hub crate in its own job`. Approved b
 - Known and not part of this job: the macOS browser checks usually take 4 to 8 minutes and once took 11.
 
 - `ci_aligned_host_checks_match_github_workflows` in main pins the exact pair of test commands. Extend the pair to the exact set of three and repeat every mutation for the new half. It must stay as strict as today.
+
+Paths: `.github/workflows/check.yml`, `crates/polyclave-hub/src/pr_gate/tests/workflow_checks.rs`.
+
+## Job I · no Chrome updater in the macOS browser checks
+
+After job H, one Run, commit `ci: remove the Chrome updater before the macOS browser checks`.
+
+- Found on 2026-12-22 with Playwright's own log on macOS runners. After a test has closed Chrome, the updater that this Chrome started still holds its output open, and Playwright waits for it: 10 to 60 s often, 300 s at worst. The browser step took 294 to 700 s.
+- Measured on a temporary branch: without `GoogleUpdater.app` inside the Chrome of the runner, four full rounds took 185, 185, 241 and 249 s, each with all 47 checks. Playwright's own Chromium was no way out, its download did not finish in 20 minutes.
+- Add one macOS-only step before the browser checks that removes `GoogleUpdater.app` from `/Applications/Google Chrome.app` on the runner. A Chrome without it is no error. The browser checks, their channel and their count stay as they are. Never do this on a user's machine: not in a script of the repository, not in the host gate.
+- `ci_aligned_host_checks_match_github_workflows` reads every `run:` line. Accept exactly this preparation line there and nothing similar, with a mutation that proves it.
 
 Paths: `.github/workflows/check.yml`, `crates/polyclave-hub/src/pr_gate/tests/workflow_checks.rs`.
 

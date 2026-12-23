@@ -133,14 +133,15 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 22 | 22 |
-| Review | 17 | 18 |
+| Worker | 22 | 24 |
+| Review | 17 | 19 |
 | Infrastructure faults | 0 | 3 |
-| All | 39 | 40 |
+| All | 39 | 43 |
 
 - Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery`, D `s0-ci-speed`, E `s0-remove-weekly-suggestions`, F `s0-worktree-reclaim` and G `s0-disk-limit`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
 - Budget raised from 18, 12 and 30 to 20, 16 and 36 (user, 2026-12-22): F needed a rework and a re-review, and one Review Run was wasted. The user lets the lead decide such raises itself from now on.
-- Job H `s0-ci-split`, ticket t47d5f1e0: merged, see below. It is the last job of stage 0. The report follows.
+- Job H `s0-ci-split`, ticket t47d5f1e0: merged, see below. Job I `s0-ci-chrome-updater` is the last one, then the report follows.
+- Budget raised by the lead from 22, 18 and 40 to 24, 19 and 43 (2026-12-23 UTC): one Run was lost to a wrong Ticket path, and job I removes the cause of the slow macOS browser checks, the updater that Chrome starts.
 - r71db8e01 stopped without a commit. The lead had left the test that pins the CI split out of the paths of ticket t2b9fc950. That ticket is cancelled and t47d5f1e0 replaces it.
 - On 2026-12-23 (UTC) the lead deleted 27 build folders after the approval of the user and a check of identity, Cargo tag, Run state, tracked and open files: the `target` of the 18 stage 0 Worker worktrees, 8 old gate targets and the `target` of the old integration checkout. Free space rose from 255 to 408 GiB. All worktrees and checkouts remain. Not deleted: the `target` of this checkout, the daemon runs from it, and about 770 older worktrees, which need a list and a separate approval.
 - Budget raised by the lead from 20, 16 and 36 to 22, 18 and 40 (2026-12-22): G needed two reworks, and the user approved one more small job H that splits the slowest CI job.
