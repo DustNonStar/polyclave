@@ -11,7 +11,7 @@ Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave,
 | A `s1-lead-wait` | 2 | none |
 | B PerRun inventory, read-only, by the lead | 0 | none |
 | C `s1-local-landing` | 2 | A, B |
-| Small fix: the build sweep counts a failed removal, and the test that hangs in the sandbox | to be planned, first job of the new lead | C |
+| Small fix `s1-sweep-and-sandbox-test` | 2 | C |
 | D onwards, now aimed at one goal first: the host merges GitHub job branches itself. Explicit kind, shared step record for hosted delivery, then callers one by one | to be planned | C |
 
 Jobs from D on get their own section later. They follow the stage 1 row of the roadmap: smallest durable steps for one delivery, the three authorization scopes, the project check list, old-test rerun, then JobBranch from review to cleanup, local before hosted. PerRun is deleted only when every condition of D50 §10 is proven.
@@ -82,6 +82,23 @@ Order from here: C closes these gaps, D makes the kind explicit and recorded at 
 Out of scope: hosted delivery, a change of the default kind, new page elements.
 
 Tests that store or compare paths also run once with the temporary folder behind a link, as on macOS and in CI.
+
+## Small fix · s1-sweep-and-sandbox-test
+
+**Task 1 `fix(core): do not mark build cache sweep partial when a removal failed`**
+
+- In `TurnRunner::sweep_build_caches` (`crates/polyclave-core/src/runner.rs`), `partial` is currently set to `tally.busy || build_dirs.kept.contains_key("busy")`, so a busy item hides a failed removal when zero bytes were freed and prevents the failure from being counted.
+- Apply the same rule as `BuildDirSweep::only_interrupted()`: `partial` is `true` only when a busy gate interrupted work **and** nothing eligible failed (`tally.retained == 0 && build_dirs.eligible == build_dirs.removed`, i.e. `done == eligible` once both passes are combined). Found by review Run `r8219a43d`.
+- Real-path test through `TurnRunner::sweep_build_caches()` (and maintenance result accounting if applicable): when both a busy item and a failed removal occur in the same sweep with zero bytes freed, `partial` is `false` and `done < eligible`; when only a busy item is skipped and nothing failed, `partial` remains `true`.
+- Paths: `crates/polyclave-core/src/runner.rs`, `crates/polyclave-core/src/runs.rs`, `crates/polyclave-core/src/runs/tests/build_sweep.rs`, `crates/polyclave-core/tests/`.
+
+**Task 2 `fix(tests): fail fast or skip hub_close_cancels_active_workers_and_waits_for_settlement in blocked sandboxes`**
+
+- First diagnose why `hub_close_cancels_active_workers_and_waits_for_settlement` (`bins/polyclaved/src/hub_api/tests.rs`) hangs inside a restricted Worker sandbox (it cost 60 and 10 minutes in Job C).
+- Make the test skip or fail fast when the sandbox blocks the required primitive (e.g., loopback bind, nested sandbox-exec, or worker spawn), **without weakening** any assertion, timeout semantics, or coverage on the host.
+- Note: `bins/polyclaved/src/hub_api/tests.rs` is ~397 KB (near the 400 KB privacy-scan limit). Keep edits to `tests.rs` minimal or move/place new helpers/tests under `bins/polyclaved/src/hub_api/tests/`.
+- Real-path test: verify the existing test still exercises the full `Hub::close()` cancellation and settlement path on the host, and add a targeted regression test proving the sandbox-blocked path returns promptly instead of hanging.
+- Paths: `bins/polyclaved/src/hub_api/tests.rs`, `bins/polyclaved/src/hub_api/tests/`.
 
 ## Budget, trial limits
 
