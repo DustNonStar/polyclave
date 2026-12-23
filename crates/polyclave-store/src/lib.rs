@@ -34,7 +34,11 @@ pub mod stage4;
 mod writer;
 
 pub use attempts::{parse_review_report_verdict, RunReportDetails};
-pub use memory::{CandidateMemory, Curator, MemoryAction, MemoryFilter};
+pub use memory::{
+    memory_digest, CandidateMemory, Curator, MemoryAction, MemoryApproval, MemoryFilter,
+    StageRetroCandidate, StageRetroCategory, StageRetroDecision, StageRetroIntake,
+    StageRetroOutcome, StageRetroReview,
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 pub use stage2::{

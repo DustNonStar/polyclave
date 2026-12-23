@@ -1,6 +1,6 @@
 use crate::stage4::{cosine, decode_f32_le, local_embedding, memory_embedding_blob};
 use crate::{decode_enum, enum_value, new_id, now, parse_json, Error, Result, Store};
-use polyclave_proto::{ChangeTopic, MemoryItemDto, MemoryKind, MemoryScope, RunDto};
+use polyclave_proto::{ChangeTopic, MemoryItemDto, MemoryKind, MemoryScope, MemoryStatus, RunDto};
 use rusqlite::{named_params, params, Connection};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -44,6 +44,19 @@ pub(crate) const VERIFIED_MEMORY: &str = "m.status='verified' AND (
     )
 )";
 
+fn validate_memory_text(title: &str, content: &str, tags: &[String]) -> Result<()> {
+    if title.trim().is_empty()
+        || content.trim().is_empty()
+        || content.len() > 16_384
+        || title.len() > 256
+        || tags.len() > 32
+        || tags.iter().any(|t| t.len() > 64)
+    {
+        return Err(Error::Invalid("invalid memory content"));
+    }
+    Ok(())
+}
+
 fn read_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItemDto> {
     Ok(MemoryItemDto {
         id: row.get(0)?,
@@ -70,15 +83,7 @@ fn read_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItemDto> {
 impl Store {
     /// Provenance is derived from the authenticated turn, not the tool arguments.
     pub fn propose_memory(&self, turn_id: i64, input: CandidateMemory) -> Result<MemoryItemDto> {
-        if input.title.trim().is_empty()
-            || input.content.trim().is_empty()
-            || input.content.len() > 16_384
-            || input.title.len() > 256
-            || input.tags.len() > 32
-            || input.tags.iter().any(|t| t.len() > 64)
-        {
-            return Err(Error::Invalid("invalid memory content"));
-        }
+        validate_memory_text(&input.title, &input.content, &input.tags)?;
         self.write(move |db| {
             use rusqlite::OptionalExtension;
             let source: Option<(String,String,String)> = db.query_row(
@@ -269,14 +274,178 @@ pub enum MemoryAction {
 }
 
 // Provenance also protects older user corrections and host facts without an explicit flag.
+// Only an approval that names the lowering can switch that provenance rule off.
 fn requires_user_confirmation(item: &MemoryItemDto) -> bool {
-    matches!(item.created_by.as_str(), "user" | "host")
-        || item
-            .evidence
-            .as_ref()
-            .and_then(|e| e.get("requires_user_confirmation"))
-            .and_then(Value::as_bool)
-            == Some(true)
+    if evidence_flag(item, "requires_user_confirmation") {
+        return true;
+    }
+    matches!(item.created_by.as_str(), "user" | "host") && !evidence_flag(item, PROTECTION_LOWERED)
+}
+
+const PROTECTION_LOWERED: &str = "protection_lowered";
+/// Ids of protected records whose topic an explicit user approval released.
+const PROTECTION_RELEASED: &str = "protection_released";
+
+fn evidence_field<'a>(item: &'a MemoryItemDto, name: &str) -> Option<&'a Value> {
+    item.evidence.as_ref().and_then(|e| e.get(name))
+}
+
+fn evidence_flag(item: &MemoryItemDto, name: &str) -> bool {
+    evidence_field(item, name).and_then(Value::as_bool) == Some(true)
+}
+
+fn evidence_text<'a>(item: &'a MemoryItemDto, name: &str) -> Option<&'a str> {
+    evidence_field(item, name).and_then(Value::as_str)
+}
+
+/// Case and punctuation do not make a new topic.
+fn normalize_key(raw: &str) -> String {
+    let key = raw
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    if key.is_empty() {
+        raw.trim().to_owned()
+    } else {
+        key
+    }
+}
+
+/// Whitespace only: numbers, case and negation are part of a conclusion.
+fn normalize_text(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn same_topic(a: &MemoryItemDto, b: &MemoryItemDto) -> bool {
+    // Records without a controlled key are addressed by title, so renaming the
+    // key alone cannot move a rule away from its protected predecessor.
+    let keys = |item: &MemoryItemDto| {
+        [
+            Some(normalize_key(&item.title)),
+            evidence_text(item, "topic_key").map(normalize_key),
+        ]
+    };
+    let other = keys(b);
+    keys(a)
+        .iter()
+        .flatten()
+        .any(|key| other.iter().flatten().any(|k| k == key))
+}
+
+fn condition(item: &MemoryItemDto) -> Option<String> {
+    evidence_text(item, "applies_when").map(normalize_text)
+}
+
+/// Digest of everything a reviewer or user approves. Citations are left out:
+/// another source for the same text does not change what was approved.
+pub fn memory_digest(item: &MemoryItemDto) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bound = serde_json::to_string(&json!([
+        item.scope,
+        item.repo_cwd,
+        item.kind,
+        item.title,
+        item.content,
+        item.tags,
+        evidence_text(item, "topic_key"),
+        evidence_text(item, "applies_when"),
+        requires_user_confirmation(item),
+    ]))?;
+    Ok(format!("{:x}", Sha256::digest(bound.as_bytes())))
+}
+
+/// A user's approval of the exact versions they were shown. Like [`Curator`],
+/// it is built by the host from an authenticated user action, never by a tool.
+#[derive(Clone, Debug)]
+pub struct MemoryApproval {
+    candidate: (String, String),
+    prior: Option<(String, String)>,
+    lower_protection: bool,
+}
+
+impl MemoryApproval {
+    /// `prior` is the active item to replace; `None` approves a plain commit.
+    pub fn new(candidate: &MemoryItemDto, prior: Option<&MemoryItemDto>) -> Result<Self> {
+        let bind = |item: &MemoryItemDto| Ok::<_, Error>((item.id.clone(), memory_digest(item)?));
+        Ok(Self {
+            candidate: bind(candidate)?,
+            prior: prior.map(bind).transpose()?,
+            lower_protection: false,
+        })
+    }
+
+    /// The user explicitly agreed that later versions need no user confirmation.
+    pub fn lowering_protection(mut self) -> Self {
+        self.lower_protection = true;
+        self
+    }
+}
+
+fn load_memory(db: &Connection, id: &str) -> Result<MemoryItemDto> {
+    use rusqlite::OptionalExtension;
+    db.query_row(
+        &format!("SELECT {COLUMNS} FROM memory_items m WHERE m.id=?1"),
+        [id],
+        read_memory,
+    )
+    .optional()?
+    .ok_or(Error::NotFound)
+}
+
+/// Other items in the same scope plus global ones, oldest first. Run history
+/// is per Run and never competes with a rule.
+fn neighbours(db: &Connection, item: &MemoryItemDto) -> Result<Vec<MemoryItemDto>> {
+    if item.scope == MemoryScope::Run {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(&format!(
+        "SELECT {COLUMNS} FROM memory_items m WHERE m.id!=?1 AND (m.scope='global'
+           OR (m.scope='project' AND ?2='project' AND m.repo_cwd=?3)) ORDER BY m.rowid"
+    ))?;
+    let items = stmt
+        .query_map(
+            params![item.id, enum_value(item.scope)?, item.repo_cwd],
+            read_memory,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(items)
+}
+
+/// Published protected records on this topic, including archived and replaced
+/// ones: ending a rule does not lift the confirmation its topic needs.
+fn topic_protection(item: &MemoryItemDto, others: &[MemoryItemDto]) -> Vec<String> {
+    let published = || {
+        others
+            .iter()
+            .filter(|o| o.status != MemoryStatus::Candidate)
+    };
+    let released: Vec<&str> = published()
+        .filter_map(|o| evidence_field(o, PROTECTION_RELEASED)?.as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    published()
+        .filter(|o| {
+            requires_user_confirmation(o)
+                && same_topic(item, o)
+                && !released.contains(&o.id.as_str())
+        })
+        .map(|o| o.id.clone())
+        .collect()
+}
+
+/// Two rules with a controlled key may not both be active for one condition.
+/// Titles alone are too vague to refuse older free-text records.
+fn competes_with_active(item: &MemoryItemDto, active: &MemoryItemDto) -> bool {
+    let (a, b) = (condition(item), condition(active));
+    active.status == MemoryStatus::Verified
+        && active.scope == item.scope
+        && (evidence_text(item, "topic_key").is_some()
+            || evidence_text(active, "topic_key").is_some())
+        && same_topic(item, active)
+        && (a.is_none() || b.is_none() || a == b)
 }
 
 fn authorize_curation(item: &MemoryItemDto, repo: &str, actor: Curator) -> Result<()> {
@@ -332,53 +501,159 @@ impl Store {
         action: MemoryAction,
     ) -> Result<MemoryItemDto> {
         let (repo, id) = (repo.to_owned(), id.to_owned());
-        self.write(move|db|{
-            use rusqlite::OptionalExtension;
-            let existing=db.query_row(&format!("SELECT {COLUMNS} FROM memory_items m WHERE m.id=?1"),[&id],read_memory)
-                .optional()?.ok_or(Error::NotFound)?;
-            authorize_curation(&existing, &repo, actor)?;
-            let stamp=now(db)?;
-            let blob = memory_embedding_blob(&existing.title, &existing.content, &existing.tags);
-            match action {
-                MemoryAction::Commit=>{
-                    if existing.status!=polyclave_proto::MemoryStatus::Candidate{return Err(Error::ConflictError);}
-                    db.execute("UPDATE memory_items SET status='verified',embedding_blob=COALESCE(embedding_blob,?3),updated_at=?2 WHERE id=?1",params![id,stamp,blob])?;
-                },
-                MemoryAction::Supersede(prior)=>{
-                    if id==prior || existing.status!=polyclave_proto::MemoryStatus::Candidate {return Err(Error::ConflictError);}
-                    let old=db.query_row(&format!("SELECT {COLUMNS} FROM memory_items m WHERE m.id=?1"),[&prior],read_memory)
-                        .optional()?.ok_or(Error::NotFound)?;
-                    authorize_curation(&old, &repo, actor)?;
-                    if old.scope!=existing.scope || old.repo_cwd!=existing.repo_cwd || old.kind!=existing.kind ||
-                        old.status!=polyclave_proto::MemoryStatus::Verified{
-                        return Err(Error::ConflictError);
-                    }
-                    // Confirming this version does not grant permission to downgrade future versions.
-                    // Carry the guard forward, never the old item's evidence or provenance.
-                    let inherited = if requires_user_confirmation(&old) {
-                        let mut evidence = existing.evidence.unwrap_or_else(|| json!({}));
-                        let fields = evidence.as_object_mut().ok_or(Error::ConflictError)?;
-                        fields.insert("requires_user_confirmation".into(), Value::Bool(true));
-                        Some(serde_json::to_string(&evidence)?)
-                    } else {
-                        None
-                    };
-                    db.execute("UPDATE memory_items SET status='superseded',updated_at=?2 WHERE id=?1",params![prior,stamp])?;
-                    publish_memory(db,&prior)?;
-                    db.execute("UPDATE memory_items SET status='verified',supersedes_id=?2,embedding_blob=COALESCE(embedding_blob,?4),
-                        evidence_json=COALESCE(?5,evidence_json),updated_at=?3 WHERE id=?1",params![id,prior,stamp,blob,inherited])?;
-                },
-                MemoryAction::Archive=>{
-                    if matches!(existing.status,polyclave_proto::MemoryStatus::Archived|polyclave_proto::MemoryStatus::Superseded){
-                        return Err(Error::ConflictError);
-                    }
-                    db.execute("UPDATE memory_items SET status='archived',updated_at=?2 WHERE id=?1",params![id,stamp])?;
+        self.write(move |db| curate(db, &repo, &id, actor, action, false))
+    }
+
+    /// Commit or supersede with a user approval that holds only for the exact
+    /// versions it was built from. Any change since then refuses the approval.
+    pub fn curate_memory_approved(
+        &self,
+        repo: &str,
+        approval: MemoryApproval,
+    ) -> Result<MemoryItemDto> {
+        let repo = repo.to_owned();
+        self.write(move |db| {
+            for (id, digest) in std::iter::once(&approval.candidate).chain(&approval.prior) {
+                if memory_digest(&load_memory(db, id)?)? != *digest {
+                    return Err(Error::ConflictError);
                 }
             }
-            publish_memory(db,&id)
+            let action = match approval.prior {
+                Some((prior, _)) => MemoryAction::Supersede(prior),
+                None => MemoryAction::Commit,
+            };
+            curate(
+                db,
+                &repo,
+                &approval.candidate.0,
+                Curator::User,
+                action,
+                approval.lower_protection,
+            )
         })
     }
 }
+
+/// The one publication check. Runs inside the caller's write transaction, so
+/// both versions, their protection and the active set are read consistently.
+fn curate(
+    db: &Connection,
+    repo: &str,
+    id: &str,
+    actor: Curator,
+    action: MemoryAction,
+    lower_protection: bool,
+) -> Result<MemoryItemDto> {
+    let item = load_memory(db, id)?;
+    authorize_curation(&item, repo, actor)?;
+    let stamp = now(db)?;
+    let prior = match action {
+        MemoryAction::Archive => {
+            if matches!(
+                item.status,
+                MemoryStatus::Archived | MemoryStatus::Superseded
+            ) {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "UPDATE memory_items SET status='archived',updated_at=?2 WHERE id=?1",
+                params![id, stamp],
+            )?;
+            return publish_memory(db, id);
+        }
+        MemoryAction::Commit => None,
+        MemoryAction::Supersede(prior) if prior == id => return Err(Error::ConflictError),
+        MemoryAction::Supersede(prior) => Some(load_memory(db, &prior)?),
+    };
+    if item.status != MemoryStatus::Candidate {
+        return Err(Error::ConflictError);
+    }
+    if let Some(old) = &prior {
+        authorize_curation(old, repo, actor)?;
+        if old.scope != item.scope
+            || old.repo_cwd != item.repo_cwd
+            || old.kind != item.kind
+            || old.status != MemoryStatus::Verified
+        {
+            return Err(Error::ConflictError);
+        }
+    }
+    let prior_id = prior.as_ref().map(|old| old.id.as_str());
+    let others = neighbours(db, &item)?;
+    if others
+        .iter()
+        .any(|o| Some(o.id.as_str()) != prior_id && competes_with_active(&item, o))
+    {
+        return Err(Error::ConflictError);
+    }
+    let mut protection = topic_protection(&item, &others);
+    if let Some(old) = prior.as_ref().filter(|old| requires_user_confirmation(old)) {
+        if !protection.contains(&old.id) {
+            protection.push(old.id.clone());
+        }
+    }
+    if actor != Curator::User && (!protection.is_empty() || !hub_may_review(&item)) {
+        return Err(Error::ConflictError);
+    }
+
+    // Committing a retrospective lesson is the Hub's review of it; record that.
+    let hub_signed = (actor == Curator::Hub
+        && evidence_text(&item, "source") == Some(RETROSPECTIVE))
+    .then(|| memory_digest(&item))
+    .transpose()?;
+    // Confirming this version does not grant permission to downgrade future versions.
+    // Carry the guard forward, never the old item's evidence or provenance.
+    let evidence = if lower_protection {
+        Some(edit_evidence(&item, |fields| {
+            fields.insert("requires_user_confirmation".into(), Value::Bool(false));
+            fields.insert(PROTECTION_LOWERED.into(), Value::Bool(true));
+            fields.insert(PROTECTION_RELEASED.into(), json!(protection));
+        })?)
+    } else if !protection.is_empty() || evidence_field(&item, CURATION_STATE).is_some() {
+        Some(edit_evidence(&item, |fields| {
+            if !protection.is_empty() {
+                fields.insert("requires_user_confirmation".into(), Value::Bool(true));
+            }
+            if let Some(digest) = hub_signed {
+                fields.insert(
+                    "review".into(),
+                    json!({"reviewer_role": "hub", "content_digest": digest}),
+                );
+            }
+        })?)
+    } else {
+        None
+    };
+    if let Some(prior) = prior_id {
+        db.execute(
+            "UPDATE memory_items SET status='superseded',updated_at=?2 WHERE id=?1",
+            params![prior, stamp],
+        )?;
+        publish_memory(db, prior)?;
+    }
+    let blob = memory_embedding_blob(&item.title, &item.content, &item.tags);
+    db.execute(
+        "UPDATE memory_items SET status='verified',supersedes_id=COALESCE(?2,supersedes_id),
+           embedding_blob=COALESCE(embedding_blob,?4),evidence_json=COALESCE(?5,evidence_json),
+           updated_at=?3 WHERE id=?1",
+        params![id, prior_id, stamp, blob, evidence.map(|e| e.to_string())],
+    )?;
+    publish_memory(db, id)
+}
+
+/// Evidence of an item about to change state, without the open-review markers.
+fn edit_evidence(
+    item: &MemoryItemDto,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> Result<Value> {
+    let mut evidence = item.evidence.clone().unwrap_or_else(|| json!({}));
+    let fields = evidence.as_object_mut().ok_or(Error::ConflictError)?;
+    fields.remove(CURATION_STATE);
+    fields.remove(CONFLICTS_WITH);
+    edit(fields);
+    Ok(evidence)
+}
+
 fn publish_memory(db: &Connection, id: &str) -> Result<MemoryItemDto> {
     let item = db.query_row(
         &format!("SELECT {COLUMNS} FROM memory_items m WHERE m.id=?1"),
@@ -427,4 +702,418 @@ impl Store {
             publish_memory(db,&id)
         })
     }
+}
+
+const CURATION_STATE: &str = "curation_state";
+const CONFLICTS_WITH: &str = "conflicts_with";
+const RETROSPECTIVE: &str = "stage_retrospective";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StageRetroCategory {
+    Engineering,
+    Review,
+    Scheduling,
+    Direction,
+    Permission,
+    MandatoryGate,
+}
+
+/// Reuse of a review receipt. The reviewer's role and project come from the
+/// session ledger; the digest binds the receipt to one text, scope and condition.
+#[derive(Clone, Debug)]
+pub struct StageRetroReview {
+    pub reviewer_session_id: String,
+    pub content_digest: String,
+}
+
+/// One lesson from a report. The host fills in the identities and event key.
+#[derive(Clone, Debug)]
+pub struct StageRetroCandidate {
+    /// Stable per lesson: a replay of the event sends the same key and content.
+    pub source_event_key: String,
+    pub source_run_id: Option<String>,
+    pub author_session_id: String,
+    pub scope: MemoryScope,
+    pub kind: MemoryKind,
+    pub category: StageRetroCategory,
+    /// Asks for user confirmation even when the category would not.
+    pub protected: bool,
+    pub topic_key: String,
+    pub applies_when: Option<String>,
+    pub title: String,
+    /// The conclusion. Values and negation belong here, not in the topic key.
+    pub content: String,
+    pub tags: Vec<String>,
+    pub evidence_refs: Vec<String>,
+    pub review: Option<StageRetroReview>,
+}
+
+impl StageRetroCandidate {
+    fn needs_user(&self) -> bool {
+        self.protected
+            || self.scope == MemoryScope::Global
+            || matches!(
+                self.category,
+                StageRetroCategory::Direction
+                    | StageRetroCategory::Permission
+                    | StageRetroCategory::MandatoryGate
+            )
+            || matches!(
+                self.kind,
+                MemoryKind::Decision | MemoryKind::Constraint | MemoryKind::Preference
+            )
+    }
+
+    /// The unsaved item, so reviewers and the store digest the same fields.
+    fn draft(&self, repo: &str) -> MemoryItemDto {
+        MemoryItemDto {
+            id: String::new(),
+            scope: self.scope,
+            repo_cwd: (self.scope != MemoryScope::Global).then(|| repo.to_owned()),
+            kind: self.kind,
+            title: self.title.clone(),
+            content: self.content.clone(),
+            tags: self.tags.clone(),
+            evidence: Some(json!({
+                "source": RETROSPECTIVE,
+                "topic_key": normalize_key(&self.topic_key),
+                "applies_when": self.applies_when.as_deref().map(normalize_text),
+                "requires_user_confirmation": self.needs_user(),
+                "sources": [],
+            })),
+            status: MemoryStatus::Candidate,
+            supersedes_id: None,
+            created_by: String::new(),
+            source_run_id: self.source_run_id.clone(),
+            source_turn_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    /// What a reviewer of this lesson must sign in [`StageRetroReview`].
+    pub fn digest(&self, repo: &str) -> Result<String> {
+        memory_digest(&self.draft(repo))
+    }
+
+    fn validate(&self) -> Result<()> {
+        validate_memory_text(&self.title, &self.content, &self.tags)?;
+        let bounded = |s: &str, max: usize| !s.trim().is_empty() && s.len() <= max;
+        if !bounded(&self.source_event_key, 256)
+            || !bounded(&self.topic_key, 128)
+            || self.applies_when.as_deref().is_some_and(|c| !bounded(c, 1024))
+            || self.evidence_refs.len() > 32
+            || self.evidence_refs.iter().any(|r| !bounded(r, 1024))
+            // Run facts and receipts come from the host's own checks only.
+            || self.scope == MemoryScope::Run
+            || self.kind == MemoryKind::Receipt
+        {
+            return Err(Error::Invalid("invalid stage retrospective candidate"));
+        }
+        Ok(())
+    }
+}
+
+/// How the lesson was matched against the ledger.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StageRetroIntake {
+    Created,
+    /// The event was filed before; nothing was added.
+    Replayed,
+    /// An item with the same conclusion gained this source as a citation.
+    Merged,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StageRetroOutcome {
+    /// Verified by this call: independently reviewed, cited, no conflict.
+    Promoted,
+    /// Candidate: evidence or an independent qualified review is missing.
+    NeedsReview,
+    /// Candidate: only the user can confirm it.
+    AwaitingUser,
+    /// Candidate: the named item reaches another conclusion on this topic.
+    Conflict { with: String },
+    /// The item had already left the candidate state, which is kept.
+    AlreadyDecided,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StageRetroDecision {
+    pub item: MemoryItemDto,
+    pub intake: StageRetroIntake,
+    pub outcome: StageRetroOutcome,
+}
+
+fn sources(item: &MemoryItemDto) -> &[Value] {
+    evidence_field(item, "sources")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn cited(item: &MemoryItemDto) -> bool {
+    sources(item).iter().any(|s| {
+        s["evidence_refs"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty())
+    })
+}
+
+/// The Hub may not sign off a retrospective lesson it co-wrote or that cites
+/// nothing. Other candidates keep their existing rule.
+fn hub_may_review(item: &MemoryItemDto) -> bool {
+    evidence_text(item, "source") != Some(RETROSPECTIVE)
+        || (cited(item) && sources(item).iter().all(|s| s["author_role"] != "hub"))
+}
+
+/// Role, author label and project of a session, from the ledger.
+fn session_actor(db: &Connection, session: &str) -> Result<Option<(String, String, String)>> {
+    use rusqlite::OptionalExtension;
+    Ok(db
+        .query_row(
+            "SELECT role,COALESCE(vendor,role),repo_cwd FROM sessions WHERE id=?1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
+/// D15's scope table: a Manager or Hub of this project that wrote no part of it.
+fn qualified_review(
+    db: &Connection,
+    repo: &str,
+    item: &MemoryItemDto,
+    review: &StageRetroReview,
+) -> Result<Option<Value>> {
+    let Some((role, _, project)) = session_actor(db, &review.reviewer_session_id)? else {
+        return Ok(None);
+    };
+    let independent = sources(item).iter().all(|s| {
+        s["author_session_id"] != review.reviewer_session_id.as_str()
+            && !(role == "hub" && s["author_role"] == "hub")
+    });
+    if !matches!(role.as_str(), "hub" | "manager")
+        || project != repo
+        || !independent
+        || review.content_digest != memory_digest(item)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "reviewer_session_id": review.reviewer_session_id,
+        "reviewer_role": role,
+        "content_digest": review.content_digest,
+    })))
+}
+
+impl Store {
+    /// File one stage lesson. Writes only the ledger, never the repository.
+    /// Reusing an event key for different content is refused as a conflict.
+    pub fn curate_stage_retrospective(
+        &self,
+        repo: &str,
+        candidate: StageRetroCandidate,
+    ) -> Result<StageRetroDecision> {
+        candidate.validate()?;
+        let repo = repo.to_owned();
+        self.write(move |db| file_lesson(db, &repo, &candidate))
+    }
+}
+
+fn file_lesson(
+    db: &Connection,
+    repo: &str,
+    candidate: &StageRetroCandidate,
+) -> Result<StageRetroDecision> {
+    use rusqlite::OptionalExtension;
+    let review = candidate.review.as_ref();
+    let (role, author, project) =
+        session_actor(db, &candidate.author_session_id)?.ok_or(Error::NotFound)?;
+    if project != repo {
+        return Err(Error::ConflictError);
+    }
+    if let Some(run) = &candidate.source_run_id {
+        let (run_repo, worker): (String, String) = db
+            .query_row(
+                "SELECT repo_cwd,worker_session_id FROM runs WHERE id=?1",
+                [run],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        if run_repo != repo || (role == "worker" && worker != candidate.author_session_id) {
+            return Err(Error::ConflictError);
+        }
+    }
+
+    let draft = candidate.draft(repo);
+    let source = json!({
+        "event_key": candidate.source_event_key,
+        "content_digest": memory_digest(&draft)?,
+        "repo_cwd": repo,
+        "run_id": candidate.source_run_id,
+        "author": author,
+        "author_role": role,
+        "author_session_id": candidate.author_session_id,
+        "evidence_refs": candidate.evidence_refs,
+    });
+    let others = neighbours(db, &draft)?;
+
+    for item in others.iter().filter(|o| o.scope == draft.scope) {
+        let known = sources(item)
+            .iter()
+            .find(|s| s["event_key"] == source["event_key"] && s["repo_cwd"] == repo);
+        if let Some(known) = known {
+            if known["content_digest"] != source["content_digest"] {
+                return Err(Error::ConflictError);
+            }
+            return settle_lesson(db, repo, item.clone(), review, StageRetroIntake::Replayed);
+        }
+    }
+
+    // The same conclusion only gains a citation. A lesson that needs the user
+    // never hides inside an ordinary item, and a candidate without recorded
+    // authors cannot take part in the independence check.
+    let same: Vec<&MemoryItemDto> = others
+        .iter()
+        .filter(|o| {
+            o.scope == draft.scope
+                && o.kind == draft.kind
+                && same_topic(o, &draft)
+                && condition(o) == condition(&draft)
+                && normalize_text(&o.content) == normalize_text(&draft.content)
+                && (requires_user_confirmation(o) || !candidate.needs_user())
+                && o.evidence.as_ref().is_none_or(Value::is_object)
+        })
+        .collect();
+    let target = same
+        .iter()
+        .find(|o| o.status == MemoryStatus::Verified)
+        .or_else(|| {
+            same.iter()
+                .find(|o| o.status == MemoryStatus::Candidate && !sources(o).is_empty())
+        });
+    if let Some(&item) = target {
+        let mut all = sources(item).to_vec();
+        all.push(source);
+        let mut item = item.clone();
+        let mut evidence = item.evidence.take().unwrap_or_else(|| json!({}));
+        evidence["sources"] = Value::Array(all);
+        item.evidence = Some(evidence);
+        return settle_lesson(db, repo, item, review, StageRetroIntake::Merged);
+    }
+
+    let id = new_id('m');
+    let mut evidence = draft.evidence.unwrap_or_else(|| json!({}));
+    evidence["sources"] = json!([source]);
+    db.execute(
+        "INSERT INTO memory_items(id,scope,repo_cwd,kind,title,content,tags_json,evidence_json,status,
+           created_by,source_run_id,embedding_blob,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'candidate',?9,?10,?11,?12,?12)",
+        params![
+            id,
+            enum_value(draft.scope)?,
+            draft.repo_cwd,
+            enum_value(draft.kind)?,
+            draft.title,
+            draft.content,
+            serde_json::to_string(&draft.tags)?,
+            evidence.to_string(),
+            author,
+            draft.source_run_id,
+            memory_embedding_blob(&draft.title, &draft.content, &draft.tags),
+            now(db)?
+        ],
+    )?;
+    let item = load_memory(db, &id)?;
+    settle_lesson(db, repo, item, review, StageRetroIntake::Created)
+}
+
+/// Decide the state of a filed lesson and save it only if something changed.
+/// `item` may carry a citation that is not stored yet.
+fn settle_lesson(
+    db: &Connection,
+    repo: &str,
+    mut item: MemoryItemDto,
+    review: Option<&StageRetroReview>,
+    intake: StageRetroIntake,
+) -> Result<StageRetroDecision> {
+    let mut outcome = StageRetroOutcome::AlreadyDecided;
+    if item.status == MemoryStatus::Candidate {
+        let others = neighbours(db, &item)?;
+        let protected =
+            requires_user_confirmation(&item) || !topic_protection(&item, &others).is_empty();
+        // Conditions are free text: a different one does not prove the rules
+        // are disjoint, so any open or active item on the topic stops promotion.
+        let on_topic: Vec<_> = others
+            .iter()
+            .filter(|o| {
+                matches!(o.status, MemoryStatus::Verified | MemoryStatus::Candidate)
+                    && same_topic(&item, o)
+            })
+            .collect();
+        let rival = on_topic
+            .iter()
+            .filter(|o| normalize_text(&o.content) != normalize_text(&item.content))
+            .max_by_key(|o| o.status == MemoryStatus::Verified)
+            .map(|o| o.id.clone());
+        let duplicate = on_topic.iter().any(|o| o.status == MemoryStatus::Verified);
+        let mut signed = None;
+        outcome = if let Some(with) = rival {
+            StageRetroOutcome::Conflict { with }
+        } else if protected {
+            StageRetroOutcome::AwaitingUser
+        } else {
+            if let Some(review) = review.filter(|_| cited(&item) && !duplicate) {
+                signed = qualified_review(db, repo, &item, review)?;
+            }
+            if signed.is_some() {
+                StageRetroOutcome::Promoted
+            } else {
+                StageRetroOutcome::NeedsReview
+            }
+        };
+        item.evidence = Some(edit_evidence(&item, |fields| {
+            if protected {
+                fields.insert("requires_user_confirmation".into(), Value::Bool(true));
+            }
+            if let StageRetroOutcome::Conflict { with } = &outcome {
+                fields.insert(CONFLICTS_WITH.into(), json!(with));
+            }
+            let state = match &outcome {
+                StageRetroOutcome::Conflict { .. } => Some("conflict"),
+                StageRetroOutcome::AwaitingUser => Some("awaiting_user"),
+                StageRetroOutcome::NeedsReview => Some("needs_review"),
+                StageRetroOutcome::Promoted | StageRetroOutcome::AlreadyDecided => None,
+            };
+            if let Some(state) = state {
+                fields.insert(CURATION_STATE.into(), json!(state));
+            }
+            if let Some(signed) = signed {
+                fields.insert("review".into(), signed);
+            }
+        })?);
+        if outcome == StageRetroOutcome::Promoted {
+            item.status = MemoryStatus::Verified;
+        }
+    }
+    let stored = load_memory(db, &item.id)?;
+    if stored.evidence != item.evidence || stored.status != item.status {
+        db.execute(
+            "UPDATE memory_items SET status=?2,evidence_json=?3,updated_at=?4 WHERE id=?1",
+            params![
+                item.id,
+                enum_value(item.status)?,
+                item.evidence.as_ref().map(Value::to_string),
+                now(db)?
+            ],
+        )?;
+        item = publish_memory(db, &item.id)?;
+    }
+    Ok(StageRetroDecision {
+        item,
+        intake,
+        outcome,
+    })
 }
