@@ -45,7 +45,9 @@ pub mod stage_combination;
 mod test_summary;
 use candidate::{CandidateReview, ReviewAnchor};
 use stage_combination::{escalation_receipt, gate_receipt, scope_receipt};
-pub use stage_combination::{verify_and_record_stage_combination, StageCombinationError};
+pub use stage_combination::{
+    is_combined_candidate, verify_and_materialize_stage_combination, StageCombinationError,
+};
 
 const MAX_REVISE_ROUNDS: u32 = 2;
 
@@ -816,14 +818,11 @@ pub struct HostCheckCommand {
 
 impl HostCheckCommand {
     pub fn display_command(&self) -> String {
-        let mut parts = Vec::with_capacity(1 + self.args.len());
-        parts.push(self.program.as_str());
-        parts.extend(self.args.iter().map(String::as_str));
-        let joined = parts.join(" ");
-        match self.workdir_rel.as_deref() {
-            Some(dir) => format!("{dir}: {joined}"),
-            None => joined,
-        }
+        polyclave_store::check_display_command(
+            &self.program,
+            &self.args,
+            self.workdir_rel.as_deref(),
+        )
     }
 }
 
@@ -4690,6 +4689,18 @@ async fn execute_job_branch_gate(
     mut req: RunPrGateRequest,
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
+    // A Worker fix on top of a combined commit would no longer be the verified
+    // combination. The fix belongs in its Ticket, followed by a new combination.
+    let combined_deps;
+    let deps = if is_combined_candidate(&deps.store, &gate)? {
+        combined_deps = PrGateDeps {
+            worker_revise: None,
+            ..deps.clone()
+        };
+        &combined_deps
+    } else {
+        deps
+    };
     let notice_hub = req
         .hub_session_id
         .clone()

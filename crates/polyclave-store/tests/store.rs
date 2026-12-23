@@ -5623,6 +5623,73 @@ fn notification_delivery_is_read_from_one_moment() {
 }
 
 #[test]
+fn failure_receipt_is_replaced_by_every_escalation() {
+    use polyclave_proto::delivery_receipt::{
+        FailureCategory, ProtectedActionTier, StructuredFailureReceipt,
+    };
+    let receipt = |category| StructuredFailureReceipt {
+        category,
+        tier: ProtectedActionTier::Ordinary,
+        summary: "stopped".into(),
+        affected_paths: Vec::new(),
+        expected_sha: None,
+        observed_sha: None,
+        recoverable: true,
+        next_action: "look".into(),
+        evidence_refs: Vec::new(),
+        recorded_at: "2026-12-23T00:00:00.000Z".into(),
+    };
+    for armed in [false, true] {
+        let (_dir, store) = fixture();
+        let gate = store
+            .create_pr_gate(NewPrGate {
+                run_id: "run".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/x".into(),
+                base_sha: "base".into(),
+                head_sha: "head".into(),
+                touched_paths: vec![],
+            })
+            .unwrap();
+        let stale = receipt(FailureCategory::HostCheckFailed);
+        store
+            .record_pr_gate_check_failure(&gate.id, "check failed", &stale)
+            .unwrap();
+        // Another status keeps the reason; only an escalation has its own.
+        store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+            .unwrap();
+        assert_eq!(
+            store.pr_gate_failure_receipt(&gate.id).unwrap(),
+            Some(stale)
+        );
+        if armed {
+            store
+                .write(|db| {
+                    db.execute(
+                        "UPDATE pr_gates SET status='auto_merge_armed', auto_merge_armed=1",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let moved = receipt(FailureCategory::TargetMoved);
+            let stopped = store.disarm_and_escalate(&gate.id, "head", &moved).unwrap();
+            assert_eq!(stopped.status, PrGateStatus::Escalated);
+            assert_eq!(
+                store.pr_gate_failure_receipt(&gate.id).unwrap(),
+                Some(moved)
+            );
+        } else {
+            store
+                .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
+                .unwrap();
+            assert_eq!(store.pr_gate_failure_receipt(&gate.id).unwrap(), None);
+        }
+    }
+}
+
+#[test]
 fn failure_receipt_and_combined_head_upgrade_a_legacy_ledger_and_round_trip() {
     use polyclave_proto::delivery_receipt::{
         FailureCategory, ProtectedActionTier, StructuredFailureReceipt,

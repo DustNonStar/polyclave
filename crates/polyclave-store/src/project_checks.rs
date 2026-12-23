@@ -61,6 +61,74 @@ pub struct ProjectCheckPolicy {
     pub updated_at: String,
 }
 
+/// The registered host checks that one candidate needs, in list order.
+pub struct RequiredHostChecks<'a> {
+    /// Can run on this platform.
+    pub here: Vec<&'a ProjectCheckEntry>,
+    /// Required, but only on other platforms.
+    pub elsewhere: Vec<&'a ProjectCheckEntry>,
+}
+
+/// The text under which the host records a run of a check command.
+pub fn check_display_command(program: &str, args: &[String], cwd: Option<&str>) -> String {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(program);
+    parts.extend(args.iter().map(String::as_str));
+    let joined = parts.join(" ");
+    match cwd {
+        Some(dir) => format!("{dir}: {joined}"),
+        None => joined,
+    }
+}
+
+impl ProjectCheckEntry {
+    /// `cwd` without a trailing slash; `None` for the repository root.
+    pub fn workdir(&self) -> Option<&str> {
+        let cwd = self.cwd.trim_end_matches('/');
+        (!cwd.is_empty()).then_some(cwd)
+    }
+
+    pub fn display_command(&self) -> String {
+        check_display_command(&self.program, &self.args, self.workdir())
+    }
+}
+
+impl ProjectCheckPolicy {
+    /// The one selection rule for the gate that runs the checks and for the
+    /// ledger that asks for their results. `touched` is `None` when the
+    /// candidate's paths are unknown: every trigger then counts as matched.
+    pub fn required_host_checks(
+        &self,
+        touched: Option<&[String]>,
+        platform: &str,
+    ) -> RequiredHostChecks<'_> {
+        let (here, elsewhere) = self
+            .checks
+            .iter()
+            .filter(|check| check.confirmed && check.executor == ProjectCheckExecutor::Host)
+            .filter(|check| {
+                check.trigger_paths.is_empty()
+                    || touched.is_none_or(|touched| {
+                        check
+                            .trigger_paths
+                            .iter()
+                            .any(|prefix| touched.iter().any(|path| is_below(path, prefix)))
+                    })
+            })
+            .partition(|check| {
+                check.required_platforms.is_empty()
+                    || check.required_platforms.iter().any(|p| p == platform)
+            });
+        RequiredHostChecks { here, elsewhere }
+    }
+}
+
+/// Matches whole path components: `src` covers `src/a.rs`, not `src2/a.rs`.
+fn is_below(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix.trim_end_matches('/'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredChecks {
     updated_at: String,
@@ -182,33 +250,39 @@ fn validate(checks: &[ProjectCheckEntry]) -> Result<()> {
     Ok(())
 }
 
+/// [`Store::get_project_checks`] inside a transaction that is already open.
+pub(crate) fn load_project_checks(
+    db: &Connection,
+    repo_cwd: &str,
+) -> Result<Option<ProjectCheckPolicy>> {
+    let [canonical, canonical_raw, raw] = repo_cwd_variants(repo_cwd)?;
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT verification_checks_json FROM project_settings
+             WHERE repo_cwd IN (?1, ?2, ?3) AND verification_checks_json IS NOT NULL
+             ORDER BY CASE repo_cwd WHEN ?1 THEN 0 WHEN ?2 THEN 1 ELSE 2 END
+             LIMIT 1",
+            params![canonical, canonical_raw, raw],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let StoredChecks { updated_at, checks } = serde_json::from_str(&stored)?;
+    validate(&checks)?;
+    Ok(Some(ProjectCheckPolicy {
+        repo_cwd: canonical,
+        checks,
+        updated_at,
+    }))
+}
+
 impl Store {
     /// `None` when the project never registered a check list. A damaged list
     /// is an error, never `None`, so it cannot turn into the defaults.
     pub fn get_project_checks(&self, repo_cwd: &str) -> Result<Option<ProjectCheckPolicy>> {
-        let [canonical, canonical_raw, raw] = repo_cwd_variants(repo_cwd)?;
-        let stored: Option<String> = self.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT verification_checks_json FROM project_settings
-                     WHERE repo_cwd IN (?1, ?2, ?3) AND verification_checks_json IS NOT NULL
-                     ORDER BY CASE repo_cwd WHEN ?1 THEN 0 WHEN ?2 THEN 1 ELSE 2 END
-                     LIMIT 1",
-                    params![canonical, canonical_raw, raw],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })?;
-        let Some(stored) = stored else {
-            return Ok(None);
-        };
-        let StoredChecks { updated_at, checks } = serde_json::from_str(&stored)?;
-        validate(&checks)?;
-        Ok(Some(ProjectCheckPolicy {
-            repo_cwd: canonical,
-            checks,
-            updated_at,
-        }))
+        self.read(|db| load_project_checks(db, repo_cwd))
     }
 
     /// Replaces the whole list, or changes nothing if one entry is invalid.

@@ -62,43 +62,25 @@ pub(super) fn select(
     touched: Option<&[String]>,
     platform: &str,
 ) -> ProjectHostChecks {
-    let mut confirmed = policy
+    let any_confirmed = policy
         .checks
         .iter()
-        .filter(|check| check.confirmed && check.executor == ProjectCheckExecutor::Host)
-        .peekable();
-    if confirmed.peek().is_none() {
+        .any(|check| check.confirmed && check.executor == ProjectCheckExecutor::Host);
+    if !any_confirmed {
         return ProjectHostChecks {
             checks: Vec::new(),
             tests: Vec::new(),
             gap: Some(NO_CONFIRMED_CHECKS_REASON.to_owned()),
         };
     }
+    let required = policy.required_host_checks(touched, platform);
     let mut checks = Vec::new();
     let mut tests = Vec::new();
-    let mut elsewhere = Vec::new();
-    for check in confirmed {
-        let triggered = check.trigger_paths.is_empty()
-            || touched.is_none_or(|touched| {
-                check
-                    .trigger_paths
-                    .iter()
-                    .any(|prefix| touched.iter().any(|path| is_below(path, prefix)))
-            });
-        if !triggered {
-            continue;
-        }
-        if !check.required_platforms.is_empty()
-            && !check.required_platforms.iter().any(|p| p == platform)
-        {
-            elsewhere.push(check.id.as_str());
-            continue;
-        }
-        let cwd = check.cwd.trim_end_matches('/');
+    for check in required.here {
         let command = HostCheckCommand {
             program: check.program.clone(),
             args: check.args.clone(),
-            workdir_rel: (!cwd.is_empty()).then(|| cwd.to_owned()),
+            workdir_rel: check.workdir().map(str::to_owned),
             when_touches_prefix: None,
             pass_base_sha: false,
             env: Vec::new(),
@@ -108,6 +90,7 @@ pub(super) fn select(
         }
         checks.push((check.id.clone(), command));
     }
+    let elsewhere: Vec<&str> = required.elsewhere.iter().map(|c| c.id.as_str()).collect();
     ProjectHostChecks {
         checks,
         tests,
@@ -118,12 +101,6 @@ pub(super) fn select(
             )
         }),
     }
-}
-
-/// Matches whole path components: `src` covers `src/a.rs`, not `src2/a.rs`.
-fn is_below(path: &str, prefix: &str) -> bool {
-    path.strip_prefix(prefix.trim_end_matches('/'))
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn id_list(ids: &[&str]) -> String {

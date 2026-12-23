@@ -22,8 +22,8 @@ pub use hub::{
 };
 pub use lead_wait::{LeadAck, LeadAnswer, LeadCheck, LeadItem, LeadSeen};
 pub use project_checks::{
-    suggest_project_checks, ProjectCheckEntry, ProjectCheckExecutor, ProjectCheckPolicy,
-    PROJECT_CHECK_PLATFORMS,
+    check_display_command, suggest_project_checks, ProjectCheckEntry, ProjectCheckExecutor,
+    ProjectCheckPolicy, RequiredHostChecks, PROJECT_CHECK_PLATFORMS,
 };
 pub use project_delete::{DeletedProject, LiveWork};
 pub use publish::{insert_run_origin_snapshot, OriginSnapshot};

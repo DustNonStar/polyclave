@@ -2,7 +2,10 @@
 //! the global Pause flag. Every mutation runs on the single writer and appends
 //! its public projection to `change_log` in the same transaction.
 mod settlement;
-use crate::{decode_enum, enum_value, new_id, now, parse_json, Error, Result, Store};
+use crate::{
+    decode_enum, enum_value, new_id, now, parse_json, project_checks::load_project_checks, Error,
+    Result, Store,
+};
 pub use settlement::{Delivery, GateSettlement, SettlementStep};
 
 /// Adds `pr_gates.remote_intent` to a ledger written before it existed.
@@ -842,10 +845,12 @@ fn terminal_gate(status: PrGateStatus) -> bool {
 
 /// The only generic transition that resolves an outstanding remote intent is
 /// a confirmed merge. Every other transition off the armed state is explicit.
+/// An escalation without a receipt drops an older one: it names another reason.
 fn write_gate_status(db: &Connection, id: &str, status: PrGateStatus) -> Result<PrGateDto> {
     db.execute(
         "UPDATE pr_gates SET status=?2,
            status_detail=CASE WHEN ?2='failed' THEN status_detail ELSE NULL END,
+           failure_receipt_json=CASE WHEN ?2='escalated' THEN NULL ELSE failure_receipt_json END,
            auto_merge_armed=CASE WHEN ?2='merged' THEN 0 ELSE auto_merge_armed END,
            remote_intent=CASE WHEN ?2='merged' THEN NULL ELSE remote_intent END WHERE id=?1",
         params![id, enum_value(status)?],
@@ -863,6 +868,69 @@ fn gate_state(db: &Connection, id: &str) -> Result<(PrGateStatus, bool, String)>
         .optional()?;
     let (status, armed, head) = row.ok_or(Error::NotFound)?;
     Ok((decode_enum(&status)?, armed, head))
+}
+
+/// The changed paths of the reviewed range `gate.base_sha..head`. `None` when no
+/// complete coverage of exactly that range is recorded.
+fn reviewed_paths(gate: &PrGateDto, head: &str) -> Option<Vec<String>> {
+    let coverage = gate
+        .reviews
+        .iter()
+        .filter(|review| review.reviewed_sha == head)
+        .filter_map(|review| review.coverage.as_ref())
+        .find(|coverage| coverage.base_sha == gate.base_sha && coverage.head_sha == head)?;
+    let mut paths: Vec<String> = coverage.excluded.iter().map(|f| f.path.clone()).collect();
+    for file in coverage.chunks.iter().flat_map(|chunk| &chunk.files) {
+        // A split file is listed as `path (part n/m)`. Both readings count, so
+        // a file that is really named like that still matches its trigger.
+        if let Some((path, _)) = file.rsplit_once(" (part ") {
+            paths.push(path.to_owned());
+        }
+        paths.push(file.clone());
+    }
+    Some(paths)
+}
+
+/// Why the project's registered checks did not all pass on `head`. `None` when
+/// they did, or when the project never registered a list.
+fn registered_checks_gap(db: &Connection, gate: &PrGateDto, head: &str) -> Result<Option<String>> {
+    let repo: String = db.query_row(
+        "SELECT repo_cwd FROM runs WHERE id=?1",
+        [&gate.run_id],
+        |r| r.get(0),
+    )?;
+    let policy = match load_project_checks(db, &repo) {
+        Ok(None) => return Ok(None),
+        Ok(Some(policy)) => policy,
+        // A damaged list must never read as "nothing registered".
+        Err(_) => {
+            return Ok(Some(
+                "The project's check list could not be read, so the combined commit has no complete host checks"
+                    .into(),
+            ))
+        }
+    };
+    let touched = reviewed_paths(gate, head);
+    let required = policy.required_host_checks(touched.as_deref(), std::env::consts::OS);
+    let missing: Vec<&str> = required
+        .here
+        .iter()
+        .filter(|check| {
+            let command = check.display_command();
+            !gate.host_checks.iter().any(|done| {
+                done.checked_sha == head && done.command == command && done.passed && !done.skipped
+            })
+        })
+        // This host cannot produce the evidence, so it stays missing.
+        .chain(&required.elsewhere)
+        .map(|check| check.id.as_str())
+        .collect();
+    Ok((!missing.is_empty()).then(|| {
+        format!(
+            "Registered host checks did not run or pass on the combined commit: {}",
+            missing.join(", ")
+        )
+    }))
 }
 
 /// Why the evidence on `gate` does not cover the combined commit it is bound to.
@@ -888,31 +956,33 @@ fn combined_evidence_gap(
     let (category, summary) = if gate.head_sha != combined {
         (
             FailureCategory::PolicyRefused,
-            "The gate's candidate is not the verified combined commit",
+            "The gate's candidate is not the verified combined commit".to_owned(),
         )
     } else if !gate.scope_violations.is_empty() {
         (
             FailureCategory::ScopeViolation,
-            "The combined commit has unresolved scope violations",
+            "The combined commit has unresolved scope violations".to_owned(),
         )
     } else if reviews().next().is_none() || reviews().any(|r| r.verdict != ReviewVerdict::Approve) {
         (
             FailureCategory::ReviewBlocked,
-            "The combined commit has no complete approving review",
+            "The combined commit has no complete approving review".to_owned(),
         )
     // An unfinished check counts as not passed. A skipped one proves nothing.
     } else if checks().any(|c| !c.passed) || !checks().any(|c| c.passed && !c.skipped) {
         (
             FailureCategory::HostCheckFailed,
-            "The combined commit has no complete passing host checks",
+            "The combined commit has no complete passing host checks".to_owned(),
         )
+    } else if let Some(missing) = registered_checks_gap(db, gate, &combined)? {
+        (FailureCategory::HostCheckFailed, missing)
     } else {
         return Ok(None);
     };
     Ok(Some(StructuredFailureReceipt {
         category,
         tier: ProtectedActionTier::Ordinary,
-        summary: summary.to_owned(),
+        summary,
         affected_paths: gate.scope_violations.clone(),
         expected_sha: Some(combined),
         observed_sha: Some(gate.head_sha.clone()),
@@ -1835,6 +1905,22 @@ impl Store {
         })
     }
 
+    /// The path scope recorded on the gate at admission. A verified combination
+    /// adds the scopes of the other Tickets it proved.
+    pub fn pr_gate_touched_paths(&self, gate_id: &str) -> Result<Vec<String>> {
+        let gate_id = gate_id.to_owned();
+        self.read(move |db| {
+            let raw: Option<String> = db
+                .query_row(
+                    "SELECT touched_paths_json FROM pr_gates WHERE id=?1",
+                    [&gate_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(serde_json::from_str(&raw.ok_or(Error::NotFound)?)?)
+        })
+    }
+
     /// Refuses a gate that is closed, approved or already being delivered.
     pub fn check_combination_phase(&self, gate_id: &str) -> Result<()> {
         let gate_id = gate_id.to_owned();
@@ -1877,6 +1963,55 @@ impl Store {
                 params![snapshot.id, combined, requires_full_gate],
             )?;
             Ok(())
+        })
+    }
+
+    /// Makes the verified combined commit the candidate of the gate that was read
+    /// as `gate`, in the same write that binds it. The gate starts again in
+    /// `pending`, so reviews and host checks run on exactly that commit; older
+    /// reviews and checks stay as history of their own commits.
+    ///
+    /// The caller must have stored the commit first. A gate that already waits
+    /// for a person with complete evidence on this commit keeps that evidence.
+    pub fn materialize_verified_combination(
+        &self,
+        gate: &PrGateDto,
+        combined_head_sha: &str,
+        touched_paths: &[String],
+    ) -> Result<PrGateDto> {
+        ensure(
+            !combined_head_sha.is_empty(),
+            "combined head sha is required",
+        )?;
+        let (snapshot, combined) = (gate.clone(), combined_head_sha.to_owned());
+        let touched_paths = serde_json::to_string(touched_paths)?;
+        self.write(move |db| {
+            let id = &snapshot.id;
+            let current = load_pr_gate(db, id)?;
+            if !may_bind_combination(&current)
+                || current.status != snapshot.status
+                || current.head_sha != snapshot.head_sha
+                || current.base_sha != snapshot.base_sha
+                || settlement::journal(db, id)?.is_some()
+            {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "UPDATE pr_gates SET combined_head_sha=?2, touched_paths_json=?3,
+                     failure_receipt_json=NULL WHERE id=?1",
+                params![id, combined, touched_paths],
+            )?;
+            let complete = current.status == PrGateStatus::AwaitingHumanApproval
+                && combined_evidence_gap(db, &load_pr_gate(db, id)?)?.is_none();
+            if !complete {
+                db.execute(
+                    "UPDATE pr_gates SET head_sha=?2, status='pending', status_detail=NULL,
+                         scope_violations_json='[]', revise_rounds=0, approved_at=NULL
+                     WHERE id=?1",
+                    params![id, combined],
+                )?;
+            }
+            publish_pr_gate(db, id)
         })
     }
 
@@ -2891,6 +3026,32 @@ impl Store {
         expected_head_sha: &str,
         next: PrGateStatus,
     ) -> Result<PrGateDto> {
+        self.disarm(gate_id, expected_head_sha, next, None)
+    }
+
+    /// Disarms and escalates, and records why in the same write.
+    pub fn disarm_and_escalate(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        receipt: &StructuredFailureReceipt,
+    ) -> Result<PrGateDto> {
+        self.disarm(
+            gate_id,
+            expected_head_sha,
+            PrGateStatus::Escalated,
+            Some(receipt),
+        )
+    }
+
+    fn disarm(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        next: PrGateStatus,
+        receipt: Option<&StructuredFailureReceipt>,
+    ) -> Result<PrGateDto> {
+        let receipt = receipt.map(serde_json::to_string).transpose()?;
         ensure(
             matches!(
                 next,
@@ -2912,9 +3073,10 @@ impl Store {
             }
             // A rejected enable cannot settle an outstanding disable.
             if db.execute(
-                "UPDATE pr_gates SET auto_merge_armed=0,remote_intent=NULL,status=?2,status_detail=NULL
+                "UPDATE pr_gates SET auto_merge_armed=0,remote_intent=NULL,status=?2,status_detail=NULL,
+                        failure_receipt_json=CASE WHEN ?2='escalated' THEN ?3 ELSE failure_receipt_json END
                     WHERE id=?1 AND (?2!='awaiting_human_approval' OR remote_intent IS NOT 'disable')",
-                params![gate_id, enum_value(next)?],
+                params![gate_id, enum_value(next)?, receipt],
             )? == 0 {
                 return load_pr_gate(db, &gate_id);
             }

@@ -2,12 +2,14 @@
 //! (`[agent-reviewer · …]`), updating `scm_observer_cursors`, and forwarding
 //! external events into the Hub inbox (`change_log` + triage).
 use crate::{
+    pr_gate::stage_combination::gate_receipt,
     scm::{
         is_agent_reviewer_marker, CheckRunInfo, PrChecksAndComments, PrState, ScmClient, ScmError,
     },
     Error, Result,
 };
 use polyclave_proto::{
+    delivery_receipt::{FailureCategory, StructuredFailureReceipt},
     ChangeTopic, PrGateDto, PrGateStatus, ScmPolicy, TestResultSource, TestStatus,
 };
 use polyclave_store::{NewTestResult, ScmCursor, Store, TestResultChange};
@@ -530,15 +532,28 @@ impl ScmObserver {
                         },
                     )
                     .await;
-                    let _ = if gate.auto_merge_armed {
-                        self.store.disarm_auto_merge(
+                    let receipt = StructuredFailureReceipt {
+                        expected_sha: Some(gate.head_sha.clone()),
+                        observed_sha: Some(pr_state.head_sha.clone()),
+                        recoverable: false,
+                        next_action: "Check what was merged on GitHub before any further delivery"
+                            .into(),
+                        ..gate_receipt(
                             &gate.id,
-                            &gate.head_sha,
-                            PrGateStatus::Escalated,
+                            FailureCategory::TargetMoved,
+                            if target_matches {
+                                "The PR was merged at another commit than the reviewed one"
+                            } else {
+                                "The PR was merged into another target than the reviewed one"
+                            },
                         )
+                    };
+                    let _ = if gate.auto_merge_armed {
+                        self.store
+                            .disarm_and_escalate(&gate.id, &gate.head_sha, &receipt)
                     } else {
                         self.store
-                            .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
+                            .escalate_pr_gate_with_receipt(&gate.id, None, &receipt)
                     };
                     let ev = ObservedEvent {
                         gate_id: gate.id.clone(),
@@ -659,9 +674,11 @@ impl ScmObserver {
                 )
                 && pr_state.state == "closed"
             {
-                let _ = self
-                    .store
-                    .set_pr_gate_status(&gate.id, PrGateStatus::Escalated);
+                let _ = self.store.escalate_pr_gate_with_receipt(
+                    &gate.id,
+                    None,
+                    &closed_pr_receipt(&gate, &pr_state),
+                );
                 let ev = ObservedEvent {
                     gate_id: gate.id.clone(),
                     run_id: gate.run_id.clone(),
@@ -687,9 +704,11 @@ impl ScmObserver {
                 )
                 && pr_state.state == "closed"
             {
-                let _ = self
-                    .store
-                    .set_pr_gate_status(&gate.id, PrGateStatus::Escalated);
+                let _ = self.store.escalate_pr_gate_with_receipt(
+                    &gate.id,
+                    None,
+                    &closed_pr_receipt(&gate, &pr_state),
+                );
                 let ev = ObservedEvent {
                     gate_id: gate.id.clone(),
                     run_id: gate.run_id.clone(),
@@ -909,6 +928,21 @@ impl ScmObserver {
                 }
             }
         })
+    }
+}
+
+/// The PR was closed on GitHub without a merge while the gate still used it.
+fn closed_pr_receipt(gate: &PrGateDto, state: &PrState) -> StructuredFailureReceipt {
+    StructuredFailureReceipt {
+        expected_sha: Some(gate.head_sha.clone()),
+        observed_sha: Some(state.head_sha.clone()),
+        next_action: "Find out why the PR was closed, then open a new gate if it is still needed"
+            .into(),
+        ..gate_receipt(
+            &gate.id,
+            FailureCategory::PolicyRefused,
+            "The PR was closed on GitHub without being merged",
+        )
     }
 }
 
@@ -1727,6 +1761,91 @@ mod tests {
             assert!(events[0].summary.contains("closed_by_merger"));
         }
     }
+    /// F6: an escalation must not leave the receipt of an earlier failure.
+    #[tokio::test]
+    async fn observed_escalations_replace_an_older_check_failure_receipt() {
+        for (policy, status, armed, merged, head, category) in [
+            (
+                "single_account",
+                "awaiting_human_approval",
+                false,
+                true,
+                "other",
+                FailureCategory::TargetMoved,
+            ),
+            (
+                "strict",
+                "auto_merge_armed",
+                true,
+                true,
+                "other",
+                FailureCategory::TargetMoved,
+            ),
+            (
+                "single_account",
+                "reviewing",
+                false,
+                false,
+                "sha_abc",
+                FailureCategory::PolicyRefused,
+            ),
+            (
+                "designated_merger",
+                "awaiting_merger",
+                false,
+                false,
+                "sha_abc",
+                FailureCategory::PolicyRefused,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path().join("ledger")).unwrap();
+            let id = create_gate(&store);
+            let stale = gate_receipt(&id, FailureCategory::HostCheckFailed, "a check failed");
+            store
+                .record_pr_gate_check_failure(&id, "host check failed", &stale)
+                .unwrap();
+            assert_eq!(store.pr_gate_failure_receipt(&id).unwrap(), Some(stale));
+            store
+                .write(move |db| {
+                    db.execute(
+                        "UPDATE pr_gates SET scm_policy=?1, status=?2, auto_merge_armed=?3,
+                             merger_login='alice'",
+                        (policy, status, armed),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let scm = ScriptedScm(PrState {
+                base: Some(fixture_base()),
+                merge_commit_sha: Some("f".repeat(40)),
+                number: 42,
+                node_id: "node".into(),
+                state: "closed".into(),
+                merged,
+                merged_by: Some("alice".into()),
+                mergeable: Some(true),
+                mergeable_state: None,
+                merge_state_status: None,
+                head_sha: head.into(),
+                auto_merge_enabled: false,
+                html_url: "url".into(),
+            });
+            ScmObserver::new(store.clone(), Arc::new(scm))
+                .poll_once()
+                .await
+                .unwrap();
+            let gate = store.pr_gate(&id).unwrap();
+            assert_eq!(gate.status, PrGateStatus::Escalated, "{status}");
+            assert!(!gate.auto_merge_armed, "{status}");
+            let receipt = store.pr_gate_failure_receipt(&id).unwrap().unwrap();
+            assert_eq!(receipt.category, category, "{status}");
+            assert_eq!(receipt.expected_sha.as_deref(), Some("sha_abc"));
+            assert_eq!(receipt.observed_sha.as_deref(), Some(head));
+            assert_eq!(receipt.evidence_refs, [format!("pr_gate:{id}")]);
+        }
+    }
+
     #[tokio::test]
     async fn single_account_merge_before_approval_is_unchanged() {
         let (status, events) = observe_script(

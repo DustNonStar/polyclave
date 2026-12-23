@@ -9,10 +9,7 @@ use polyclave_hub::{
         notification_channel_kind_str, test_notification_channels, validate_notification_channel,
         validate_private_endpoint, HttpPrivateNotifier,
     },
-    pr_gate::{
-        resume_all as pr_gate_resume_all, verify_and_record_stage_combination, ReviewerSpec,
-        StageCombinationError,
-    },
+    pr_gate::{resume_all as pr_gate_resume_all, ReviewerSpec, StageCombinationError},
     stage_delivery::{DeliveryTarget, StageTicketCandidate},
 };
 use polyclave_proto::{
@@ -2382,7 +2379,9 @@ struct StageCombinationBody {
     candidates: Vec<StageTicketCandidate>,
 }
 
-/// Verifies the combined commit of several candidates. It moves no ref. A 409
+/// Verifies the combined commit of several candidates. It moves no branch. With
+/// a gate, a combination that needs a full gate becomes the gate's candidate;
+/// `POST /pr-gates/{id}/run` with the gate's ID then reviews and checks it. A 409
 /// for a refused combination carries the failure receipt as its body; every
 /// other error has the usual `code` and `message`.
 async fn stage_combination(
@@ -2418,14 +2417,14 @@ async fn stage_combination(
         Ok(repo_dir)
     })
     .await?;
-    let verified = verify_and_record_stage_combination(
-        &hub.store,
-        body.gate_id.as_deref(),
-        &repo_dir,
-        &body.target,
-        &body.candidates,
-    )
-    .await;
+    let verified = hub
+        .combine_stage(
+            body.gate_id.as_deref(),
+            &repo_dir,
+            &body.target,
+            &body.candidates,
+        )
+        .await;
     match verified {
         Ok(result) => Ok(Json(result).into_response()),
         Err(StageCombinationError::Refused(receipt)) => {

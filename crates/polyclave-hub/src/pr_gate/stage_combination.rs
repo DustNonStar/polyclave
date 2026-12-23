@@ -6,13 +6,16 @@
 //! path can go around it.
 use super::*;
 use crate::stage_delivery::{
-    receipt, verify_stage_combination, DeliveryTarget, StageCombinationResult, StageTicketCandidate,
+    has_commit, receipt, verify_and_materialize_stage_combination as materialize,
+    verify_stage_combination, CombinationGate, DeliveryTarget, StageCombinationResult,
+    StageTicketCandidate,
 };
 
 #[derive(Debug, thiserror::Error)]
 pub enum StageCombinationError {
-    /// The candidates cannot be delivered as requested. A named gate is now
-    /// escalated and holds this receipt.
+    /// The candidates cannot be delivered as requested. A named gate holds this
+    /// receipt. It is escalated only when the candidates conflict or the target
+    /// really moved; otherwise its status is what it was.
     #[error("{}", .0.summary)]
     Refused(Box<StructuredFailureReceipt>),
     /// The gate could not be used for this request; it was not changed.
@@ -21,69 +24,195 @@ pub enum StageCombinationError {
 }
 
 /// Builds and verifies the exact combined commit of `candidates` on `target`,
-/// without moving any ref of `repo_dir`. The combined commit is not stored in
-/// that repository; the same inputs always give the same SHA.
+/// without moving any branch. The same inputs always give the same SHA.
 ///
 /// With a `gate_id` the result is durable. If the combination needs a full gate,
-/// only reviews and host checks of `combined_head_sha` can approve that gate
-/// from now on. If it is refused, the gate is escalated: evidence for a single
-/// ticket must not deliver a combination that failed.
-pub async fn verify_and_record_stage_combination(
+/// the combined commit is stored for the gate and becomes its candidate, and the
+/// gate starts again: only reviews and host checks of `combined_head_sha` can
+/// approve it from now on. The caller must keep the gate's pipeline from running
+/// meanwhile, and runs it afterwards.
+pub async fn verify_and_materialize_stage_combination(
     store: &Store,
     gate_id: Option<&str>,
     repo_dir: &Path,
     target: &DeliveryTarget,
     candidates: &[StageTicketCandidate],
 ) -> std::result::Result<StageCombinationResult, StageCombinationError> {
+    let (repo, wanted, tickets) = (repo_dir.to_owned(), target.clone(), candidates.to_vec());
     let Some(gate_id) = gate_id else {
-        return verify(repo_dir, target, candidates)
-            .await?
-            .map_err(StageCombinationError::Refused);
+        return blocking(move || {
+            verify_stage_combination(&repo, &wanted, &tickets).map_err(Box::new)
+        })
+        .await?
+        .map_err(StageCombinationError::Refused);
     };
     // An approval holds this lock while it delivers.
     let _guard = auto_merge_locks().lock(gate_id).await;
     let gate = store.pr_gate(gate_id).map_err(map_store_err)?;
-    check_gate_target(store, &gate, repo_dir, target)?;
+    let run = gate_run(store, &gate)?;
+    check_gate_target(&gate, &run, repo_dir, target)?;
     store.check_combination_phase(gate_id).map_err(phase_err)?;
 
-    match verify(repo_dir, target, candidates).await? {
-        Ok(result) => {
-            store
-                .record_verified_combination(
-                    &gate,
-                    &result.combined_head_sha,
-                    result.requires_full_gate_on_combined_sha,
-                )
-                .map_err(phase_err)?;
+    let for_gate = CombinationGate {
+        gate_id: gate.id.clone(),
+        mirror: run.mirror.clone(),
+        base_branch: gate.base_branch.clone().unwrap_or(run.base_branch),
+        base_sha: gate.base_sha.clone(),
+        is_job_branch: gate.kind == PrGateKind::JobBranch,
+        is_bound: store
+            .pr_gate_combined_head(gate_id)
+            .map_err(map_store_err)?
+            .is_some(),
+    };
+    let (store_for_scope, gate_for_scope) = (store.clone(), gate.clone());
+    let verified = blocking(move || {
+        let (result, stored) = match materialize(&repo, &wanted, &tickets, &for_gate) {
+            Ok(done) => done,
+            Err(receipt) => {
+                let confirmed = match receipt.category {
+                    FailureCategory::MergeConflict => true,
+                    FailureCategory::TargetMoved => {
+                        receipt.observed_sha.is_some()
+                            && receipt
+                                .expected_sha
+                                .as_deref()
+                                .is_some_and(|sha| has_commit(&repo, sha))
+                    }
+                    _ => false,
+                };
+                return Err((Box::new(receipt), confirmed));
+            }
+        };
+        let scope = stored.then(|| {
+            combined_scope(
+                &store_for_scope,
+                &gate_for_scope,
+                &repo,
+                &for_gate.mirror,
+                &tickets,
+            )
+        });
+        Ok((result, scope))
+    })
+    .await?;
+
+    match verified {
+        Ok((result, scope)) => {
+            match scope.transpose()? {
+                Some(paths) => store
+                    .materialize_verified_combination(&gate, &result.combined_head_sha, &paths)
+                    .map(|_| ()),
+                None => store.record_verified_combination(&gate, &result.combined_head_sha, false),
+            }
+            .map_err(phase_err)?;
             Ok(result)
         }
-        Err(mut receipt) => {
+        Err((mut receipt, confirmed)) => {
             receipt.evidence_refs.push(format!("pr_gate:{gate_id}"));
-            let escalated = store
-                .escalate_pr_gate_with_receipt(gate_id, Some(&receipt.summary), &receipt)
-                .map_err(map_store_err)?;
-            enqueue_hub_notice(
-                store,
-                gate_owner(store, &gate.run_id).as_deref(),
-                &format!("pr_gate:{}:stage_combination", escalated.id),
-                &format!("PR gate {} escalated: {}", escalated.id, receipt.summary),
-            );
+            if confirmed {
+                let escalated = store
+                    .escalate_pr_gate_with_receipt(gate_id, Some(&receipt.summary), &receipt)
+                    .map_err(map_store_err)?;
+                enqueue_hub_notice(
+                    store,
+                    gate_owner(store, &gate.run_id).as_deref(),
+                    &format!("pr_gate:{}:stage_combination", escalated.id),
+                    &format!("PR gate {} escalated: {}", escalated.id, receipt.summary),
+                );
+            } else {
+                // A mistyped request or a local fault says nothing about the gate.
+                store
+                    .record_pr_gate_failure_receipt(gate_id, &receipt)
+                    .map_err(map_store_err)?;
+            }
             Err(StageCombinationError::Refused(receipt))
         }
     }
 }
 
-async fn verify(
-    repo_dir: &Path,
-    target: &DeliveryTarget,
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| Error::Store)
+}
+
+/// Whether the gate's candidate is the combined commit that the host verified
+/// for it. Its commits were named by the project owner and can belong to several
+/// Tickets, so the one-Ticket ownership rule does not apply to them.
+pub fn is_combined_candidate(store: &Store, gate: &PrGateDto) -> Result<bool> {
+    Ok(store
+        .pr_gate_combined_head(&gate.id)
+        .map_err(map_store_err)?
+        .is_some_and(|combined| combined == gate.head_sha))
+}
+
+/// The paths the combined commit may touch: the gate's own, and those of every
+/// other Ticket whose candidate the host can prove. A candidate that is not made
+/// of that Ticket's verified commits, or that left its own scope, adds nothing,
+/// so the gate reports its paths as violations.
+fn combined_scope(
+    store: &Store,
+    gate: &PrGateDto,
+    repo: &Path,
+    mirror: &Path,
     candidates: &[StageTicketCandidate],
-) -> Result<std::result::Result<StageCombinationResult, Box<StructuredFailureReceipt>>> {
-    let (repo, target, candidates) = (repo_dir.to_owned(), target.clone(), candidates.to_vec());
-    tokio::task::spawn_blocking(move || {
-        verify_stage_combination(&repo, &target, &candidates).map_err(Box::new)
-    })
-    .await
-    .map_err(|_| Error::Store)
+) -> Result<Vec<String>> {
+    let mut scope = store
+        .pr_gate_touched_paths(&gate.id)
+        .map_err(map_store_err)?;
+    for ticket in candidates.iter().filter(|c| c.ticket_id != gate.ticket_id) {
+        let allowed: Vec<String> = store
+            .hub_ticket_mandate(&ticket.ticket_id)
+            .ok()
+            .and_then(|(_, mandate)| {
+                serde_json::from_value(mandate.get("allowed_paths")?.clone()).ok()
+            })
+            .unwrap_or_default();
+        let (base, head) = (&ticket.base_sha, &ticket.head_sha);
+        let proven = verify_job_branch_ticket_ownership(
+            store,
+            &ticket.ticket_id,
+            repo,
+            Some(mirror),
+            base,
+            head,
+        )
+        .is_ok()
+            && check_touched_paths(repo, base, head, &allowed).is_ok_and(|scope| scope.allowed);
+        if proven {
+            for path in allowed {
+                if !scope.contains(&path) {
+                    scope.push(path);
+                }
+            }
+        }
+    }
+    Ok(scope)
+}
+
+struct GateRun {
+    repo: PathBuf,
+    mirror: PathBuf,
+    base_branch: String,
+}
+
+fn gate_run(store: &Store, gate: &PrGateDto) -> Result<GateRun> {
+    let run_id = gate.run_id.clone();
+    store
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT repo_cwd, mirror_remote, base_branch FROM runs WHERE id=?1",
+                [&run_id],
+                |r| {
+                    Ok(GateRun {
+                        repo: PathBuf::from(r.get::<_, String>(0)?),
+                        mirror: PathBuf::from(r.get::<_, String>(1)?),
+                        base_branch: r.get(2)?,
+                    })
+                },
+            )?)
+        })
+        .map_err(map_store_err)
 }
 
 fn phase_err(err: polyclave_store::Error) -> Error {
@@ -98,26 +227,16 @@ fn phase_err(err: polyclave_store::Error) -> Error {
 
 /// A request about another project or branch says nothing about this gate.
 fn check_gate_target(
-    store: &Store,
     gate: &PrGateDto,
+    run: &GateRun,
     repo_dir: &Path,
     target: &DeliveryTarget,
 ) -> Result<()> {
-    let run_id = gate.run_id.clone();
-    let (run_repo, run_base): (String, String) = store
-        .read(move |db| {
-            Ok(db.query_row(
-                "SELECT repo_cwd, base_branch FROM runs WHERE id=?1",
-                [&run_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .map_err(map_store_err)?;
     let real = |path: &Path| {
         polyclave_os::canonical_real_path(path).unwrap_or_else(|_| path.to_path_buf())
     };
     // Older per-run gates carry the destination only on their Run.
-    let base = gate.base_branch.as_deref().unwrap_or(&run_base);
+    let base = gate.base_branch.as_deref().unwrap_or(&run.base_branch);
     let same_target = match target {
         DeliveryTarget::PerTicketMain { main_branch, .. } => base == main_branch,
         DeliveryTarget::StageBranch {
@@ -130,7 +249,7 @@ fn check_gate_target(
                 || (gate.job_branch.as_ref() == Some(stage_branch) && base == base_main)
         }
     };
-    if !same_target || real(repo_dir) != real(Path::new(&run_repo)) {
+    if !same_target || real(repo_dir) != real(&run.repo) {
         return Err(Error::Refused(
             "the PR gate belongs to another repository or delivery target".into(),
         ));
@@ -138,7 +257,7 @@ fn check_gate_target(
     Ok(())
 }
 
-pub(super) fn gate_receipt(
+pub(crate) fn gate_receipt(
     gate_id: &str,
     category: FailureCategory,
     summary: &str,

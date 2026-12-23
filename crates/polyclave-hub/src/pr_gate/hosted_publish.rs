@@ -201,6 +201,11 @@ pub(super) async fn publish(
     check_publication_source(&deps.store, &gate.id, req, head, recorded_pr)?;
 
     let pr_number = if let Some(number) = recorded_pr {
+        if is_combined_candidate(&deps.store, &gate)? {
+            if let Some(stopped) = advance_pr(deps, &gate, req, head, target, number).await? {
+                return stop(Ok(stopped));
+            }
+        }
         if let Some(stopped) = refuse_stale_pr(deps, &gate, req, head, number).await? {
             return stop(Ok(stopped));
         }
@@ -297,6 +302,70 @@ pub(super) async fn publish(
 
     request_designated_review(deps, req, &gate, pr_number).await?;
     Ok(ControlFlow::Continue(gate))
+}
+
+/// How often the PR is read again until GitHub shows the pushed head.
+const PR_HEAD_READS: usize = 5;
+
+/// Moves an open PR of this gate forward to its reviewed combined commit. Only a
+/// fast-forward from the head that the PR has now is pushed; everything else is
+/// left to [`refuse_stale_pr`], which runs next.
+async fn advance_pr(
+    deps: &PrGateDeps,
+    gate: &PrGateDto,
+    req: &RunPrGateRequest,
+    head: &str,
+    target: &PublishTarget,
+    pr_number: u64,
+) -> Result<Option<PrGateDto>> {
+    let read = || async {
+        deps.scm
+            .get_pr_state(&req.repo_slug, pr_number)
+            .await
+            .map_err(map_scm_err)
+    };
+    let remote = read().await?;
+    if remote.merged
+        || !remote.state.eq_ignore_ascii_case("open")
+        || remote.head_sha == head
+        || verify_strict_fast_forward(&req.mirror_path, &remote.head_sha, head).is_err()
+    {
+        return Ok(None);
+    }
+    match deps
+        .pusher
+        .push_verified_sha(
+            target,
+            &req.mirror_path,
+            head,
+            &req.branch,
+            Some(&remote.head_sha),
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(Error::Publish) => {
+            return escalate(
+                deps,
+                &gate.id,
+                req.hub_session_id.as_deref(),
+                "push_refused",
+                &format!(
+                    "refusing to publish {head} to {} on branch {}: the branch moved; nothing was pushed",
+                    req.repo_slug, req.branch
+                ),
+            )
+            .map(Some);
+        }
+        Err(err) => return Err(err),
+    }
+    for _ in 0..PR_HEAD_READS {
+        if read().await?.head_sha != remote.head_sha {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Ok(None)
 }
 
 /// Escalates unless the remote PR is open at exactly the reviewed head.

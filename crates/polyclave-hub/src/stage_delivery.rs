@@ -8,6 +8,10 @@
 //! same inputs reproduces the same SHAs. The function never moves a branch and
 //! never runs the project gate; `requires_full_gate_on_combined_sha` tells the
 //! caller that evidence for the separate candidates does not cover the result.
+//!
+//! [`verify_and_materialize_stage_combination`] also keeps the verified commit
+//! for one gate, so that the gate can review, check and deliver it. It writes
+//! only a ref below `refs/polyclave/`, never a branch.
 // The receipt is the error value callers persist, so it is returned unboxed.
 #![allow(clippy::result_large_err)]
 
@@ -105,6 +109,26 @@ pub struct StageCombinationResult {
     pub requires_full_gate_on_combined_sha: bool,
 }
 
+/// The gate whose candidate the combined commit becomes.
+#[derive(Clone, Debug)]
+pub struct CombinationGate {
+    pub gate_id: String,
+    /// The bare repository that the gate reviews, checks and delivers from.
+    pub mirror: PathBuf,
+    /// The range the gate reviews starts at `base_sha`, the tip of `base_branch`.
+    pub base_branch: String,
+    pub base_sha: String,
+    /// Only a job-branch gate can deliver more than its own Run.
+    pub is_job_branch: bool,
+    /// The gate is already bound, so any later combination replaces its commit.
+    pub is_bound: bool,
+}
+
+/// The ref in the project repository that keeps the gate's combined commit.
+pub fn combined_ref(gate_id: &str) -> String {
+    format!("refs/polyclave/gates/{gate_id}/combined")
+}
+
 /// Integrate `candidates` in order onto `target` in isolation and return the
 /// exact combined commit and tree. Blocks on local git; it uses no network.
 pub fn verify_stage_combination(
@@ -112,6 +136,67 @@ pub fn verify_stage_combination(
     target: &DeliveryTarget,
     candidates: &[StageTicketCandidate],
 ) -> Verified<StageCombinationResult> {
+    combine(repo_dir, target, candidates).map(|(result, _)| result)
+}
+
+/// Like [`verify_stage_combination`], and stores the commit for `gate` when the
+/// combination needs a full gate, or when the gate is already bound to one. The
+/// returned flag says whether it was stored.
+///
+/// The gate's mirror keeps it under the SHA-keyed ref that every job-branch
+/// candidate has there; the project repository gets [`combined_ref`]. A refusal
+/// stores nothing.
+pub fn verify_and_materialize_stage_combination(
+    repo_dir: &Path,
+    target: &DeliveryTarget,
+    candidates: &[StageTicketCandidate],
+    gate: &CombinationGate,
+) -> Verified<(StageCombinationResult, bool)> {
+    let (result, scratch) = combine(repo_dir, target, candidates)?;
+    if !result.requires_full_gate_on_combined_sha && !gate.is_bound {
+        return Ok((result, false));
+    }
+    if !gate.is_job_branch {
+        return Err(refused(
+            "Only a job-branch gate can deliver a combination; name the gate of the job branch",
+        ));
+    }
+    let head = result.combined_head_sha.as_str();
+    let on_target = target
+        .expected_tips()
+        .iter()
+        .any(|(branch, sha)| *branch == gate.base_branch && *sha == gate.base_sha);
+    if !on_target || !scratch.is_ancestor(&gate.base_sha, head)? {
+        return Err(StructuredFailureReceipt {
+            expected_sha: Some(gate.base_sha.clone()),
+            ..refused(format!(
+                "The gate was opened on another commit of {}; open a new gate on the current one",
+                gate.base_branch
+            ))
+        });
+    }
+    scratch.export(&gate.mirror, head, &format!("refs/polyclave-job/{head}"))?;
+    scratch.export(repo_dir, head, &combined_ref(&gate.gate_id))?;
+    Ok((result, true))
+}
+
+/// Whether `sha` names a commit of `repo`. A target "moved" from a commit that
+/// never existed is a mistyped request.
+pub(crate) fn has_commit(repo: &Path, sha: &str) -> bool {
+    resolve_cli_binary(Path::new("git")).is_ok_and(|git| {
+        local_git(&git, repo)
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+}
+
+/// The scratch repository still holds the combined commit as its `HEAD`.
+fn combine(
+    repo_dir: &Path,
+    target: &DeliveryTarget,
+    candidates: &[StageTicketCandidate],
+) -> Verified<(StageCombinationResult, Scratch)> {
     validate_input(target, candidates)?;
     let git = resolve_cli_binary(Path::new("git"))
         .map_err(|_| host_failure("Git is not available on this host"))?;
@@ -133,7 +218,7 @@ pub fn verify_stage_combination(
     // The target may have moved while the combination was being built.
     check_target(&git, repo_dir, target)?;
 
-    Ok(StageCombinationResult {
+    let result = StageCombinationResult {
         target: target.clone(),
         combined_head_sha: tip,
         combined_tree_sha,
@@ -141,7 +226,8 @@ pub fn verify_stage_combination(
         requires_full_gate_on_combined_sha: matches!(target, DeliveryTarget::StageBranch { .. })
             || candidates.len() > 1
             || !all_fast_forward,
-    })
+    };
+    Ok((result, scratch))
 }
 
 fn validate_input(target: &DeliveryTarget, candidates: &[StageTicketCandidate]) -> Verified<()> {
@@ -421,6 +507,43 @@ impl Scratch {
                     "Rework the ticket on top of the work it conflicts with, then verify again",
                 )
             });
+        }
+        Ok(())
+    }
+
+    /// Copies the combined commit into `dest` under `full_ref`, over a file
+    /// path. Project hooks do not run and no other ref changes.
+    fn export(&self, dest: &Path, sha: &str, full_ref: &str) -> Verified<()> {
+        let no_hooks = self.root.join("no-hooks");
+        fs::create_dir_all(&no_hooks)
+            .map_err(|_| host_failure("Could not prepare the scratch repository"))?;
+        let mut hooks = std::ffi::OsString::from("core.hooksPath=");
+        hooks.push(&no_hooks);
+        let mut fetch = local_git(&self.git, dest);
+        fetch
+            .arg("-c")
+            .arg(hooks)
+            .args([
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-prune",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+            ])
+            .arg(&self.work)
+            .arg(format!("+HEAD:{full_ref}"));
+        run(&mut fetch, "store the combined commit")?;
+        let mut stored = local_git(&self.git, dest);
+        stored.args(["rev-parse", "--verify", full_ref]);
+        if stdout_text(&mut stored, "read back the combined commit")? != sha {
+            return Err(host_failure(
+                "The stored combined commit is not the verified one",
+            ));
         }
         Ok(())
     }

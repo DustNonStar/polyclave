@@ -71,6 +71,7 @@ mod one_shot_tests;
 mod project_cleanup;
 mod squash;
 mod stage2;
+mod stage_combination;
 mod tools;
 pub use delivery_privacy::DeliveryPrivacyError;
 #[cfg(test)]
@@ -3603,6 +3604,7 @@ impl Hub {
                 let mirror_owned = mirror.clone();
                 let ticket_owned = gate.ticket_id.clone();
                 let store_for_verify = self.store.clone();
+                let combined = polyclave_hub::pr_gate::is_combined_candidate(&self.store, &gate)?;
                 let jb_for_verify = job_branch.clone();
                 let head_for_verify = head.clone();
                 let base_for_verify = expected_base_sha.clone();
@@ -3645,6 +3647,11 @@ impl Hub {
                                     .into(),
                             });
                         }
+                    }
+                    // The combined commit joins several Tickets on purpose. The
+                    // guarded merge still requires that it contains both tips.
+                    if combined {
+                        return Ok((live_head, retry));
                     }
                     polyclave_hub::pr_gate::verify_job_branch_ticket_ownership(
                         &store_for_verify,
@@ -3968,7 +3975,12 @@ impl Hub {
                     existing.ticket_id, req_run.ticket_id
                 )));
             }
-            if existing.status != polyclave_proto::PrGateStatus::AwaitingChecks {
+            // A new combined commit has no evidence yet: its gate starts from
+            // the review, not from the checks.
+            let combined = polyclave_hub::pr_gate::is_combined_candidate(&self.store, &existing)?;
+            let start_combined =
+                combined && existing.status == polyclave_proto::PrGateStatus::Pending;
+            if existing.status != polyclave_proto::PrGateStatus::AwaitingChecks && !start_combined {
                 let status_label = serde_json::to_value(existing.status)
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_owned))
@@ -4009,7 +4021,7 @@ impl Hub {
             if already_running {
                 return Err(Error::Refused("PR gate checks are already running".into()));
             }
-            if let Some(repo) = req.repo_cwd.clone() {
+            if let Some(repo) = req.repo_cwd.clone().filter(|_| !combined) {
                 let store_for_own = self.store.clone();
                 let ticket_id = existing.ticket_id.clone();
                 let mirror = req.mirror_path.clone();
@@ -4030,6 +4042,9 @@ impl Hub {
             }
             let store_for_clear = self.store.clone();
             let refreshed = blocking(move || {
+                if start_combined {
+                    return Ok(existing);
+                }
                 store_for_clear
                     .transition_current_gate(
                         &existing,
@@ -4303,38 +4318,46 @@ impl Hub {
             .as_deref()
             .unwrap_or(&gate.branch)
             .to_owned();
-        let (_, live_head_sha) = self
-            .runs
-            .git
-            .resolve_job_branch_range(
-                FsPath::new(&run.repo_cwd),
-                FsPath::new(&mirror_remote),
-                &base_branch,
-                &job_branch,
-            )
-            .map_err(|err| match err {
-                polyclave_core::GitError::Invalid(msg) => PrGatePrepError::Invalid(msg),
-                _ => PrGatePrepError::Invalid("could not resolve job branch range"),
-            })?;
-        let commits = self.verify_job_branch_belongs_to_ticket(
-            &gate.ticket_id,
-            FsPath::new(&run.repo_cwd),
-            Some(FsPath::new(&mirror_remote)),
-            &gate.base_sha,
-            &live_head_sha,
-        )?;
-        if live_head_sha != gate.head_sha {
-            self.verify_job_branch_belongs_to_ticket(
+        let combined =
+            self.combined_candidate(gate, &run.repo_cwd, &mirror_remote, &base_branch)?;
+        let (commits, touched_paths) = if let Some(combined) = combined {
+            let touched_paths = combined.scope(touched_paths);
+            (combined.commits, touched_paths)
+        } else {
+            let (_, live_head_sha) = self
+                .runs
+                .git
+                .resolve_job_branch_range(
+                    FsPath::new(&run.repo_cwd),
+                    FsPath::new(&mirror_remote),
+                    &base_branch,
+                    &job_branch,
+                )
+                .map_err(|err| match err {
+                    polyclave_core::GitError::Invalid(msg) => PrGatePrepError::Invalid(msg),
+                    _ => PrGatePrepError::Invalid("could not resolve job branch range"),
+                })?;
+            let commits = self.verify_job_branch_belongs_to_ticket(
                 &gate.ticket_id,
                 FsPath::new(&run.repo_cwd),
                 Some(FsPath::new(&mirror_remote)),
                 &gate.base_sha,
-                &gate.head_sha,
+                &live_head_sha,
             )?;
-            return Err(PrGatePrepError::Invalid(
-                "job branch head changed while offline",
-            ));
-        }
+            if live_head_sha != gate.head_sha {
+                self.verify_job_branch_belongs_to_ticket(
+                    &gate.ticket_id,
+                    FsPath::new(&run.repo_cwd),
+                    Some(FsPath::new(&mirror_remote)),
+                    &gate.base_sha,
+                    &gate.head_sha,
+                )?;
+                return Err(PrGatePrepError::Invalid(
+                    "job branch head changed while offline",
+                ));
+            }
+            (commits, touched_paths)
+        };
         let repo_cwd = Some(PathBuf::from(&run.repo_cwd));
         let cargo_target_dir = repo_cwd
             .as_deref()
@@ -4965,6 +4988,8 @@ impl Hub {
         } else {
             polyclave_proto::PrGateKind::PerRun
         };
+        // Path scope is the Ticket's mandate, never the caller's list.
+        let mut touched_paths = mandate_paths;
         let (branch, base_branch, base_sha, head_sha, repo_cwd, work_list) = match kind {
             polyclave_proto::PrGateKind::PerRun => {
                 let branch = requested_branch
@@ -5035,7 +5060,39 @@ impl Hub {
                     FsPath::new(&run.repo_cwd),
                     existing_gate.as_ref(),
                 )?;
-                if let Some(g) = existing_gate
+                let combined = match existing_gate.as_ref() {
+                    Some(g) => self
+                        .combined_candidate(g, &run.repo_cwd, &mirror_remote, &base_branch)?
+                        .map(|combined| (g, combined)),
+                    None => None,
+                };
+                if let Some((g, combined)) = combined {
+                    if inputs
+                        .head_sha
+                        .as_deref()
+                        .is_some_and(|h| !h.trim().is_empty() && h != g.head_sha)
+                    {
+                        return Err(PrGatePrepError::Invalid(
+                            "head_sha must match the gate's combined commit",
+                        ));
+                    }
+                    let work_list = derive_job_work_list(
+                        &self.store,
+                        &run.ticket_id,
+                        &run.repo_cwd,
+                        &g.head_sha,
+                        &combined.commits,
+                    );
+                    touched_paths = combined.scope(touched_paths);
+                    (
+                        job_branch,
+                        base_branch,
+                        g.base_sha.clone(),
+                        g.head_sha.clone(),
+                        Some(PathBuf::from(&run.repo_cwd)),
+                        Some(work_list),
+                    )
+                } else if let Some(g) = existing_gate
                     .as_ref()
                     .filter(|g| g.status != polyclave_proto::PrGateStatus::AwaitingChecks)
                 {
@@ -5117,8 +5174,6 @@ impl Hub {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(defaults.pr_title);
         let pr_body = inputs.pr_body.unwrap_or_default();
-        // Path scope is the Ticket's mandate, never the caller's list.
-        let touched_paths = mandate_paths;
         let is_high_risk = inputs.is_high_risk.unwrap_or(false);
         // A run or ticket URL can also name the gate through resume_gate_id.
         // Resolve just its review snapshot; start_pr_gate_locked still checks
