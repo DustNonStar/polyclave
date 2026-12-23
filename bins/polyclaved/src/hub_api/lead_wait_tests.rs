@@ -539,8 +539,19 @@ async fn project_stored_under_another_spelling_is_found() {
 }
 
 /// A repository and an active Ticket that admission through the API accepts.
-fn admissible_ticket(f: &Fixture) {
-    let repo = std::path::PathBuf::from(&f.repo);
+fn admissible_ticket(f: &mut Fixture) {
+    // Admission compares the canonical path with the stored text, and the
+    // temporary folder can lie behind a link, as on macOS.
+    let repo = polyclave_os::canonical_real_path(f.repo.as_ref()).unwrap();
+    f.repo = repo.to_str().unwrap().to_owned();
+    let stored = f.repo.clone();
+    f.hub
+        .store
+        .write(move |db| {
+            db.execute("UPDATE sessions SET repo_cwd=?1 WHERE id='hub'", [stored])?;
+            Ok(())
+        })
+        .unwrap();
     git_cmd(&repo, &["init", "-b", "main", "--template="]);
     git_cmd(&repo, &["config", "user.name", "Fixture"]);
     git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
@@ -569,8 +580,8 @@ async fn dispatch(f: &Fixture) -> Value {
 /// wait that was already asleep answers with it.
 #[tokio::test]
 async fn run_admitted_through_the_api_wakes_the_wait_when_it_ends() {
-    let f = fixture().await;
-    admissible_ticket(&f);
+    let mut f = fixture().await;
+    admissible_ticket(&mut f);
     f.acked().await;
     let wait = f.waiting().await;
     let run = dispatch(&f).await;
@@ -584,8 +595,8 @@ async fn run_admitted_through_the_api_wakes_the_wait_when_it_ends() {
 
 #[tokio::test]
 async fn dispatch_does_not_bring_up_confirmed_runs_of_its_ticket() {
-    let f = fixture().await;
-    admissible_ticket(&f);
+    let mut f = fixture().await;
+    admissible_ticket(&mut f);
     f.run("r-done", "t-lead", "done");
     f.run("r-failed", "t-lead", "failed");
     assert_eq!(ids(&f.acked().await), ["r-done", "r-failed"]);
@@ -596,5 +607,61 @@ async fn dispatch_does_not_bring_up_confirmed_runs_of_its_ticket() {
     assert_eq!(ids(&body), [run["id"].as_str().unwrap()], "{body}");
     let ended = body["items"][0]["status"].as_str().unwrap();
     assert!(!["pending", "running"].contains(&ended), "{body}");
+    f.hub.close().await;
+}
+
+#[tokio::test]
+async fn stored_empty_path_does_not_stop_the_wait() {
+    let f = fixture().await;
+    f.ticket("t1", "blocked_on_user");
+    for (id, path) in [("t-empty", ""), ("t-blank", "  ")] {
+        f.ticket_in(path, id, "active");
+        f.run(&format!("r-{id}"), id, "failed");
+    }
+    assert_eq!(ids(&f.acked().await), ["t1"]);
+    f.quiet().await;
+    f.hub.close().await;
+}
+
+#[tokio::test]
+async fn ack_from_a_device_that_cannot_manage_tickets_is_forbidden_and_moves_nothing() {
+    let f = fixture().await;
+    f.ticket("t1", "blocked_on_user");
+    let first = f.items().await;
+    let (_, invite) = f
+        .hub
+        .store
+        .create_pairing_ticket(polyclave_proto::ClientKind::Cli, "paired", 60)
+        .unwrap();
+    let (_, token) = f
+        .hub
+        .store
+        .exchange_pairing_ticket(&invite, Some("peer".into()))
+        .unwrap();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: f.hub.store.clone(),
+            runs: f.hub.runs.clone(),
+            runner: f.hub.runner.clone(),
+            stream: f.hub.stream.clone(),
+            hub: Some(f.hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store("test-only".into(), 4310, Some(f.hub.store.clone())),
+    );
+    let body = json!({"repo_cwd": f.repo, "epoch": f.epoch, "cursor": first["cursor"]});
+    let request = Request::post("/api/controller/ack")
+        .header("host", "remote.example")
+        .header("tailscale-user-login", "peer")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let (status, body) = respond(app, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // The handler refused it, not the middleware in front of every route.
+    assert_eq!(body["code"], "forbidden");
+    assert_eq!(f.count("SELECT count(*) FROM lead_positions"), 0);
+    // Pairing moved the journal head, so only the items are compared.
+    assert_eq!(f.items().await["items"], first["items"]);
     f.hub.close().await;
 }

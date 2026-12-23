@@ -101,6 +101,10 @@ fn spellings(db: &Connection, repo: &str) -> Result<String> {
     let mut found = Vec::new();
     for stored in statement.query_map([], |r| r.get::<_, String>(0))? {
         let stored = stored?;
+        // An empty path belongs to no project and cannot be resolved.
+        if stored.trim().is_empty() {
+            continue;
+        }
         if variants.contains(&stored) || repo_cwd_variants(&stored)?[0] == variants[0] {
             found.push(stored);
         }
