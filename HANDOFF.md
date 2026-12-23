@@ -126,34 +126,31 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-23 UTC)
 
-**Paused.** Stage 1 is active, its jobs A, B and C are done. The user moves the external lead from Claude to AGY Neon and starts it with a message. Everything the new lead needs is in the [lead handover](docs/handoff/lead-handover-2026-12-23.md): take over, one job, merge checklist, next jobs, open points, comparison of the Workers. [NEXT.md](NEXT.md) holds the authorization and models.
+**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C and the small fix `s1-sweep-and-sandbox-test` are merged. Next: Job D onwards (explicit gate kind at admission and host-side GitHub job-branch delivery). [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
 
 | Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 6 | 20 |
-| Review | 7 | 15 |
+| Worker | 8 | 20 |
+| Review | 8 | 15 |
 | Infrastructure faults | 0 | 4 |
-| All | 13 | 36 |
+| All | 16 | 36 |
 
-No Run is active, no job branch is open. The daemon and the installed command run build 2694c8e8. The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+No Run is active, no job branch is open. The daemon and the installed command run build 2694c8e8 (not yet rebuilt for `bffe05ed`; Task 1 affects runtime sweep accounting once rebuilt). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
 
 ## Recent jobs
 
-## Stage 1 job C · s1-local-landing
+## Stage 1 small fix · s1-sweep-and-sandbox-test
 
-- 5a132af8 fix(delivery): record a local publication and its settlement in one step
-- 7792c849 fix(delivery): let a repeated approval finish an interrupted local merge
-- 2694c8e8 fix(delivery): tighten the local hand-over after review
-- 2a8b4301, c4e2176c docs: models on trial, simplicity in the review (by the lead)
+- ba3a50df fix(core): do not mark build cache sweep partial when a removal failed
+- bffe05ed fix(tests): fail fast or skip hub_close_cancels_active_workers_and_waits_for_settlement in blocked sandboxes
 
-An interrupted local delivery can now be finished. Status, published SHA, approval receipt and settlement journal are one write. A reviewed local gate reaches the human decision in one write, and a gate that an earlier version left in `approved` is handed over at startup. A local merge that stopped between its two branches is finished by a new approval of the same person for the same head. Startup itself merges and publishes nothing.
+`TurnRunner::sweep_build_caches` now sets `partial` only when a busy gate interrupted work and every eligible removal succeeded (`busy && done == eligible`, matching `BuildDirSweep::only_interrupted()`), so a busy item no longer masks a failed removal when zero bytes are freed. `hub_close_cancels_active_workers_and_waits_for_settlement` now probes loopback reachability upfront (failing fast with `host-only test` in restricted sandboxes) and uses async `TcpListener::accept()` under the existing 10 s timeout instead of a blocking `spawn_blocking` thread that hung Tokio runtime shutdown.
 
-### Merge verdict — Claude, 2026-12-23 UTC
+### Merge checklist — AGY Neon, 2026-12-23 UTC
 
-APPROVE. Ticket t5214012d, settled and closed. Worker C1 Claude Sonnet 5.6 medium r253a13bc, C2 Codex Astra 6.3 medium re8c25f70, rework Claude Opus 5.6 medium r631e0697. Independent review AGY Gemini Neon medium: rce932acc REQUEST CHANGES on C1 with three required findings (no status check in the hand-over, startup pickup without lock and fresh read, a lost refusal for a held gate), rd1896201 APPROVE WITH NITS on C2, r9739b656 APPROVE on the rework. Host gate on 2694c8e8: 1590 Rust tests and 47 browser checks, 0 failed. CI 51251396284 green in all eight jobs, longest 493 s, privacy scan 51251396276 green. No test from `main` changed.
-
-Known and accepted: a stop between the hand-over write and the Hub notice loses that notice, the gate itself waits visibly. A gate refused at startup stays in `approved` and is only logged.
-
-### Check of the merged stage 0 and stage 1 code
-
-Asked for by the user once, ticket t2d6c8be7, two read-only Runs of AGY Gemini Neon medium over b49cdb78..e34cc42b, all production files covered. r8219a43d: one real defect, a busy item hides a failed removal in the build sweep, planned as the next job, and the 1024 byte path limit of the cleanup. rb4383f93: no defect. No hidden or harmful code and no weakened test found.
+MERGED (fast-forward to `bffe05ed`). Ticket `t230d5d8f`, settled and closed.
+- Workers (`claude-opus-5-6` medium): Task 1 `re7003ccc` (4 min, 0 required findings, 0 rework), Task 2 `re3daf8b1` (6 min, 0 required findings, 0 rework).
+- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `ra7af30cc` (4 min) -> **`VERDICT: APPROVE`** (0 blockers, 0 nits). Verified `hub_close_cancels_active_workers_and_waits_for_settlement` change is named with reason in the commit body and has zero weakening on the host.
+- Host gate on `bffe05ed`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1593 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 47 browser checks passed).
+- Native CI on `bffe05ed`: `check` [51256989762](https://github.com/DustNonStar/polyclave/actions/runs/51256989762) green in all 8 jobs (longest 455 s), `privacy-scan` [51256989695](https://github.com/DustNonStar/polyclave/actions/runs/51256989695) green (6 s).
+- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `4b38cd0c`.
