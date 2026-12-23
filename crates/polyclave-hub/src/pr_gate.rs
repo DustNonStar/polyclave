@@ -33,6 +33,7 @@ pub mod candidate_push;
 pub(crate) mod ci;
 pub mod delivery_ci;
 mod hosted_publish;
+mod project_checks;
 #[cfg(any(test, target_os = "macos"))]
 mod test_summary;
 use candidate::{CandidateReview, ReviewAnchor};
@@ -5358,8 +5359,15 @@ async fn execute_job_branch_gate(
         cargo_target_dir: cargo_target_dir.clone(),
         project_checkout: req.repo_cwd.clone(),
     };
+    // A registered list replaces the built-in checks and their skip rules.
+    let registered = project_repo_cwd
+        .as_deref()
+        .and_then(|repo| project_checks::for_candidate(&deps.store, repo, &changed_files));
     let runner: Arc<dyn HostCheckRunner> = deps.check_runner.clone().unwrap_or_else(|| {
-        let mut runner = RealHostCheckRunner::ci_aligned();
+        let mut runner = match &registered {
+            Some(registered) => RealHostCheckRunner::with_commands(registered.commands()),
+            None => RealHostCheckRunner::ci_aligned(),
+        };
         if let Some(dir) = cargo_target_dir {
             runner = runner
                 .with_cargo_target_dir(dir)
@@ -5370,7 +5378,12 @@ async fn execute_job_branch_gate(
         }
         Arc::new(runner)
     });
-    let commands = runner.commands_for_range(&changed_files);
+    let commands = match &registered {
+        Some(registered) => registered.commands(),
+        None => runner.commands_for_range(&changed_files),
+    };
+    let is_registered = registered.is_some();
+    let check_gap = registered.and_then(|registered| registered.gap);
 
     let mirror = req.mirror_path.clone();
     let base_sha = req.base_sha.clone();
@@ -5385,7 +5398,15 @@ async fn execute_job_branch_gate(
                 let mut applicable = 0usize;
                 for cmd in commands {
                     let display = cmd.display_command();
-                    match runner.check_disposition(&wt_path, &base_sha, &cmd) {
+                    let disposition = if is_registered {
+                        project_checks::workdir_problem(&wt_path, &cmd)
+                            .map_or(HostCheckDisposition::Run, |output| {
+                                HostCheckDisposition::Fail { output }
+                            })
+                    } else {
+                        runner.check_disposition(&wt_path, &base_sha, &cmd)
+                    };
+                    match disposition {
                         HostCheckDisposition::Skip(reason) => {
                             if finished_passed.contains(&display) {
                                 continue;
@@ -5439,7 +5460,9 @@ async fn execute_job_branch_gate(
                         HostCheckDisposition::Run => {}
                     }
                     applicable += 1;
-                    if finished_passed.contains(&display) {
+                    if finished_passed.contains(&display)
+                        && (!is_registered || project_checks::may_reuse_result(&cmd))
+                    {
                         continue;
                     }
                     if store
@@ -5551,14 +5574,12 @@ async fn execute_job_branch_gate(
             ControlFlow::Break(stopped) => return Ok(stopped),
         };
 
-    if applicable_checks == 0 {
+    let missing_checks = check_gap
+        .or_else(|| (applicable_checks == 0).then(|| NO_MATCHING_CHECKS_REASON.to_owned()));
+    if let Some(reason) = missing_checks {
         let waiting = deps
             .store
-            .await_human_approval_with_detail(
-                &gate.id,
-                &current_head,
-                Some(NO_MATCHING_CHECKS_REASON),
-            )
+            .await_human_approval_with_detail(&gate.id, &current_head, Some(&reason))
             .map_err(map_store_err)?;
         // Another writer settled the hosted gate while it was being published.
         if target.is_some() && waiting.status != PrGateStatus::AwaitingHumanApproval {
@@ -5569,7 +5590,7 @@ async fn execute_job_branch_gate(
             notice_hub.as_deref(),
             &format!("pr_gate:{}:awaiting_human", waiting.id),
             &format!(
-                "PR gate {} passed review on {}; {NO_MATCHING_CHECKS_REASON}; awaiting human approval",
+                "PR gate {} passed review on {}; {reason}; awaiting human approval",
                 waiting.id, waiting.branch
             ),
         );
@@ -5674,6 +5695,19 @@ pub(crate) async fn auto_merge_checked_gate(
             hub.as_deref(),
             &format!("pr_gate:{}:auto_floor", gate.id),
             reason,
+        );
+        return Ok(waiting);
+    }
+    if let Some(reason) = project_checks::automatic_merge_gap(store, gate) {
+        let waiting = store
+            .await_human_approval_with_detail(&gate.id, &gate.head_sha, Some(&reason))
+            .map_err(map_store_err)?;
+        let hub = store.run_hub_session(&gate.run_id).map_err(map_store_err)?;
+        enqueue_hub_notice(
+            store,
+            hub.as_deref(),
+            &format!("pr_gate:{}:auto_floor", gate.id),
+            &reason,
         );
         return Ok(waiting);
     }
@@ -5977,7 +6011,8 @@ pub(crate) async fn merge_or_arm_approved_gate(
                 .pr_gate_review_mode(gate_id)
                 .map_err(map_store_err)?
                 .as_deref()
-                == Some("off");
+                == Some("off")
+            || project_checks::automatic_merge_gap(deps.store, &waiting_gate).is_some();
         if unsafe_gate {
             return Err(Error::Policy);
         }

@@ -291,6 +291,14 @@ pub fn router(hub: Hub) -> Router {
             axum::routing::get(get_project_control_mode).post(set_project_control_mode),
         )
         .route(
+            "/projects/checks",
+            axum::routing::get(get_project_checks).put(set_project_checks),
+        )
+        .route(
+            "/projects/checks/suggest",
+            axum::routing::get(suggest_project_checks),
+        )
+        .route(
             "/controller/wait",
             axum::routing::get(super::lead_wait::wait),
         )
@@ -624,6 +632,133 @@ async fn set_project_control_mode(
     })
     .await?;
     Ok(Json(json!(state)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectChecksQuery {
+    repo_cwd: String,
+}
+
+type ProjectChecksQueryResult =
+    Result<axum::extract::Query<ProjectChecksQuery>, axum::extract::rejection::QueryRejection>;
+
+/// A relative path would name a directory below the daemon's own.
+fn absolute_repo_cwd(repo_cwd: &str) -> Result<String, HttpError> {
+    let repo_cwd = repo_cwd.trim();
+    if !FsPath::new(repo_cwd).is_absolute() {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "repo_cwd must be an absolute path",
+        ));
+    }
+    Ok(repo_cwd.to_owned())
+}
+
+fn project_checks_query(query: ProjectChecksQueryResult) -> Result<String, HttpError> {
+    let axum::extract::Query(query) = query.map_err(|_| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "repo_cwd query parameter is required",
+        )
+    })?;
+    absolute_repo_cwd(&query.repo_cwd)
+}
+
+/// Confirming a check lets the host run it, and suggesting reads a directory
+/// that need not be a registered project. Both need the project's owner.
+fn require_project_owner(
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+) -> Result<(), HttpError> {
+    if device.is_some_and(|d| !d.0.can_manage_ticket()) {
+        return Err(HttpError(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Owner token required",
+        ));
+    }
+    Ok(())
+}
+
+fn project_checks_json(policy: &polyclave_store::ProjectCheckPolicy) -> Value {
+    json!({
+        "configured": true,
+        "repo_cwd": policy.repo_cwd,
+        "checks": policy.checks,
+        "updated_at": policy.updated_at,
+    })
+}
+
+async fn get_project_checks(State(hub): State<Hub>, query: ProjectChecksQueryResult) -> Reply {
+    let repo_cwd = project_checks_query(query)?;
+    let reply = run_blocking(move || {
+        Ok(match hub.store.get_project_checks(&repo_cwd)? {
+            Some(policy) => project_checks_json(&policy),
+            None => json!({
+                "configured": false,
+                "repo_cwd": repo_cwd,
+                "checks": [],
+                "updated_at": null,
+            }),
+        })
+    })
+    .await?;
+    Ok(Json(reply))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetProjectChecksBody {
+    repo_cwd: String,
+    checks: Vec<polyclave_store::ProjectCheckEntry>,
+}
+
+async fn set_project_checks(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    body: Result<Json<SetProjectChecksBody>, axum::extract::rejection::JsonRejection>,
+) -> Reply {
+    require_project_owner(device)?;
+    let Json(body) = body.map_err(|_| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid project check list request",
+        )
+    })?;
+    let repo_cwd = absolute_repo_cwd(&body.repo_cwd)?;
+    let policy = run_blocking(move || {
+        hub.store
+            .set_project_checks(&repo_cwd, &body.checks)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(project_checks_json(&policy)))
+}
+
+/// Reads manifests only: it starts no process and stores nothing.
+async fn suggest_project_checks(
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    query: ProjectChecksQueryResult,
+) -> Reply {
+    require_project_owner(device)?;
+    let repo_cwd = project_checks_query(query)?;
+    let reply = run_blocking(move || {
+        let root = FsPath::new(&repo_cwd);
+        if !root.is_dir() {
+            return Err(HttpError(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "repo_cwd is not a directory",
+            ));
+        }
+        let suggestions = polyclave_store::suggest_project_checks(root);
+        Ok(json!({"repo_cwd": repo_cwd, "suggestions": suggestions}))
+    })
+    .await?;
+    Ok(Json(reply))
 }
 
 #[derive(Deserialize)]
