@@ -1,3 +1,4 @@
+use crate::attempts::{parse_review_report_verdict, report_states};
 use crate::stage4::{cosine, decode_f32_le, local_embedding, memory_embedding_blob};
 use crate::{decode_enum, enum_value, new_id, now, parse_json, Error, Result, Store};
 use polyclave_proto::{ChangeTopic, MemoryItemDto, MemoryKind, MemoryScope, MemoryStatus, RunDto};
@@ -376,6 +377,15 @@ impl MemoryApproval {
         })
     }
 
+    /// The same approval from the ids and [`memory_digest`]s the user was shown.
+    pub fn from_shown(candidate: (String, String), prior: Option<(String, String)>) -> Self {
+        Self {
+            candidate,
+            prior,
+            lower_protection: false,
+        }
+    }
+
     /// The user explicitly agreed that later versions need no user confirmation.
     pub fn lowering_protection(mut self) -> Self {
         self.lower_protection = true;
@@ -718,8 +728,13 @@ pub enum StageRetroCategory {
     MandatoryGate,
 }
 
-/// Reuse of a review receipt. The reviewer's role and project come from the
-/// session ledger; the digest binds the receipt to one text, scope and condition.
+/// Label of the report line with which a review signs one lesson's digest.
+pub const LESSON_DIGEST_LABEL: &str = "LESSON-DIGEST";
+
+/// Points at a stored review and proves nothing by itself: the session must be
+/// that of an accepted `review_only` Run of the project whose report approves and
+/// has the line `LESSON-DIGEST: <content_digest>`. The digest binds the review to
+/// one text, scope and condition.
 #[derive(Clone, Debug)]
 pub struct StageRetroReview {
     pub reviewer_session_id: String,
@@ -826,9 +841,10 @@ pub enum StageRetroIntake {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StageRetroOutcome {
-    /// Verified by this call: independently reviewed, cited, no conflict.
+    /// Verified by this call: a stored independent review, proven authors,
+    /// citations that resolve, no conflict.
     Promoted,
-    /// Candidate: evidence or an independent qualified review is missing.
+    /// Candidate: proof of the evidence, authors or independent review is missing.
     NeedsReview,
     /// Candidate: only the user can confirm it.
     AwaitingUser,
@@ -879,31 +895,122 @@ fn session_actor(db: &Connection, session: &str) -> Result<Option<(String, Strin
         .optional()?)
 }
 
-/// D15's scope table: a Manager or Hub of this project that wrote no part of it.
+/// The report in the receipt the host accepted for a Run of this project.
+/// `review_only` also requires a finished review that no person resolved by hand.
+fn accepted_report(
+    db: &Connection,
+    repo: &str,
+    run: &str,
+    review_only: bool,
+) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(db
+        .query_row(
+            "SELECT json_extract(x.payload_json,'$.report') FROM runs r JOIN results x
+               ON x.run_id=r.id AND x.attempt_id=r.accepted_attempt_id AND x.accepted=1
+             WHERE r.id=?1 AND r.repo_cwd=?2 AND r.status='done' AND (?3=0 OR (r.review_only=1
+               AND r.result_source='agent' AND r.detail IS NULL AND r.resolution IS NULL))",
+            params![run, repo, review_only],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .filter(|report| !report.trim().is_empty()))
+}
+
+/// Resolves `run:<id>`, `run:<id>/check:<check id>` and `report:<run id>` against
+/// this project's Runs. Any other form cannot be checked and does not resolve.
+fn evidence_resolves(db: &Connection, repo: &str, reference: &str) -> Result<bool> {
+    let Some((kind, target)) = reference.split_once(':') else {
+        return Ok(false);
+    };
+    if kind == "report" {
+        return Ok(accepted_report(db, repo, target, false)?.is_some());
+    }
+    if kind != "run" {
+        return Ok(false);
+    }
+    let (run, check) = match target.split_once("/check:") {
+        Some((_, "")) => return Ok(false),
+        Some((run, check)) => (run, Some(check)),
+        None => (target, None),
+    };
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs r WHERE r.id=?1 AND r.repo_cwd=?2 AND (?3 IS NULL
+           OR EXISTS(SELECT 1 FROM test_results t WHERE t.run_id=r.id AND t.check_id=?3)))",
+        params![run, repo, check],
+        |r| r.get(0),
+    )?)
+}
+
+/// Every author took part in the stored Run the lesson came from, as its Worker
+/// or as the Hub that dispatched it, and every citation resolves. A session id
+/// without such a Run is only the caller's word.
+fn sources_proven(db: &Connection, repo: &str, item: &MemoryItemDto) -> Result<bool> {
+    for source in sources(item) {
+        let took_part: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND repo_cwd=?2
+               AND ?3 IN (worker_session_id,hub_session_id))",
+            params![
+                source["run_id"].as_str(),
+                repo,
+                source["author_session_id"].as_str()
+            ],
+            |r| r.get(0),
+        )?;
+        if !took_part {
+            return Ok(false);
+        }
+        for reference in source["evidence_refs"].as_array().into_iter().flatten() {
+            if !evidence_resolves(db, repo, reference.as_str().unwrap_or_default())? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The stored review behind `review`, if it approves exactly this text and its
+/// Run neither wrote nor produced any part of the lesson.
 fn qualified_review(
     db: &Connection,
     repo: &str,
     item: &MemoryItemDto,
     review: &StageRetroReview,
 ) -> Result<Option<Value>> {
-    let Some((role, _, project)) = session_actor(db, &review.reviewer_session_id)? else {
+    use rusqlite::OptionalExtension;
+    let run: Option<String> = db
+        .query_row(
+            "SELECT id FROM runs WHERE worker_session_id=?1",
+            [&review.reviewer_session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(run) = run else {
         return Ok(None);
     };
     let independent = sources(item).iter().all(|s| {
-        s["author_session_id"] != review.reviewer_session_id.as_str()
-            && !(role == "hub" && s["author_role"] == "hub")
+        s["author_session_id"] != review.reviewer_session_id.as_str() && s["run_id"] != run.as_str()
     });
-    if !matches!(role.as_str(), "hub" | "manager")
-        || project != repo
-        || !independent
-        || review.content_digest != memory_digest(item)?
+    let digest = memory_digest(item)?;
+    if !independent || review.content_digest != digest {
+        return Ok(None);
+    }
+    let Some(report) = accepted_report(db, repo, &run, true)? else {
+        return Ok(None);
+    };
+    if !matches!(
+        parse_review_report_verdict(&report),
+        Some("APPROVE" | "APPROVE WITH NITS")
+    ) || !report_states(&report, LESSON_DIGEST_LABEL, &digest)
     {
         return Ok(None);
     }
     Ok(Some(json!({
         "reviewer_session_id": review.reviewer_session_id,
-        "reviewer_role": role,
-        "content_digest": review.content_digest,
+        "reviewer_role": "reviewer",
+        "review_run_id": run,
+        "content_digest": digest,
     })))
 }
 
@@ -1066,7 +1173,9 @@ fn settle_lesson(
             StageRetroOutcome::AwaitingUser
         } else {
             if let Some(review) = review.filter(|_| cited(&item) && !duplicate) {
-                signed = qualified_review(db, repo, &item, review)?;
+                if sources_proven(db, repo, &item)? {
+                    signed = qualified_review(db, repo, &item, review)?;
+                }
             }
             if signed.is_some() {
                 StageRetroOutcome::Promoted

@@ -122,6 +122,7 @@ impl From<RetroCategory> for StageRetroCategory {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetroReviewBody {
+    /// Session of the stored `review_only` Run that approved the lesson.
     reviewer_session_id: String,
     content_digest: String,
 }
@@ -150,8 +151,13 @@ struct RetrospectiveBody {
 }
 
 /// Files one lesson. A lesson that contradicts another one is kept as a
-/// candidate and answered with 409 and the decision. `content_digest` is what an
-/// independent reviewer signs to promote the lesson in a replay.
+/// candidate and answered with 409 and the decision.
+///
+/// The identities in the body prove nothing. A replay promotes the lesson only if
+/// the ledger holds an accepted `review_only` Run by another session whose report
+/// approves and has the line `LESSON-DIGEST: <content_digest>`, `source_run_id`
+/// names a Run the author took part in, and every evidence reference resolves
+/// (`run:<id>`, `run:<id>/check:<check id>` or `report:<run id>`).
 async fn retrospective(
     State(hub): State<Hub>,
     device: Device,

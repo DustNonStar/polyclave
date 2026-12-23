@@ -136,6 +136,18 @@ pub fn parse_review_report_verdict(report: &str) -> Option<&'static str> {
     last_verdict.flatten()
 }
 
+/// Whether a line outside code fences is exactly `label: value`.
+pub(crate) fn report_states(report: &str, label: &str, value: &str) -> bool {
+    let mut active_fence = None;
+    report.lines().any(|line| {
+        step_markdown_fence(&mut active_fence, line)
+            && line
+                .trim()
+                .split_once(':')
+                .is_some_and(|(l, v)| l == label && v.trim() == value)
+    })
+}
+
 impl Store {
     /// The commit this Attempt was branched from: the revision base, or `None`
     /// for an Attempt that started at the Run's baseline.

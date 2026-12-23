@@ -37,7 +37,7 @@ pub use attempts::{parse_review_report_verdict, RunReportDetails};
 pub use memory::{
     memory_digest, CandidateMemory, Curator, MemoryAction, MemoryApproval, MemoryFilter,
     StageRetroCandidate, StageRetroCategory, StageRetroDecision, StageRetroIntake,
-    StageRetroOutcome, StageRetroReview,
+    StageRetroOutcome, StageRetroReview, LESSON_DIGEST_LABEL,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};

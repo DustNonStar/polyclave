@@ -11,7 +11,7 @@ use axum::{
 use polyclave_hub::usage::stage_budget::{BudgetLimits, DispatchGuard, StageAuthorization};
 use polyclave_proto::ClientKind;
 use polyclave_store::stage3::DeviceAccess;
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -50,6 +50,12 @@ impl Fixture {
                         params![id, role, sessions_repo],
                     )?;
                 }
+                insert_run(db, &sessions_repo, "worker-1", "r1", false, "Done")?;
+                db.execute(
+                    "INSERT INTO test_results(run_id,sha,source,check_id,status,summary,recorded_at)
+                     VALUES('r1','sha','ci','2','passed','ok','now')",
+                    [],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -160,6 +166,7 @@ impl Fixture {
         json!({
             "repo_cwd": self.repo,
             "source_event_key": "stage-2/lesson-1",
+            "source_run_id": "r1",
             "author_session_id": "worker-1",
             "scope": "project",
             "kind": "pitfall",
@@ -171,6 +178,57 @@ impl Fixture {
         })
     }
 
+    /// An accepted `review_only` Run that approved `digest`; returns its session.
+    fn review_run(&self, id: &str, digest: &str) -> String {
+        let session = format!("session-{id}");
+        let report = format!("None found\nLESSON-DIGEST: {digest}\n\nVERDICT: APPROVE");
+        let (id, repo, worker) = (id.to_owned(), self.repo.clone(), session.clone());
+        self.hub
+            .store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES(?1,?1,'worker',?2,'api','m1','now')",
+                    [&worker, &repo],
+                )?;
+                insert_run(db, &repo, &worker, &id, true, &report)
+            })
+            .unwrap();
+        session
+    }
+
+    fn sql(&self, statement: &'static str) {
+        self.hub
+            .store
+            .write(move |db| Ok(db.execute_batch(statement)?))
+            .unwrap();
+    }
+
+    /// The user's memory route, which the page calls.
+    async fn curate(&self, body: Value) -> (StatusCode, Value) {
+        self.call(Some(OWNER), "/api/sessions/hub/memory", &body)
+            .await
+    }
+
+    /// A correction the user drafted, with the digest they were shown.
+    async fn draft(&self, content: &str) -> (String, String) {
+        let message = self
+            .hub
+            .store
+            .hub_enqueue("hub", content, content)
+            .unwrap()
+            .id;
+        let (status, item) = self
+            .curate(json!({
+                "action": "draft", "message_id": message, "kind": "constraint",
+                "title": "Merge", "content": content,
+            }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{item}");
+        let text = |key: &str| item[key].as_str().unwrap().to_owned();
+        (text("id"), text("content_digest"))
+    }
+
     fn brief(&self, role: &str) -> Value {
         json!({
             "repo_cwd": self.repo,
@@ -179,6 +237,56 @@ impl Fixture {
             "targets": {"paths": ["src/db.rs"], "modules": [], "symbols": [], "keywords": []},
         })
     }
+}
+
+/// A finished Run of the Hub with the receipt the host stores for `submit_result`.
+fn insert_run(
+    db: &Connection,
+    repo: &str,
+    worker: &str,
+    id: &str,
+    review_only: bool,
+    report: &str,
+) -> polyclave_store::Result<()> {
+    let hub = "hub";
+    db.execute(
+        "INSERT OR IGNORE INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+         VALUES(?1,?2,?3,'Fixture','{}','explicit_user','active','now','now')",
+        params![format!("ticket-{hub}"), hub, repo],
+    )?;
+    db.execute(
+        "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,
+           instructions,mirror_remote,base_branch,base_sha,review_only,status,current_attempt,
+           result_source,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?1,?5,'claude','','','main','base',?6,'done',1,'agent','now','now')",
+        params![id, format!("ticket-{hub}"), hub, worker, repo, review_only],
+    )?;
+    db.execute(
+        "INSERT INTO attempts(run_id,attempt_no,branch,worktree_path,status,created_at)
+         VALUES(?1,1,?1,'','completed','now')",
+        [id],
+    )?;
+    let attempt = db.last_insert_rowid();
+    db.execute(
+        "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+         VALUES(?1,?2,?3,'start','completed','authorized','host','boot',?2,'now')",
+        params![worker, id, attempt],
+    )?;
+    db.execute(
+        "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+         VALUES(?1,?2,?3,1,?4,'now')",
+        params![
+            id,
+            attempt,
+            db.last_insert_rowid(),
+            json!({"report": report}).to_string()
+        ],
+    )?;
+    db.execute(
+        "UPDATE runs SET accepted_attempt_id=?2 WHERE id=?1",
+        params![id, attempt],
+    )?;
+    Ok(())
 }
 
 fn with(body: &Value, pointer: &str, value: Value) -> Value {
@@ -410,14 +518,27 @@ async fn stage2_retrospective_promotes_a_signed_lesson_and_refuses_contradiction
     let id = filed["item"]["id"].as_str().unwrap().to_owned();
     assert_eq!(fix.memory_status(&id), "candidate");
 
-    // Its author cannot sign it; a Manager can, for exactly this text.
+    // F3: naming a session proves nothing, whatever its role. Only a stored
+    // review by another session promotes the lesson, for exactly this text.
+    let digest = filed["content_digest"].as_str().unwrap();
+    let other = fix.review_run("review-other", &"0".repeat(64));
+    let reviewer = fix.review_run("review-1", digest);
     let mut signed = lesson.clone();
     for (reviewer, digest, outcome) in [
         ("worker-1", &filed["content_digest"], "needs_review"),
         ("manager-1", &json!("0".repeat(64)), "needs_review"),
-        ("manager-1", &filed["content_digest"], "promoted"),
-        ("manager-1", &filed["content_digest"], "already_decided"),
+        ("manager-1", &filed["content_digest"], "needs_review"),
+        ("hub", &filed["content_digest"], "needs_review"),
+        (&other, &filed["content_digest"], "needs_review"),
+        (&reviewer, &json!("0".repeat(64)), "needs_review"),
+        (&reviewer, &filed["content_digest"], "promoted"),
+        (&reviewer, &filed["content_digest"], "already_decided"),
     ] {
+        assert_eq!(
+            fix.memory_status(&id) == "verified",
+            outcome == "already_decided",
+            "before {reviewer}"
+        );
         signed["review"] = json!({"reviewer_session_id": reviewer, "content_digest": digest});
         let reply = fix.ok(RETRO, &signed).await;
         assert_eq!(reply["intake"], "replayed");
@@ -983,5 +1104,72 @@ async fn stage2_acceptance_needs_current_real_evidence_from_a_ready_environment(
         fix.refused(ACCEPT, &with(&good, pointer, value), status, code)
             .await;
     }
+    fix.hub.close().await;
+}
+
+/// F10: a confirmation holds only for the versions the user was shown.
+#[tokio::test]
+async fn user_confirmation_is_bound_to_the_shown_versions() {
+    let fix = Fixture::new().await;
+    let commit =
+        |id: &str, digest: &str| json!({"action": "commit", "id": id, "content_digest": digest});
+    let (old, old_digest) = fix.draft("Ask the user").await;
+    // No route edits a text in place. By hand, the embedding trigger nests a
+    // second full-text update that SQLite can refuse, so it is dropped here.
+    fix.sql(
+        "DROP TRIGGER memory_items_invalidate_emb;
+         UPDATE memory_items SET content='Ask nobody'",
+    );
+    let (status, reply) = fix.curate(commit(&old, &old_digest)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "conflict");
+    assert_eq!(fix.memory_status(&old), "candidate");
+    fix.sql("UPDATE memory_items SET content='Ask the user'");
+    let (status, reply) = fix.curate(commit(&old, &old_digest)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["status"], "verified");
+
+    // The list shows the digest of the active rule that a new one replaces.
+    let request = Request::get("/api/sessions/hub/memory")
+        .header("host", "127.0.0.1:4310")
+        .header("authorization", format!("Bearer {OWNER}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = fix.app.clone().oneshot(request).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let list: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(list[0]["id"], old.as_str());
+    let target = list[0]["content_digest"].as_str().unwrap().to_owned();
+
+    let (new, digest) = fix.draft("Ask the lead").await;
+    let replace = |digest: Value, target: Value| {
+        json!({
+            "action": "supersede", "id": new, "prior": old,
+            "content_digest": digest, "target_digest": target,
+        })
+    };
+    let wrong = "0".repeat(64);
+    for (body, expected) in [
+        (replace(json!(wrong), json!(target)), StatusCode::CONFLICT),
+        (replace(json!(digest), json!(wrong)), StatusCode::CONFLICT),
+        (replace(json!(digest), Value::Null), StatusCode::BAD_REQUEST),
+        (replace(Value::Null, json!(target)), StatusCode::BAD_REQUEST),
+    ] {
+        let (status, reply) = fix.curate(body).await;
+        assert_eq!(status, expected, "{reply}");
+        assert_eq!(fix.memory_status(&new), "candidate");
+        assert_eq!(fix.memory_status(&old), "verified");
+    }
+    let (status, reply) = fix.curate(replace(json!(digest), json!(target))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(fix.memory_status(&new), "verified");
+    assert_eq!(fix.memory_status(&old), "superseded");
+
+    // A client that sends no digest still works as before.
+    let (plain, _) = fix.draft("Ask the user again").await;
+    let (status, reply) = fix
+        .curate(json!({"action": "supersede", "id": plain, "prior": new}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
     fix.hub.close().await;
 }

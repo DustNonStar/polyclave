@@ -19,6 +19,7 @@ use polyclave_proto::{
 use polyclave_store::mesh_limits::MeshAdmissionSnapshot;
 use polyclave_store::stage3::{NewMeshNode, NewNotificationChannel};
 use polyclave_store::stage4::{NewLocalSkill, SkillChange};
+use polyclave_store::{memory_digest, MemoryApproval};
 
 #[cfg(test)]
 mod model_discovery_tests {
@@ -1673,21 +1674,37 @@ enum Memory {
         title: String,
         content: String,
     },
+    // The digests are those of the versions the user was shown. A client that
+    // sends none confirms whatever version is stored.
     Commit {
         id: String,
+        content_digest: Option<String>,
     },
     Supersede {
         id: String,
         prior: String,
+        content_digest: Option<String>,
+        target_digest: Option<String>,
     },
     Archive {
         id: String,
     },
 }
+/// An item with the digest a client sends back to confirm this very version.
+fn shown_memory(item: &polyclave_proto::MemoryItemDto) -> Result<Value, HttpError> {
+    let mut shown = json!(item);
+    shown["content_digest"] = json!(memory_digest(item).map_err(HttpError::from)?);
+    Ok(shown)
+}
 async fn memory(State(hub): State<Hub>, Path(id): Path<String>, Json(req): Json<Memory>) -> Reply {
     let result = run_blocking(move || {
         let (_, repo, _) = hub.store.hub_scope(&id).map_err(HttpError::from)?;
         let c = MemoryCurator::for_host(hub.store.clone(), repo.clone(), Curator::User);
+        let approve = |approval| {
+            hub.store
+                .curate_memory_approved(&repo, approval)
+                .map_err(|_| Error::Policy)
+        };
         let outcome = match req {
             Memory::DraftRun {
                 run_id,
@@ -1704,20 +1721,49 @@ async fn memory(State(hub): State<Hub>, Path(id): Path<String>, Json(req): Json<
                 title,
                 content,
             } => c.draft_correction(&id, message_id, kind, &title, &content),
-            Memory::Commit { id } => c.memory_commit(&id),
-            Memory::Supersede { id, prior } => c.memory_supersede(&id, &prior),
+            Memory::Commit {
+                id,
+                content_digest: Some(digest),
+            } => approve(MemoryApproval::from_shown((id, digest), None)),
+            Memory::Commit {
+                id,
+                content_digest: None,
+            } => c.memory_commit(&id),
+            Memory::Supersede {
+                id,
+                prior,
+                content_digest: Some(digest),
+                target_digest: Some(target),
+            } => approve(MemoryApproval::from_shown(
+                (id, digest),
+                Some((prior, target)),
+            )),
+            Memory::Supersede {
+                id,
+                prior,
+                content_digest: None,
+                target_digest: None,
+            } => c.memory_supersede(&id, &prior),
+            Memory::Supersede { .. } => {
+                return Err(HttpError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "content_digest and target_digest must be sent together",
+                ))
+            }
             Memory::Archive { id } => c.memory_archive(&id),
         };
-        outcome.map_err(|_| {
+        let item = outcome.map_err(|_| {
             HttpError(
                 StatusCode::CONFLICT,
                 "conflict",
                 "Memory operation rejected in the current state",
             )
-        })
+        })?;
+        shown_memory(&item)
     })
     .await?;
-    Ok(Json(json!(result)))
+    Ok(Json(result))
 }
 
 fn push_model(models: &mut Vec<String>, model: String) {
@@ -1975,7 +2021,10 @@ async fn memories(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
                 limit: Some(50),
                 ..Default::default()
             })
-            .map_err(HttpError::from)
+            .map_err(HttpError::from)?
+            .iter()
+            .map(shown_memory)
+            .collect::<Result<Vec<_>, _>>()
     })
     .await?;
     Ok(Json(json!(list)))
