@@ -126,31 +126,30 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-23 UTC)
 
-**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, Job D (`s1-explicit-gate-kind`), Job E (`s1-hosted-job-delivery`), and Job F (`s1-three-tier-scope`) are merged. The daemon was rebuilt, signed, and restarted on build `9dd975c7` with user approval, obsolete Stage 0 tickets `t771ac49e` / `tedcc7a1f` were closed, and local Run concurrency cap was raised from 3 to 5 per user instruction so disjoint Stage 1 jobs (G, H, I, J) can run in parallel. Stage 1 trial Run limits were raised from 20/15/36 to 40/25/69 to cover the remaining Stage 1 jobs (G–K) without mid-stage stalls. [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
+**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, Job D (`s1-explicit-gate-kind`), Job E (`s1-hosted-job-delivery`), Job F (`s1-three-tier-scope`), and Job H (`s1-old-test-rerun`) are merged. Parallel Stage 1 jobs G (`s1-project-check-list`), I (`s1-stage-branch-and-receipt`), J (`s1-ui-gate-kind`), and L (`s1-delivery-drill`) are in flight (local Run concurrency temporarily at 5 per user request, to be restored to 3 after this batch finishes). [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
 
 | Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 15 | 40 |
-| Review | 11 | 25 |
+| Worker | 22 | 40 |
+| Review | 15 | 25 |
 | Infrastructure faults | 0 | 4 |
-| All | 26 | 69 |
+| All | 37 | 69 |
 
-No Run is active, no job branch is open. The daemon and installed command run build `9dd975c7` (`local.polyclave.stage1.9dd975c7`, port 4310). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+Active branches: `lead/s1-project-check-list`, `lead/s1-stage-branch-and-receipt`, `lead/s1-ui-gate-kind`, `lead/s1-delivery-drill`. The daemon and installed command run build `9dd975c7` (`local.polyclave.stage1.9dd975c7`, port 4310). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
 
 ## Recent jobs
 
-## Stage 1 job F · s1-three-tier-scope
+## Stage 1 job H · s1-old-test-rerun
 
-- 786213b4 feat(scope): add three-tier file scope classification and protected-zone guard
-- be46b0f6 feat(tickets): support pre-authorized scope expansion within expandable_paths
+- 27d9ac51 feat(core): add D28 old-test rerun detector and isolated baseline-test runner
 
-Implemented D17's first-version three-tier file scope (`Allowed`, `Expandable`, `Protected`, `OutOfScope`) with default + custom protected/forbidden rules overriding `expandable_paths` (including case-insensitive alias matching and exact single-file expansion rules that cannot unlock protected children), optional `expandable_paths`/`protected_paths`/`forbidden_paths` on Ticket creation across store, HTTP, and lead MCP `create_ticket`, and atomic `POST /api/tickets/{id}/expand-scope` with durable `scope_expansions` audit trail and `change_log` events. Also fixed Job E's non-blocking `resume_gate_id` nit in `prepare_pr_gate_run_with_resume`.
+Implemented D28 §7's old-test rerun detector and isolated baseline-test runner in `crates/polyclave-core/src/old_test_rerun.rs`: classifies modified/deleted standalone test files alongside product code changes, overlays `base_sha` test files onto `head_sha` in a private temporary repository (with `alternates`, symlink-safe writes, stripped `GIT_*` env, and bounded timeout) without mutating the main repo, captures commit-body rationale, and explicitly flags modified inline `#[cfg(test)]` product files in `manual_review_files` without claiming mechanical coverage. Verified by 12 new tests including a `2cd28937`-style counterexample.
 
 ### Merge checklist — AGY Neon, 2026-12-23 UTC
 
-MERGED (fast-forward to `be46b0f6`). Ticket `tb2b108c9`, settled and closed.
-- Workers (`claude-opus-5-6` medium): F1 `r3022b7da` (9 min, 0 required findings, 0 rework), F2 `rceee8bb8` (11 min, 0 required findings, 0 rework).
-- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `ra69b7733` (5 min) -> **`VERDICT: APPROVE`** (0 blockers, 1 non-blocking follow-up noting `mesh_worker_run` and Hub tool `ticket-update` with explicit `mandate` remain fail-closed on expanded rules). Confirmed zero existing tests weakened and all files under 400 KB.
-- Host gate on `be46b0f6`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1648 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 47 browser checks passed).
-- Native CI on `be46b0f6`: `check` [51282475259](https://github.com/DustNonStar/polyclave/actions/runs/51282475259) green in all 8 jobs (longest 713 s), `privacy-scan` [51282475264](https://github.com/DustNonStar/polyclave/actions/runs/51282475264) green (8 s).
-- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `aa880085`.
+MERGED (fast-forward to `27d9ac51`). Ticket `t1bdfa67a`, settled and closed.
+- Worker (`claude-opus-5-6` medium): H1 `re943b343` (7 min, 0 required findings, 0 rework).
+- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `r4aa79f58` (4 min) -> **`VERDICT: APPROVE WITH NITS`** (0 blockers; 3 non-blocking nits recorded for Job K wiring: map `NotFound` in `read_tail` on `Duration::ZERO` timeout, switch `Scratch::drop` to `polyclave_os::remove_tree`, and optional `**/tests.rs` / non-Rust compile-error markers). Confirmed zero existing tests weakened and all files under 400 KB.
+- Host gate on `27d9ac51`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1661 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 47 browser checks passed).
+- Native CI on `27d9ac51`: `check` [51287057164](https://github.com/DustNonStar/polyclave/actions/runs/51287057164) green in all 8 jobs (longest 626 s), `privacy-scan` [51287056796](https://github.com/DustNonStar/polyclave/actions/runs/51287056796) green (6 s).
+- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `8bc51ec9`.
