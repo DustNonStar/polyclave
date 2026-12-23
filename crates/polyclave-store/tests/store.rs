@@ -978,6 +978,186 @@ fn extending_only_unblocks_exhausted_tickets_and_preserves_create_replays() {
         .is_err());
 }
 
+fn scoped_ticket(store: &Store) -> String {
+    let source = store.hub_enqueue("hub", "expand-scope", "work").unwrap();
+    let mandate = json!({"goal":"work","allowed_paths":["src/a.rs"],"expandable_paths":["lib"]});
+    store
+        .hub_ticket("hub", source.id, "title", mandate, 1)
+        .unwrap()
+        .id
+}
+
+/// Stands in for the path policy of polyclave-core, which depends on this
+/// crate. The daemon tests run the real policy.
+fn expand_scope(
+    store: &Store,
+    ticket: &str,
+    paths: &[&str],
+    epoch: Option<u64>,
+) -> polyclave_store::Result<serde_json::Value> {
+    let paths = paths.iter().map(|p| (*p).to_owned()).collect();
+    let policy = |mandate: &serde_json::Value, paths: &[String]| {
+        let mut grants = Vec::new();
+        for path in paths {
+            if mandate["allowed_paths"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(path))
+            {
+                continue;
+            }
+            if !path.starts_with("lib/") || path.ends_with("Cargo.toml") {
+                return Err(Error::Refused(format!("refused {path}")));
+            }
+            grants.push((path.clone(), path.clone()));
+        }
+        Ok(grants)
+    };
+    let done = store.hub_ticket_expand_scope(
+        ticket,
+        paths,
+        "needed".into(),
+        "test".into(),
+        epoch,
+        policy,
+    )?;
+    Ok(serde_json::to_value(done)?)
+}
+
+fn mandate_and_changes(store: &Store, ticket: &str) -> (serde_json::Value, i64) {
+    let ticket = ticket.to_owned();
+    store
+        .read(move |db| {
+            let text: String = db.query_row(
+                "SELECT mandate_json FROM tickets WHERE id=?1",
+                [&ticket],
+                |r| r.get(0),
+            )?;
+            let changes = db.query_row(
+                "SELECT count(*) FROM change_log WHERE topic='ticket' AND entity_id=?1",
+                [&ticket],
+                |r| r.get(0),
+            )?;
+            Ok((serde_json::from_str(&text)?, changes))
+        })
+        .unwrap()
+}
+
+#[test]
+fn expand_scope_records_an_audit_entry_and_an_event_once() {
+    let (_dir, store) = fixture();
+    let id = scoped_ticket(&store);
+    let (_, changes) = mandate_and_changes(&store, &id);
+    let done = expand_scope(&store, &id, &["lib/b.rs", "src/a.rs", "lib/b.rs"], Some(1)).unwrap();
+    assert_eq!(done["before_paths"], json!(["src/a.rs"]));
+    assert_eq!(done["after_paths"], json!(["src/a.rs", "lib/b.rs"]));
+    assert_eq!(done["added_paths"], json!(["lib/b.rs"]));
+
+    let (saved, after) = mandate_and_changes(&store, &id);
+    assert_eq!(after, changes + 1);
+    assert_eq!(saved["allowed_paths"], json!(["src/a.rs", "lib/b.rs"]));
+    let audit = saved["scope_expansions"].as_array().unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["before_paths"], json!(["src/a.rs"]));
+    assert_eq!(audit[0]["after_paths"], json!(["src/a.rs", "lib/b.rs"]));
+    assert_eq!(audit[0]["added_paths"], json!(["lib/b.rs"]));
+    assert_eq!(audit[0]["reason"], "needed");
+    assert_eq!(audit[0]["source"], "test");
+    assert!(audit[0]["recorded_at"].is_string());
+    let event: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT payload_json FROM change_log ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(event["id"], json!(id));
+    assert_eq!(event["scope_expansion"]["added_paths"], json!(["lib/b.rs"]));
+
+    let again = expand_scope(&store, &id, &["lib/b.rs"], None).unwrap();
+    assert_eq!(again["added_paths"], json!([]));
+    assert_eq!(again["before_paths"], again["after_paths"]);
+    assert_eq!(mandate_and_changes(&store, &id), (saved, after));
+
+    // Work instructions show the new scope, not the rules or the audit.
+    assert_eq!(
+        store.hub_ticket_mandate(&id).unwrap().1,
+        json!({"goal":"work","allowed_paths":["src/a.rs","lib/b.rs"]})
+    );
+}
+
+#[test]
+fn expand_scope_refuses_the_whole_request_without_a_write() {
+    let (_dir, store) = fixture();
+    let id = scoped_ticket(&store);
+    let before = mandate_and_changes(&store, &id);
+    for bad in ["lib/Cargo.toml", "other/a.rs"] {
+        assert!(matches!(
+            expand_scope(&store, &id, &["lib/b.rs", bad], None),
+            Err(Error::Refused(_))
+        ));
+    }
+    for paths in [&[][..], &[" "], &["lib/b.rs", ""]] {
+        assert!(matches!(
+            expand_scope(&store, &id, paths, None),
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        expand_scope(&store, &id, &["lib/b.rs"], Some(2)),
+        Err(Error::Refused(_))
+    ));
+    // The size limit of creation still holds.
+    let long: Vec<_> = (0..20)
+        .map(|n| format!("lib/{n}{}", "x".repeat(900)))
+        .collect();
+    let long: Vec<_> = long.iter().map(String::as_str).collect();
+    assert!(matches!(
+        expand_scope(&store, &id, &long, None),
+        Err(Error::Refused(_))
+    ));
+    assert_eq!(mandate_and_changes(&store, &id), before);
+}
+
+#[test]
+fn expand_scope_requires_an_active_ticket_and_no_pause() {
+    let (_dir, store) = fixture();
+    let id = scoped_ticket(&store);
+    let before = mandate_and_changes(&store, &id);
+    assert!(matches!(
+        expand_scope(&store, "missing", &["lib/b.rs"], None),
+        Err(Error::Missing(_))
+    ));
+    store.set_pause(true, None).unwrap();
+    assert!(matches!(
+        expand_scope(&store, &id, &["lib/b.rs"], None),
+        Err(Error::Refused(_))
+    ));
+    store.set_pause(false, None).unwrap();
+    for status in ["done", "cancelled", "blocked_on_user"] {
+        store
+            .write({
+                let id = id.clone();
+                move |db| {
+                    db.execute(
+                        "UPDATE tickets SET status=?2 WHERE id=?1",
+                        [id, status.into()],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert!(matches!(
+            expand_scope(&store, &id, &["lib/b.rs"], None),
+            Err(Error::Refused(_))
+        ));
+    }
+    assert_eq!(mandate_and_changes(&store, &id), before);
+}
+
 fn fixture() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("state.sqlite")).unwrap();

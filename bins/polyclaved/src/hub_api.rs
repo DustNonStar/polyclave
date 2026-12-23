@@ -1485,6 +1485,130 @@ fn reviewer_cli_name(vendor: Vendor) -> Option<&'static str> {
 
 pub(crate) use polyclave_hub::pr_gate::REVIEWER_SYSTEM_PROMPT;
 
+/// A Ticket mandate with its optional scope rules. Empty rules are not stored,
+/// so a mandate without them keeps its exact form.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TicketMandate {
+    goal: String,
+    allowed_paths: Vec<String>,
+    forbidden_actions: Vec<String>,
+    acceptance_criteria: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    expandable_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    protected_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    forbidden_paths: Vec<String>,
+}
+
+/// The same rule syntax that `Triage` accepts for `allowed_paths`.
+fn valid_scope_rule(rule: &str) -> bool {
+    !rule.trim().is_empty()
+        && !rule.contains(['\\', ':'])
+        && FsPath::new(rule)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Apply the three-tier policy to a whole request. One refused path refuses all.
+fn evaluate_scope_expansion(
+    mandate: &Value,
+    paths: &[String],
+) -> polyclave_store::Result<Vec<(String, String)>> {
+    use polyclave_core::scope::{ScopePolicy, ScopeTier};
+    use polyclave_store::Error::Refused;
+    // A pattern would only unlock a file with that literal name. Say so instead.
+    if let Some(path) = paths.iter().find(|p| p.contains(['*', '?'])) {
+        return Err(Refused(format!(
+            "scope expansion needs literal file paths, not patterns: {path}"
+        )));
+    }
+    let policy: ScopePolicy = serde_json::from_value(mandate.clone())
+        .map_err(|_| Refused("ticket path rules are unreadable".into()))?;
+    let decision = policy.evaluate_expansion(paths);
+    if !decision.refused.is_empty() {
+        let refused: Vec<_> = decision
+            .refused
+            .iter()
+            .map(|p| {
+                let tier = match p.tier {
+                    ScopeTier::Protected => "protected",
+                    _ => "out of scope",
+                };
+                format!("{} ({tier})", p.path)
+            })
+            .collect();
+        return Err(Refused(format!(
+            "scope expansion refused, nothing was added: {}",
+            refused.join(", ")
+        )));
+    }
+    Ok(decision
+        .approved
+        .into_iter()
+        .map(|p| (p.path, p.rule))
+        .collect())
+}
+
+impl Hub {
+    fn create_ticket(
+        &self,
+        session: &str,
+        message: i64,
+        title: &str,
+        mandate: TicketMandate,
+        max_runs: u32,
+    ) -> HubResult<polyclave_store::TicketIntent> {
+        let mut rules = mandate
+            .expandable_paths
+            .iter()
+            .chain(&mandate.protected_paths)
+            .chain(&mandate.forbidden_paths)
+            .peekable();
+        if rules.peek().is_none() {
+            let mandate = Mandate {
+                goal: mandate.goal,
+                allowed_paths: mandate.allowed_paths,
+                forbidden_actions: mandate.forbidden_actions,
+                acceptance_criteria: mandate.acceptance_criteria,
+            };
+            return self
+                .triage
+                .explicit(session, message, title, mandate, max_runs);
+        }
+        // `Triage` only knows the plain mandate. Keep its checks and answers.
+        if !(1..=polyclave_store::MAX_TICKET_RUNS).contains(&max_runs) {
+            return Err(Error::Refused(format!(
+                "max_runs must be between 1 and {}",
+                polyclave_store::MAX_TICKET_RUNS
+            )));
+        }
+        if mandate.goal.trim().is_empty()
+            || mandate.allowed_paths.is_empty()
+            || !rules
+                .chain(&mandate.allowed_paths)
+                .all(|rule| valid_scope_rule(rule))
+        {
+            return Err(Error::Refused("provide a valid ticket mandate".into()));
+        }
+        self.store
+            .hub_ticket_precise(session, message, title, json!(mandate), max_runs)
+            .map_err(|err| match err {
+                polyclave_store::Error::TicketMessageNotFound => {
+                    Error::Refused("message not found in this session".into())
+                }
+                polyclave_store::Error::TicketMessageUsed => {
+                    Error::Refused("this message already has a ticket".into())
+                }
+                polyclave_store::Error::Invalid(_) => {
+                    Error::Refused("provide a valid ticket title and mandate".into())
+                }
+                _ => Error::Store,
+            })
+    }
+}
+
 /// An empty object is a recorded mandate with no paths. An absent mandate
 /// or malformed path list must not be silently converted to the same scope.
 fn review_mandate_paths(mandate: &Value) -> HubResult<Vec<String>> {
@@ -5975,7 +6099,9 @@ fn derive_job_work_list(
     else {
         return format!("Job ticket {ticket_id}");
     };
-    let mandate: Value = serde_json::from_str(&mandate_json).unwrap_or(Value::Null);
+    // Scope rules and expansion reasons must not select the work list below.
+    let mandate = Store::work_mandate(serde_json::from_str(&mandate_json).unwrap_or(Value::Null));
+    let mandate_json = mandate.to_string();
     let mut parts = vec![format!("Ticket {ticket_id}: {title}")];
     if let Some(goal) = mandate.get("goal").and_then(Value::as_str) {
         if !goal.trim().is_empty() {

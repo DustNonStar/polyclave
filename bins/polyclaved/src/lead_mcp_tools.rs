@@ -92,6 +92,21 @@ pub(crate) fn lead_tool_list() -> Value {
                         "minItems": 1,
                         "description": "Repository-relative allowed path prefixes or globs."
                     },
+                    "expandable_paths": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Optional path prefixes or globs that are not writable yet. Single files in them can be added later through scope expansion."
+                    },
+                    "protected_paths": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Optional path prefixes or globs that scope expansion never unlocks, in addition to the built-in protected files."
+                    },
+                    "forbidden_paths": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Optional path prefixes or globs that scope expansion always refuses as out of scope."
+                    },
                     "forbidden_actions": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -1033,6 +1048,23 @@ fn tool_open_pr_gate(
     )
 }
 
+pub(crate) fn ticket_mandate(args: &Value) -> Result<Value, String> {
+    let mut mandate = json!({
+        "goal": required_str(args, "goal")?,
+        "allowed_paths": parse_string_array(args, "allowed_paths", true)?,
+        "forbidden_actions": parse_optional_string_array(args, "forbidden_actions")?,
+        "acceptance_criteria": parse_optional_string_array(args, "acceptance_criteria")?
+    });
+    // Leave absent rules out: they would change the digest of the action.
+    for key in ["expandable_paths", "protected_paths", "forbidden_paths"] {
+        let rules = parse_optional_string_array(args, key)?;
+        if !rules.is_empty() {
+            mandate[key] = json!(rules);
+        }
+    }
+    Ok(mandate)
+}
+
 fn tool_create_ticket(
     config: &LeadMcpConfig,
     args: &Value,
@@ -1040,10 +1072,7 @@ fn tool_create_ticket(
 ) -> Result<Value, String> {
     let session_id = required_id(args, "session_id")?;
     let title = required_str(args, "title")?;
-    let goal = required_str(args, "goal")?;
-    let allowed_paths = parse_string_array(args, "allowed_paths", true)?;
-    let forbidden_actions = parse_optional_string_array(args, "forbidden_actions")?;
-    let acceptance_criteria = parse_optional_string_array(args, "acceptance_criteria")?;
+    let mandate = ticket_mandate(args)?;
     let max_runs = match args.get("max_runs") {
         None => None,
         Some(v) => {
@@ -1072,12 +1101,6 @@ fn tool_create_ticket(
                 .ok_or("invalid origin_message_id")
         })
         .transpose()?;
-    let mandate = json!({
-        "goal": goal,
-        "allowed_paths": allowed_paths,
-        "forbidden_actions": forbidden_actions,
-        "acceptance_criteria": acceptance_criteria
-    });
     let scope = json!({"title":title,"mandate":mandate,"max_runs":max_runs.unwrap_or(4)});
     let msg_req_id = optional_non_empty_str(args, "request_id")?
         .map(str::to_owned)

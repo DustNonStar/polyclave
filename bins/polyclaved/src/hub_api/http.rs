@@ -306,6 +306,7 @@ pub fn router(hub: Hub) -> Router {
         )
         .route("/tickets", axum::routing::get(tickets))
         .route("/tickets/{id}/extend", post(extend_ticket))
+        .route("/tickets/{id}/expand-scope", post(expand_ticket_scope))
         .route("/tickets/{id}/close", post(close_ticket))
         .route("/tickets/{id}/delivery-preview", post(delivery_preview))
         .route("/tickets/{id}/delivery-privacy", post(delivery_privacy))
@@ -990,7 +991,7 @@ async fn run_blocking<T: Send + 'static>(
 #[serde(deny_unknown_fields)]
 struct TicketScope {
     title: String,
-    mandate: Mandate,
+    mandate: TicketMandate,
     max_runs: u32,
 }
 
@@ -1431,23 +1432,66 @@ async fn extend_ticket(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpandScope {
+    paths: Vec<String>,
+    reason: String,
+    source: Option<String>,
+    expected_epoch: Option<u64>,
+}
+async fn expand_ticket_scope(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    Path(id): Path<String>,
+    body: Result<Json<ExpandScope>, axum::extract::rejection::JsonRejection>,
+) -> Reply {
+    if device.is_some_and(|d| !d.0.can_manage_ticket()) {
+        return Err(HttpError(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Owner token required",
+        ));
+    }
+    let Json(req) = body.map_err(|_| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid scope expansion request; expected paths, reason and optional source and expected_epoch",
+        )
+    })?;
+    let expanded = run_blocking(move || {
+        hub.store
+            .hub_ticket_expand_scope(
+                &id,
+                req.paths,
+                req.reason,
+                req.source.unwrap_or_else(|| "local_api".into()),
+                req.expected_epoch,
+                evaluate_scope_expansion,
+            )
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(expanded)))
+}
+
+#[derive(Deserialize)]
 struct Ticket {
     message_id: i64,
     title: String,
-    mandate: Mandate,
+    mandate: TicketMandate,
     max_runs: Option<u32>,
 }
 async fn ticket(State(hub): State<Hub>, Path(id): Path<String>, Json(req): Json<Ticket>) -> Reply {
     let created = run_blocking(move || {
-        hub.triage
-            .explicit(
-                &id,
-                req.message_id,
-                &req.title,
-                req.mandate,
-                req.max_runs.unwrap_or(4),
-            )
-            .map_err(map_hub_err)
+        hub.create_ticket(
+            &id,
+            req.message_id,
+            &req.title,
+            req.mandate,
+            req.max_runs.unwrap_or(4),
+        )
+        .map_err(map_hub_err)
     })
     .await?;
     Ok(Json(json!(created)))

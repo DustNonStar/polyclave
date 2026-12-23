@@ -1311,6 +1311,44 @@ fn resolve_basis(db: &Connection, hub: &str, basis: TicketBasis, scope: &Value) 
     }
 }
 
+/// Path rules and audit data in `mandate_json` beside the mandate itself.
+const SCOPE_EXPANSIONS: &str = "scope_expansions";
+const TICKET_SCOPE_KEYS: [&str; 4] = [
+    "expandable_paths",
+    "protected_paths",
+    "forbidden_paths",
+    SCOPE_EXPANSIONS,
+];
+const MAX_MANDATE_BYTES: usize = 16_384;
+const MAX_SCOPE_AUDIT_BYTES: usize = 262_144;
+
+/// The mandate as it was at creation, so that a repeated creation request
+/// still finds its Ticket after an expansion.
+fn mandate_at_creation(stored: &str) -> Result<Value> {
+    let mut mandate: Value = serde_json::from_str(stored)?;
+    let first = mandate
+        .get(SCOPE_EXPANSIONS)
+        .and_then(|all| all.get(0))
+        .and_then(|first| first.get("before_paths"))
+        .cloned();
+    if let (Some(before), Some(fields)) = (first, mandate.as_object_mut()) {
+        fields.insert("allowed_paths".into(), before);
+        fields.remove(SCOPE_EXPANSIONS);
+    }
+    Ok(mandate)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ExpandedTicket {
+    #[serde(flatten)]
+    pub ticket: TicketIntent,
+    pub before_paths: Vec<String>,
+    /// The `allowed_paths` rules now in force.
+    pub after_paths: Vec<String>,
+    /// The newly allowed files. Empty when everything was already allowed.
+    pub added_paths: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TicketIntent {
     pub id: String,
@@ -1723,7 +1761,7 @@ impl Store {
         if !(1..=crate::MAX_TICKET_RUNS).contains(&max)
             || title.trim().is_empty()
             || title.len() > 256
-            || mandate.to_string().len() > 16_384
+            || mandate.to_string().len() > MAX_MANDATE_BYTES
         {
             return Err(Error::Invalid("invalid Ticket mandate"));
         }
@@ -1736,7 +1774,8 @@ impl Store {
                 [source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             let data=mandate.to_string();
             if let Some((id,prior_title,prior_data,prior_budget))=existing{
-                if prior_title!=title || prior_data!=data || prior_budget<max{return Err(Error::TicketMessageUsed);}
+                let same_mandate = prior_data==data || mandate_at_creation(&prior_data).is_ok_and(|m|m==mandate);
+                if prior_title!=title || !same_mandate || prior_budget<max{return Err(Error::TicketMessageUsed);}
                 return load_ticket(db,&id);
             }
             let id=crate::new_id('t');
@@ -1744,6 +1783,143 @@ impl Store {
             db.execute("INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,basis_msg_id,max_runs,status,created_at,updated_at)
                 VALUES(?1,?2,?3,?4,?5,'explicit_user',?6,?7,'active',?8,?8)",params![id,hub,repo,title,data,source,max,stamp])?;
             publish_ticket(db,&id)
+        })
+    }
+    /// Add files to the `allowed_paths` of an active Ticket: all of them or
+    /// none. `evaluate` applies the path policy, which lives above this crate.
+    /// It sees the mandate of this transaction and returns only files that are
+    /// not allowed yet, each as `(file, rule that allows exactly this file)`, or
+    /// an error that refuses the whole request.
+    pub fn hub_ticket_expand_scope<F>(
+        &self,
+        ticket: &str,
+        paths: Vec<String>,
+        reason: String,
+        source: String,
+        expected_epoch: Option<u64>,
+        evaluate: F,
+    ) -> Result<ExpandedTicket>
+    where
+        F: FnOnce(&Value, &[String]) -> Result<Vec<(String, String)>> + Send + 'static,
+    {
+        if !(1..=100).contains(&paths.len())
+            || paths.iter().any(|p| p.trim().is_empty() || p.len() > 1024)
+        {
+            return Err(Error::Invalid(
+                "paths must be 1 to 100 non-empty file paths of at most 1024 bytes",
+            ));
+        }
+        if reason.trim().is_empty() || reason.len() > 1024 {
+            return Err(Error::Invalid(
+                "reason must be non-empty and at most 1024 bytes",
+            ));
+        }
+        if source.trim().is_empty() || source.len() > 128 {
+            return Err(Error::Invalid(
+                "source must be non-empty and at most 128 bytes",
+            ));
+        }
+        let id = ticket.to_owned();
+        self.write(move |db| {
+            let ticket = load_ticket(db, &id).map_err(|e| match e {
+                Error::NotFound => Error::Missing("ticket not found".into()),
+                other => other,
+            })?;
+            if ticket.status != "active" {
+                return Err(Error::Refused(format!(
+                    "ticket is not active (status: {})",
+                    ticket.status
+                )));
+            }
+            let paused: bool = db.query_row(
+                "SELECT paused FROM host_pause_state WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )?;
+            if paused {
+                return Err(Error::Refused("Host is globally paused".into()));
+            }
+            if let Some(expected) = expected_epoch {
+                let current = crate::control_mode::read_state(db, &ticket.repo)?.control_epoch;
+                if u64::try_from(current) != Ok(expected) {
+                    return Err(Error::Refused(format!(
+                        "control epoch changed (current: {current}, expected: {expected})"
+                    )));
+                }
+            }
+            let stored: String =
+                db.query_row("SELECT mandate_json FROM tickets WHERE id=?1", [&id], |r| {
+                    r.get(0)
+                })?;
+            let unreadable = || Error::Refused("ticket mandate is unreadable".into());
+            let mut mandate: Value = serde_json::from_str(&stored).map_err(|_| unreadable())?;
+            let before_paths: Vec<String> = match mandate.get("allowed_paths") {
+                None => Vec::new(),
+                Some(paths) => serde_json::from_value(paths.clone()).map_err(|_| unreadable())?,
+            };
+            let mut after_paths = before_paths.clone();
+            let mut added_paths = Vec::new();
+            for (path, rule) in evaluate(&mandate, &paths)? {
+                if !after_paths.contains(&rule) {
+                    after_paths.push(rule);
+                    added_paths.push(path);
+                }
+            }
+            if added_paths.is_empty() {
+                return Ok(ExpandedTicket {
+                    ticket,
+                    before_paths,
+                    after_paths,
+                    added_paths,
+                });
+            }
+            let stamp = now(db)?;
+            let fields = mandate.as_object_mut().ok_or_else(unreadable)?;
+            let mut audit = match fields.remove(SCOPE_EXPANSIONS) {
+                None => Vec::new(),
+                Some(Value::Array(entries)) => entries,
+                Some(_) => return Err(unreadable()),
+            };
+            fields.insert("allowed_paths".into(), json!(after_paths));
+            // The limit of creation also holds for what goes into prompts.
+            if mandate.to_string().len() > MAX_MANDATE_BYTES {
+                return Err(Error::Refused(
+                    "the expanded Ticket mandate would be too large".into(),
+                ));
+            }
+            audit.push(json!({
+                "before_paths": before_paths,
+                "after_paths": after_paths,
+                "added_paths": added_paths,
+                "reason": reason,
+                "source": source,
+                "recorded_at": stamp,
+            }));
+            mandate[SCOPE_EXPANSIONS] = json!(audit);
+            let data = mandate.to_string();
+            if data.len() > MAX_SCOPE_AUDIT_BYTES {
+                return Err(Error::Refused(
+                    "this ticket has too many scope expansions; create a new ticket".into(),
+                ));
+            }
+            db.execute(
+                "UPDATE tickets SET mandate_json=?2,updated_at=?3 WHERE id=?1",
+                params![id, data, stamp],
+            )?;
+            let mut event = serde_json::to_value(&ticket)?;
+            event["scope_expansion"] = json!({
+                "added_paths": added_paths,
+                "reason": reason,
+                "source": source,
+                "recorded_at": stamp,
+            });
+            Store::append_change(db, ChangeTopic::Ticket, &id, &event)?;
+            Ok(ExpandedTicket {
+                ticket,
+                before_paths,
+                after_paths,
+                added_paths,
+            })
         })
     }
     pub fn hub_ticket_for_dispatch(
@@ -1802,6 +1978,18 @@ impl Store {
         })
     }
 
+    /// The part of a stored mandate that is work instruction. The scope rules
+    /// and the audit trail are host data, not part of what a Worker is told.
+    pub fn work_mandate(mut stored: Value) -> Value {
+        if let Some(fields) = stored.as_object_mut() {
+            for key in TICKET_SCOPE_KEYS {
+                fields.remove(key);
+            }
+        }
+        stored
+    }
+    /// The Ticket and its [`Store::work_mandate`]. `allowed_paths` includes every
+    /// expansion so far.
     pub fn hub_ticket_mandate(&self, id: &str) -> Result<(TicketIntent, Value)> {
         self.read(|db| {
             let t = load_ticket(db, id)?;
@@ -1809,7 +1997,7 @@ impl Store {
                 db.query_row("SELECT mandate_json FROM tickets WHERE id=?1", [id], |r| {
                     r.get::<_, String>(0)
                 })?;
-            Ok((t, serde_json::from_str(&mandate)?))
+            Ok((t, Store::work_mandate(serde_json::from_str(&mandate)?)))
         })
     }
     /// Consume only a first, canonical terminal Run receipt. External input never

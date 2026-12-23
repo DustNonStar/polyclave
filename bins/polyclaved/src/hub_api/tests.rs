@@ -10162,6 +10162,7 @@ mod hosted_job_delivery;
 mod local_landing;
 mod maintenance_attention;
 mod mesh_admission;
+mod three_tier_scope;
 mod worker_barrier;
 
 #[tokio::test]

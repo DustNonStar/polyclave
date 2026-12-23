@@ -1875,6 +1875,118 @@ fn credential_selection_and_redaction_use_the_active_token() {
     );
 }
 
+const SCOPE_RULES: [(&str, &str); 3] = [
+    ("expandable_paths", "lib"),
+    ("protected_paths", "lib/keys"),
+    ("forbidden_paths", "lib/vendor"),
+];
+
+/// `create_ticket` arguments without and with scope rules, and their mandates.
+fn scope_rule_arguments() -> [(Value, Value); 2] {
+    let plain = json!({"session_id":"s1","title":"T","goal":"G","allowed_paths":["src"]});
+    let mandate = json!({"goal":"G","allowed_paths":["src"],
+        "forbidden_actions":[],"acceptance_criteria":[]});
+    let (mut scoped, mut scoped_mandate) = (plain.clone(), mandate.clone());
+    for (key, rule) in SCOPE_RULES {
+        scoped[key] = json!([rule]);
+        scoped_mandate[key] = json!([rule]);
+    }
+    [(plain, mandate), (scoped, scoped_mandate)]
+}
+
+#[test]
+fn create_ticket_exposes_and_validates_scope_rules() {
+    let cfg = LeadMcpConfig {
+        port: 4310,
+        state_dir: PathBuf::new(),
+    };
+    let list = run_rpc(
+        &cfg,
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})],
+    );
+    let tools = list[0]["result"]["tools"].as_array().unwrap();
+    let schema = &tools.iter().find(|t| t["name"] == "create_ticket").unwrap()["inputSchema"];
+    let cases = scope_rule_arguments();
+    for (key, _) in SCOPE_RULES {
+        assert_eq!(schema["properties"][key]["type"], "array", "{key}");
+        assert_eq!(schema["properties"][key]["items"]["type"], "string");
+        assert!(!schema["required"].as_array().unwrap().contains(&json!(key)));
+        for bad in [
+            json!("lib"),
+            json!([1]),
+            json!([""]),
+            json!([" "]),
+            json!(null),
+        ] {
+            let mut args = cases[0].0.clone();
+            args[key] = bad.clone();
+            let error = crate::lead_mcp_tools::dispatch_tool_with_cancel(
+                &cfg,
+                "create_ticket",
+                &args,
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert!(error.contains(key), "{key}: {bad}: {error}");
+        }
+    }
+    for (args, mandate) in cases {
+        assert_eq!(
+            crate::lead_mcp_tools::ticket_mandate(&args).unwrap(),
+            mandate
+        );
+    }
+}
+
+#[test]
+fn create_ticket_forwards_scope_rules_to_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(crate::local_auth_path(dir.path()), "test-credential").unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (port, handle) = spawn_mock_daemon(release, {
+        let seen = seen.clone();
+        move |_method, path, _auth, body| {
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_str(body).unwrap());
+            if path.ends_with("/messages") {
+                (200, json!({"id": 7}).to_string())
+            } else {
+                (200, json!({"id": "t1"}).to_string())
+            }
+        }
+    });
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    for (args, mandate) in scope_rule_arguments() {
+        crate::lead_mcp_tools::dispatch_tool_with_cancel(
+            &cfg,
+            "create_ticket",
+            &args,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let requests = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["ticket_scope"]["mandate"], mandate);
+        assert_eq!(requests[1]["mandate"], mandate);
+    }
+
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        "test-credential",
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
+}
+
 #[test]
 fn close_ticket_rejects_invalid_arguments_before_dispatch() {
     let cfg = LeadMcpConfig {
