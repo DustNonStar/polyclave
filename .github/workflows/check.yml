@@ -138,6 +138,11 @@ jobs:
       - name: Build local UI for the desktop shell
         working-directory: apps/polyclave-app/ui
         run: npm run build
+      # The updater a test's Chrome starts keeps its output open after Chrome
+      # closes, and Playwright waits for it, up to 300 s. Runner only.
+      - name: Remove the Chrome updater
+        if: runner.os == 'macOS'
+        run: find "/Applications/Google Chrome.app" -maxdepth 8 -name "GoogleUpdater.app" -print -prune -exec rm -rf {} +
       - name: Offline UI browser checks
         working-directory: apps/polyclave-app/ui
         env:

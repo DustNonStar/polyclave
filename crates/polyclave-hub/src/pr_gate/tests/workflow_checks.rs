@@ -2,6 +2,8 @@ use super::*;
 
 const NAMED_TEST_TEE: &str = r#" | tee "$RUNNER_TEMP/named-test.log""#;
 const NAMED_TEST_GUARD: &str = r#"grep -qE '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/named-test.log" || { echo "no test ran: the named test matched nothing, or its summary could not be read"; exit 1; }"#;
+// Prepares the hosted macOS runner and checks nothing, so only CI runs it.
+const REMOVE_CHROME_UPDATER: &str = r#"find "/Applications/Google Chrome.app" -maxdepth 8 -name "GoogleUpdater.app" -print -prune -exec rm -rf {} +"#;
 const SPLIT_TEST_SET: [&str; 3] = [
     "cargo test --locked --workspace --exclude polyclaved --exclude polyclave-hub",
     "cargo test --locked -p polyclaved",
@@ -47,6 +49,7 @@ fn compare_workflow_and_host_checks(
                     if !sub_trimmed.starts_with('#')
                         && !sub_trimmed.starts_with("rustup ")
                         && !sub_trimmed.starts_with("npm ci")
+                        && sub_trimmed != REMOVE_CHROME_UPDATER
                     {
                         expected_from_workflows.push(sub_trimmed.to_owned());
                     }
@@ -56,6 +59,7 @@ fn compare_workflow_and_host_checks(
             } else if !rest.is_empty()
                 && !rest.starts_with("npm ci")
                 && !rest.starts_with("rustup ")
+                && rest != REMOVE_CHROME_UPDATER
             {
                 expected_from_workflows.push(rest.to_owned());
             }
@@ -223,6 +227,36 @@ fn ci_aligned_host_checks_match_github_workflows() {
         drift.contains("cargo test --locked -p polyclave-core --smoke-extra"),
         "{drift}"
     );
+
+    // Mutation tests: only the exact Chrome updater removal is preparation, and
+    // nothing else may join its step.
+    let extra = "rm -rf extra-target";
+    for (replacement, reported) in [
+        (
+            REMOVE_CHROME_UPDATER.replace("GoogleUpdater.app", "Other.app"),
+            "Other.app",
+        ),
+        (
+            format!("{REMOVE_CHROME_UPDATER} extra-target"),
+            "extra-target",
+        ),
+        (format!("{REMOVE_CHROME_UPDATER} && {extra}"), extra),
+        (
+            format!("|\n          {REMOVE_CHROME_UPDATER}\n          {extra}"),
+            extra,
+        ),
+    ] {
+        let mutated = check_yml.replacen(REMOVE_CHROME_UPDATER, &replacement, 1);
+        assert_ne!(mutated, check_yml);
+        let drift = compare_workflow_and_host_checks(
+            &mutated,
+            &privacy_yml,
+            &runner_sandboxed,
+            &skipped_refs,
+        )
+        .unwrap_err();
+        assert!(drift.contains(reported), "{drift}");
+    }
 
     // Mutation tests: a named test step without its guard fails comparison.
     for (mutated, reason) in [
