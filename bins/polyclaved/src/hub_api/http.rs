@@ -403,6 +403,7 @@ pub fn router(hub: Hub) -> Router {
         .route("/community/draft", axum::routing::get(community_draft))
         .route("/community/opt-in", post(community_opt_in))
         .route("/community/submit", post(community_submit))
+        .nest("/stage2", super::stage2::router())
         .with_state(hub)
 }
 
@@ -653,7 +654,7 @@ type ProjectChecksQueryResult =
     Result<axum::extract::Query<ProjectChecksQuery>, axum::extract::rejection::QueryRejection>;
 
 /// A relative path would name a directory below the daemon's own.
-fn absolute_repo_cwd(repo_cwd: &str) -> Result<String, HttpError> {
+pub(super) fn absolute_repo_cwd(repo_cwd: &str) -> Result<String, HttpError> {
     let repo_cwd = repo_cwd.trim();
     if !FsPath::new(repo_cwd).is_absolute() {
         return Err(HttpError(
@@ -679,7 +680,7 @@ fn project_checks_query(query: ProjectChecksQueryResult) -> Result<String, HttpE
 /// Confirming a check lets the host run it, and suggesting reads a directory
 /// that need not be a registered project. A stage combination also reads such a
 /// directory, and can escalate a gate. All of them need the project's owner.
-fn require_project_owner(
+pub(super) fn require_project_owner(
     device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
 ) -> Result<(), HttpError> {
     if device.is_some_and(|d| !d.0.can_manage_ticket()) {
@@ -1120,7 +1121,7 @@ async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolic
     Ok(Json(json!(policy)))
 }
 
-async fn run_blocking<T: Send + 'static>(
+pub(super) async fn run_blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, HttpError> + Send + 'static,
 ) -> Result<T, HttpError> {
     spawn_blocking(f).await.map_err(|_| {
@@ -2040,7 +2041,7 @@ async fn cancel(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
     Ok(Json(json!({"accepted": true})))
 }
 
-fn map_hub_err(err: Error) -> HttpError {
+pub(super) fn map_hub_err(err: Error) -> HttpError {
     match err {
         Error::ReviewerVendor(msg) => HttpError(StatusCode::CONFLICT, "policy", msg),
         Error::Refused(msg) => HttpError(StatusCode::CONFLICT, "conflict", msg),

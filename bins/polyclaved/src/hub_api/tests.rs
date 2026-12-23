@@ -10163,6 +10163,7 @@ mod local_landing;
 mod maintenance_attention;
 mod mesh_admission;
 mod project_checks;
+mod stage2_wiring;
 mod stage_combination;
 mod three_tier_scope;
 mod worker_barrier;

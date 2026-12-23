@@ -70,6 +70,7 @@ mod one_shot;
 mod one_shot_tests;
 mod project_cleanup;
 mod squash;
+mod stage2;
 mod tools;
 pub use delivery_privacy::DeliveryPrivacyError;
 #[cfg(test)]
