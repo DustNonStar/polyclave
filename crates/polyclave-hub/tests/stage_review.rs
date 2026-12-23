@@ -231,7 +231,8 @@ fn heterogeneous_flagship_may_have_worked_in_the_stage() {
     assert_eq!(seat.prior_participation(), &participation[..2]);
 
     // The review itself still needs a new session of exactly that model.
-    for used in ["w1", "hub-session"] {
+    // "w3" ran another model, but it is still a used session of this stage.
+    for used in ["w1", "w3", "hub-session"] {
         assert_eq!(
             seat.open_session(used, ASTRA),
             Err(StageReviewError::SessionNotFresh(used.into()))
@@ -300,6 +301,35 @@ fn same_model_is_allowed_only_alone_and_with_a_warning() {
             })
         );
     }
+}
+
+#[test]
+fn non_flagship_alternative_does_not_block_the_same_model_fallback() {
+    let mut light = candidate("claude-haiku-5-5", ModelAvailability::Available);
+    light.flagship = false;
+    let mut roster = vec![
+        candidate(HUB, ModelAvailability::Available),
+        light.clone(),
+        candidate(ASTRA, ModelAvailability::Exhausted),
+    ];
+    let seat = select_stage_reviewer(&hub(), HUB, &roster, &[]).unwrap();
+    assert_eq!(seat.model(), HUB);
+    assert!(seat.same_model_limitation_warning());
+    // The light model itself is still no stage reviewer.
+    assert_eq!(
+        select_stage_reviewer(&hub(), &light.model, &roster, &[]),
+        Err(StageReviewError::NotFlagship(light.model.clone()))
+    );
+
+    // Once another flagship is available, only that one is offered.
+    roster[2].availability = ModelAvailability::Available;
+    assert_eq!(
+        select_stage_reviewer(&hub(), HUB, &roster, &[]),
+        Err(StageReviewError::SameModelAsHub {
+            model: HUB.into(),
+            alternatives: vec![ASTRA.into()],
+        })
+    );
 }
 
 #[test]

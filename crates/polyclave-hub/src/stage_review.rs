@@ -132,6 +132,8 @@ pub struct StageReviewSeat {
     model: String,
     same_model_limitation_warning: bool,
     prior_participation: Vec<StageParticipation>,
+    /// Every session already used in this stage, whatever model it ran.
+    used_sessions: BTreeSet<String>,
     hub: StageHub,
 }
 
@@ -172,12 +174,7 @@ impl StageReviewSeat {
                 actual: actual_model.to_owned(),
             });
         }
-        if session_id == self.hub.session_id
-            || self
-                .prior_participation
-                .iter()
-                .any(|p| p.session_id == session_id)
-        {
+        if session_id == self.hub.session_id || self.used_sessions.contains(session_id) {
             return Err(StageReviewError::SessionNotFresh(session_id.to_owned()));
         }
         Ok(StageReviewer {
@@ -249,9 +246,10 @@ pub fn select_stage_reviewer(
 
     let same_model = identity == hub_identity;
     if same_model {
+        // Only a model that could take the seat blocks the fallback.
         let alternatives: Vec<String> = roster
             .iter()
-            .filter(|c| c.availability == ModelAvailability::Available)
+            .filter(|c| c.flagship && c.availability == ModelAvailability::Available)
             .filter(|c| model_identity(&c.model).is_some_and(|i| i != hub_identity))
             .map(|c| c.model.clone())
             .collect();
@@ -273,6 +271,7 @@ pub fn select_stage_reviewer(
             .filter(|p| model_identity(&p.model).as_deref() == Some(identity.as_str()))
             .cloned()
             .collect(),
+        used_sessions: participation.iter().map(|p| p.session_id.clone()).collect(),
         hub: hub.clone(),
     })
 }
