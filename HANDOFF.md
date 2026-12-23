@@ -126,31 +126,30 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-23 UTC)
 
-**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, D, E, F, H, J, I, G, and K (`s1-local-cleanup-and-integration`) are all merged. Local Run concurrency cap is back at 3. Final Stage 1 item in progress: Job L (`s1-delivery-drill` — rebasing the 6-test real-daemon 5-ticket delivery drill + D50 counterexample suite onto `main` now that Job K's local `lead/<job>` cleanup fix is in). [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
+**Stage 1 complete — awaiting user confirmation for daemon rebuild and Stage 2.** Under external lead AGY Neon (`external_hub`, epoch 4), all Stage 1 jobs (A, B, C, `s1-sweep-and-sandbox-test`, D, E, F, G, H, I, J, K, and L `s1-delivery-drill`) are merged, settled, and verified on both macOS and Windows native CI. Local Run concurrency cap is back at 3. No Run is active, no job branch is open. Next actions require user decision: (1) rebuild, sign, and restart `polyclaved` from `main` to pick up Jobs F–L; (2) authorize Stage 2 (`58-roadmap.md`). Note: `PerRun` remains intact until every D50 §10 deletion condition (including local default switch if desired and draining remaining fixture gates) is explicitly approved. Reminder: after `2026-12-24 01:29 UTC`, verify the build-cache sweep reclaims Run `ree9a4450`'s 1.1 GiB build dir. [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
 
 | Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
 | Worker | 30 | 40 |
-| Review | 22 | 25 |
+| Review | 23 | 25 |
 | Infrastructure faults | 0 | 4 |
-| All | 52 | 69 |
+| All | 53 | 69 |
 
-Active branch: `lead/s1-delivery-drill`. The daemon and installed command run build `9dd975c7` (`local.polyclave.stage1.9dd975c7`, port 4310). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+No Run is active, no job branch is open. The daemon and installed command currently run build `9dd975c7` (`local.polyclave.stage1.9dd975c7`, port 4310; rebuilding/restarting requires user approval). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
 
 ## Recent jobs
 
-## Stage 1 job K · s1-local-cleanup-and-integration
+## Stage 1 job L · s1-delivery-drill
 
-- 14ea46c2 fix(delivery): delete merged local lead/<job> branch safely during settlement
-- 6efeacd1 feat(gate): wire D28 old-test rerun into job-branch host checks and update local cleanup tests
+- ab058924 test(delivery): add Stage 1 five-ticket delivery drill and D50 counterexample suite
 
-Closed the local `lead/<job>` cleanup gap discovered by the Job L drill (`branch_cleanup.rs` now deletes verified merged local `lead/<job>` branches atomically via `Landing::delete_verified` for both `LocalJob` and `HostedPr` deliveries; `settlement.rs` / `mirror.rs` safely accept an absent `lead/<job>` branch strictly during `SettlementStep::Cleanup` replay once `main` is verified at `merged_sha`). Fixed Job H's 2 non-blocking nits in `crates/polyclave-core/src/old_test_rerun.rs` (`read_tail` `NotFound` + Windows `remove_tree`) and wired D28 old-test rerun into `execute_job_branch_gate` as advisory review evidence (`pr_gate/old_test_rerun.rs`, Seatbelt-sandboxed on macOS, never mutating the repo, always flagging inline `#[cfg(test)]` edits as `manual_review_required`).
+Added standalone real-daemon Stage 1 exit-criteria integration drill in `bins/polyclaved/tests/stage1_delivery_drill.rs` (6 tests, real `polyclaved` + SQLite + local scratch Git repos, cross-platform macOS + Windows): proves 5 consecutive local `JobBranch` tickets deliver end-to-end without manual merge (all 5 commits on `main` in order, `runs_used == 1`, single settlement/approval/notice, all 5 `lead/job-N` branches deleted cleanly), plus D50 §9–10 counterexamples (revocation/stale epoch 409, duplicate `request_id` idempotency + payload-mismatch 409, stale `expected_sha` and moved `main` 409, and orderly + crash daemon restart recovery without duplicate settlement).
 
 ### Merge checklist — AGY Neon, 2026-12-23 UTC
 
-MERGED (fast-forward to `6efeacd1`). Tickets `td4cba645` (K1) and `te41f271f` (K2), both settled and closed.
-- Workers (`claude-opus-5-6` medium): K1 `rb0edd771` (12 min, 0 rework), K2 `r8e74d2b8` (13 min, 0 rework).
-- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `r97286cbe` (4 min) -> **`VERDICT: APPROVE`** (0 blockers, 0 follow-ups). Confirmed all 3 pre-existing test updates (`interrupted_local_merge_requires_fresh_matching_approval`, `hosted_job_delivery_leaves_the_local_only_path_unchanged`, `local_only_job_branch_gate_merges_main_end_to_end_and_refuses_unsafe_states`) are named with contract reasons in commit bodies with zero assertion weakening, and `pr_gate/tests.rs` remains 396,231 bytes (< 400,000 bytes).
-- Host gate on `6efeacd1`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1718 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 55 browser checks passed).
-- Native CI on `6efeacd1`: `check` [51306985348](https://github.com/DustNonStar/polyclave/actions/runs/51306985348) green in all 8 jobs, `privacy-scan` [51306985433](https://github.com/DustNonStar/polyclave/actions/runs/51306985433) green.
-- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `85225401`.
+MERGED (fast-forward to `ab058924`, conflict-free cherry-pick of `6e435f59` onto `c96a8d65` after Job K landed local `lead/<job>` cleanup). Ticket `tca38c85c`, settled and closed.
+- Worker (`claude-opus-5-6` medium): `r4fdcf233` (20 min; initially paused honestly on `needs_review` because local `lead/<job>` cleanup was missing before Job K, never loosened the assertion; passed 6/6 once rebased onto Job K).
+- Independent review (`agy / gemini-4-neon-medium` medium, `review_only=true`): `rc3f650f6` (3 min) -> **`VERDICT: APPROVE WITH NITS`** (0 blockers; 2 informational nits). Confirmed zero existing files modified, zero tests weakened, and file size 34,084 bytes (< 400,000 bytes).
+- Host gate on `ab058924`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1724 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 55 browser checks passed).
+- Native CI on `ab058924`: `check` [51309546859](https://github.com/DustNonStar/polyclave/actions/runs/51309546859) green in all 8 jobs (all 6 real-daemon drill tests passed on both `macos-latest` and `windows-latest`), `privacy-scan` [51309546888](https://github.com/DustNonStar/polyclave/actions/runs/51309546888) green.
+- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `c96a8d65`.
