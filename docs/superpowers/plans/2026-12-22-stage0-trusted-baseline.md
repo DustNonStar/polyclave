@@ -12,7 +12,7 @@
 
 ## Budget (trial values, D19)
 
-Planned Tasks N = 12. Worker 20, review 16, infrastructure faults 3, tidying 0 in this stage. Overall limit 36 started Runs. The first limits were 18, 12 and 30. The user approved the raise on 2026-12-22 and lets the lead raise Run limits itself from now on. The lead records each raise with its reason, and each count, in HANDOFF.md. Ticket `max_runs` is a per-ticket guard, not permission to exceed these limits.
+Planned Tasks N = 12. Worker 22, review 18, infrastructure faults 3, tidying 0 in this stage. Overall limit 40 started Runs. The first limits were 18, 12 and 30. The user approved the raise on 2026-12-22 and lets the lead raise Run limits itself from now on. The lead records each raise with its reason, and each count, in HANDOFF.md. Ticket `max_runs` is a per-ticket guard, not permission to exceed these limits.
 
 | Job | Tasks | Depends on |
 |---|---:|---|
@@ -23,6 +23,7 @@ Planned Tasks N = 12. Worker 20, review 16, infrastructure faults 3, tidying 0 i
 | E `s0-remove-weekly-suggestions` | 1 | B, C |
 | F `s0-worktree-reclaim` | 2 | A, B |
 | G `s0-disk-limit` | 1 | F |
+| H `s0-ci-split` | 1 | G |
 
 Inventory of versions, open tickets and unfinished actions is read-only lead work without a Run.
 

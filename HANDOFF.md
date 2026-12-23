@@ -121,7 +121,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
-| Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
+| Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions, worktree reclaim | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 
 ## Current state (2026-12-22)
 
@@ -133,16 +133,17 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 17 | 20 |
-| Review | 13 | 16 |
+| Worker | 20 | 22 |
+| Review | 16 | 18 |
 | Infrastructure faults | 0 | 3 |
-| All | 30 | 36 |
+| All | 36 | 40 |
 
-- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery`, D `s0-ci-speed` and E `s0-remove-weekly-suggestions`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
-- Job F `s0-worktree-reclaim`, ticket tc58748fa: merged, see below.
+- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery`, D `s0-ci-speed`, E `s0-remove-weekly-suggestions` and F `s0-worktree-reclaim`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
 - Budget raised from 18, 12 and 30 to 20, 16 and 36 (user, 2026-12-22): F needed a rework and a re-review, and one Review Run was wasted. The user lets the lead decide such raises itself from now on.
-- Job G `s0-disk-limit`: next.
-- A, B, C, E and F act on this machine only after the daemon is rebuilt and restarted.
+- Job G `s0-disk-limit`, ticket t27cc0198: merged, see below.
+- Budget raised by the lead from 20, 16 and 36 to 22, 18 and 40 (2026-12-22): G needed two reworks, and the user approved one more small job H that splits the slowest CI job.
+- The lead now waits for Runs, reviews and CI with background waiters instead of the 20-minute check, which stays as a fallback (user, 2026-12-22). Measured before: 12 finished Worker Runs waited about 12 minutes on average for the next step.
+- A, B, C, E, F and G act on this machine only after the daemon is rebuilt and restarted.
 - t771ac49e and tedcc7a1f stay open although their work is merged. New tests had to move out of files at the 400 KB limit of the privacy scan, so the Worker patches no longer match and both the merge evidence route and a plain close refuse. Nothing was forced. This goes into the stage 0 report.
 - Known UI gap, older than stage 0: the devices, mesh, notification, suggestion and skill lists in an open settings window do not redraw after an action. Close and reopen the window to see the result.
 - r475938f8 is a wasted Review Run. The lead dispatched it before the local lead branch had moved to the commit under review.
@@ -150,18 +151,22 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 ## Recent jobs
 
-## Stage 0 job F · s0-worktree-reclaim
+## Stage 0 job G · s0-disk-limit
 
-- 43e5d811 feat(core): prove a finished worktree is recoverable
-- c9d7de66 feat(core): remove recoverable worktrees after their retention
-- 5c1f069f fix(core): keep a reference to reclaimed work and tighten the proof
+- 7df43b89 feat(storage): enforce a user-set disk limit
+- 14d2941b fix(storage): follow a limit that changes during the disk pass
+- a14043fc test(core): tell the fake CLI with a file to build nothing
+- 411dd774 test(core): stop Git's background maintenance in the reclaim tests
+- fa633da8 fix(storage): measure again after an early removal
+- f08acee6 test(daemon): start the test daemon on a port nobody else is given
+- 034056d2 test(adapters): give the fake mcode time to start before the timeout
 
-The hourly maintenance removes the worktree of a finished Attempt when the host mirror provably holds everything in it: 24 hours after the Ticket ended, for unsuccessful work also 7 days after the Run. Files, links, modes and every Git object are compared by the host, and no command runs in the worktree. The host first keeps the commit under `refs/reclaimed/<run>/a<n>`, moves the folder aside, proves it again and only then deletes it. A failed check puts it back. Worktrees from before this version have no mark. They are only counted under `needs_approval`.
+An optional limit for managed worktrees, build directories and caches, set through `disk_limit_bytes` in `/api/settings/local-runs`. Without it nothing changes. The hourly pass measures allocated bytes. Over the limit it removes finished build directories before their 24 hours, oldest first, down to 90 %, and measures again. Still over the limit, new dispatches are refused with the numbers. Running work, retries, review, stop and cleanup go on.
 
 ### Merge review verdict — Claude, 2026-12-22
 
-APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r4aef9e0e, rework r0a180cd9. Independent review AGY Gemini Helium high: r635ff03d REQUEST CHANGES (above all, branch cleanup could delete the last mirror ref of a removed worktree), then r4946f86f APPROVE WITH NITS on f49e063f. Host gate on f49e063f: format, Clippy, 1533 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. The real-path test cannot start in a Worker sandbox. On the host it passes, and it fails when the removal or the ref is disabled. Exact head f49e063f passed all six jobs in [51096066258](https://github.com/DustNonStar/polyclave/actions/runs/51096066258), longest 660 s, and [privacy 51096066380](https://github.com/DustNonStar/polyclave/actions/runs/51096066380). Ported onto main by cherry-pick. Only documents differ from the tested tree.
+APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r6f60453e, reworks rc97177e1 and r6c3f5685. Independent review AGY Gemini Helium high: r3e44fa13 REQUEST CHANGES (a limit changed during the pass was ignored), re3e961c2 REQUEST CHANGES (with several build directories the stored total could be too low, so dispatches passed over the limit), then re2a82086 APPROVE WITH NITS on e6d3b89d. Host gate on e6d3b89d: format, Clippy, 1546 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. The real-path test cannot start in a Worker sandbox. On the host it passes, and it fails when an empty build directory is left to the hourly sweep. Exact head e6d3b89d passed all six jobs in [51201552705](https://github.com/DustNonStar/polyclave/actions/runs/51201552705), longest 752 s, and [privacy 51201552773](https://github.com/DustNonStar/polyclave/actions/runs/51201552773). Ported onto main by cherry-pick. Only documents differ from the tested tree.
 
-A read-only sample of the 90 newest real worktrees, by file and object names only: 75 match their commit, 14 only have an extra `target` folder, which job A moves out of the worktree, and 1 failed Run has other extra files. One fsck of this project's mirror takes 1.7 s.
+Four test-only commits by the lead are included, no assertion changed. The fake CLI of the real-path test gets its case from a file. The other three repair tests that sometimes failed: the reclaim tests turn off Git's background maintenance (likely cause, not reproduced), the daemon start tests use a port below the ephemeral range (main failed 2 of 150 rounds on Windows with error 10048, the new helper 0 of 450), and one mcode bridge test gives its fake 2 s instead of 800 ms.
 
-Accepted limits: a mirror object that is damaged on disk between the fsck of a pass and a removal in the same pass is not noticed. Delivered work whose mirror refs were cleaned before the 24 hours ended is kept as `missing_commit`, so less space is freed there. A notice of this job is in the attention list but sends no push message. Not verified: real vendor Runs under the new build, Windows beyond CI.
+Accepted limits: a limit without a usable measurement refuses nothing and is logged. A limit lowered during a pass applies with the next one. The PR gate escalation text does not name the limit as the reason. An empty build directory whose removal fails is counted by the hourly sweep. Clearing the limit during a pass can cost one extra walk. The page does not show the limit. Not verified: real vendor Runs under the new build, Windows beyond CI.
