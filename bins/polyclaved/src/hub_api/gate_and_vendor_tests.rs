@@ -28,6 +28,7 @@ async fn local_gate_merge_closes_settled_ticket() {
     }).unwrap();
     let (req, deps, _) = hub
         .prepare_pr_gate_run(PrGateRunInputs {
+            kind: None,
             target_id: run_id,
             resume_gate_id: None,
             ticket_id: None,
@@ -89,6 +90,7 @@ async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
         .unwrap();
     let (req, deps, _) = hub
         .prepare_pr_gate_run(PrGateRunInputs {
+            kind: None,
             target_id: run_id.clone(),
             resume_gate_id: None,
             ticket_id: None,
@@ -761,6 +763,7 @@ async fn gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional() {
     assert_eq!(defaults.pr_title, run.instructions.lines().next().unwrap());
     let (prepared, _, _) = hub
         .prepare_pr_gate_run(PrGateRunInputs {
+            kind: None,
             target_id: run_id.clone(),
             resume_gate_id: None,
             ticket_id: None,

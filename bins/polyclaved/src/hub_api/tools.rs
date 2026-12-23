@@ -181,6 +181,7 @@ impl Hub {
                             repo_cwd: Some(caller_clone.repo.clone()),
                             hub_session_id: Some(caller_clone.session.clone()),
                             repo_slug: req_input.repo_slug,
+                            kind: None,
                             branch: req_input.branch,
                             job_branch: req_input.job_branch,
                             head_sha: req_input.head_sha,

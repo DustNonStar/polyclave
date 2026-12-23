@@ -152,6 +152,7 @@ async fn job_branch_ownership_validates_every_commit_at_admission_resume_and_app
 
     // 1. A range containing only this Ticket's verified Runs passes admission.
     let clean_inputs = || PrGateRunInputs {
+        kind: None,
         target_id: run2_id.clone(),
         resume_gate_id: None,
         ticket_id: None,
@@ -1274,6 +1275,7 @@ async fn resume_hardening_refuses_mismatches_and_non_resumable_gates_via_http_an
     // 5b. Direct start_or_resume_pr_gate_async checks (exercises start_pr_gate_locked directly).
     let (req_a2, deps_a2, _) = hub
         .prepare_pr_gate_run(PrGateRunInputs {
+            kind: None,
             target_id: "ra0000a02".into(),
             resume_gate_id: None,
             ticket_id: None,

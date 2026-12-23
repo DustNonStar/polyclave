@@ -4464,6 +4464,11 @@ impl Hub {
             repo_cwd: None,
             hub_session_id: None,
             repo_slug: None,
+            kind: Some(if is_job_branch {
+                polyclave_proto::PrGateKind::JobBranch
+            } else {
+                polyclave_proto::PrGateKind::PerRun
+            }),
             branch: is_job_branch.then(|| run.base_branch.clone()),
             job_branch: is_job_branch.then(|| run.base_branch.clone()),
             head_sha: None,
@@ -4655,6 +4660,7 @@ impl Hub {
         ),
         PrGatePrepError,
     > {
+        const KIND_MISMATCH: &str = "kind does not match the existing PR gate";
         let existing_gate = match self.store.pr_gate(&inputs.target_id) {
             Ok(gate) => Some(gate),
             Err(polyclave_store::Error::NotFound) => None,
@@ -4824,6 +4830,21 @@ impl Hub {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        if let (Some(requested), Some(gate)) = (inputs.kind, existing_gate.as_ref()) {
+            if requested != gate.kind {
+                return Err(PrGatePrepError::Invalid(KIND_MISMATCH));
+            }
+        }
+        if inputs.kind == Some(polyclave_proto::PrGateKind::PerRun)
+            && (requested_job_branch.is_some()
+                || requested_branch
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with("lead/")))
+        {
+            return Err(PrGatePrepError::Invalid(
+                "kind per_run cannot carry job_branch or a lead/ branch",
+            ));
+        }
         if requested_job_branch.is_some()
             && (existing_gate
                 .as_ref()
@@ -4841,7 +4862,10 @@ impl Hub {
                 return Err(PrGatePrepError::Invalid("branch and job_branch must match"));
             }
         }
-        let kind = if existing_gate
+        // Without an explicit kind, a lead/ branch or lead/ base means job_branch.
+        let kind = if let Some(kind) = inputs.kind {
+            kind
+        } else if existing_gate
             .as_ref()
             .is_some_and(|g| g.kind == polyclave_proto::PrGateKind::JobBranch)
             || requested_job_branch.is_some()
@@ -4860,7 +4884,8 @@ impl Hub {
             polyclave_proto::PrGateKind::PerRun => {
                 let branch = requested_branch
                     .or_else(|| existing_gate.as_ref().map(|g| g.branch.clone()))
-                    .unwrap_or(defaults.branch);
+                    // Not `defaults.branch`: for a lead/-based Run that is the job branch.
+                    .unwrap_or_else(|| format!("polyclave/{}", run.id));
                 // The reviewed base is the Run's own: its immutable admission baseline
                 // and the branch it was admitted on. A caller cannot substitute another
                 // base, which would let a review cover a range the PR never shows.
@@ -5015,6 +5040,12 @@ impl Hub {
         // the project, ticket, status, head and branch before resuming.
         let resume_snapshot = match (existing_gate.as_ref(), effective_resume_gate_id.as_deref()) {
             (None, Some(id)) => match self.store.pr_gate(id) {
+                Ok(g)
+                    if g.ticket_id == run.ticket_id
+                        && inputs.kind.is_some_and(|requested| requested != g.kind) =>
+                {
+                    return Err(PrGatePrepError::Invalid(KIND_MISMATCH));
+                }
                 Ok(g) if g.ticket_id == run.ticket_id && g.kind == kind => Some(g),
                 Ok(_) | Err(polyclave_store::Error::NotFound) => None,
                 Err(_) => return Err(PrGatePrepError::Internal),
@@ -5878,6 +5909,8 @@ pub(crate) struct PrGateRunInputs {
     pub repo_cwd: Option<String>,
     pub hub_session_id: Option<String>,
     pub repo_slug: Option<String>,
+    /// `None` infers the kind from the existing gate, the branches and the Run's base.
+    pub kind: Option<polyclave_proto::PrGateKind>,
     pub branch: Option<String>,
     pub job_branch: Option<String>,
     pub head_sha: Option<String>,

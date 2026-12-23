@@ -2934,6 +2934,7 @@ async fn repository_override_defaults_and_local_fallback() {
     assert_eq!(body["scm_policy"], "designated_merger");
     assert_eq!(body["merger_login"], "reviewer");
     let inputs = PrGateRunInputs {
+        kind: None,
         target_id: run_id.clone(),
         resume_gate_id: None,
         ticket_id: None,
@@ -3061,6 +3062,7 @@ async fn missing_origin_selects_local_without_credentials_and_strict_does_not_fa
         Ok(())
     }).unwrap();
     let inputs = || PrGateRunInputs {
+        kind: None,
         target_id: run_id.clone(),
         resume_gate_id: None,
         ticket_id: None,
@@ -3129,6 +3131,7 @@ async fn gate_preparation_uses_stored_policy_and_preserves_existing_snapshot() {
         )
         .unwrap();
     let inputs = |target_id: String| PrGateRunInputs {
+        kind: None,
         target_id,
         resume_gate_id: None,
         ticket_id: None,
@@ -3374,6 +3377,7 @@ async fn review_defaults_and_explicit_overrides_are_resolved_for_gate_and_counci
     };
     hub.store.upsert_role_preset(preset.clone()).unwrap();
     let inputs = |reviewers, review_mode| PrGateRunInputs {
+        kind: None,
         target_id: run_id.clone(),
         resume_gate_id: None,
         ticket_id: None,
@@ -10153,6 +10157,7 @@ impl polyclave_hub::pr_gate::ReviewerExecutor for ApprovingB2Reviewer {
 mod job_branch_tests;
 
 mod device_access;
+mod explicit_kind;
 mod local_landing;
 mod maintenance_attention;
 mod mesh_admission;
@@ -10276,6 +10281,7 @@ async fn gate_mode_rechecks_policy_after_preparation_and_honors_snapshot() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
     let inputs = |target: &str, review_mode| PrGateRunInputs {
+        kind: None,
         target_id: target.to_owned(),
         resume_gate_id: None,
         ticket_id: None,
@@ -10361,6 +10367,7 @@ async fn gate_mode_job_branch_requires_an_independent_review_and_keeps_its_snaps
         )
         .unwrap();
     let req = |review_mode| PrGateRunInputs {
+        kind: None,
         target_id: id.clone(),
         resume_gate_id: Some(gate.id.clone()),
         ticket_id: None,
