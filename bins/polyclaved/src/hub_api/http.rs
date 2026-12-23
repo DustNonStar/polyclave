@@ -290,6 +290,11 @@ pub fn router(hub: Hub) -> Router {
             "/projects/control-mode",
             axum::routing::get(get_project_control_mode).post(set_project_control_mode),
         )
+        .route(
+            "/controller/wait",
+            axum::routing::get(super::lead_wait::wait),
+        )
+        .route("/controller/ack", post(super::lead_wait::ack))
         .route("/settings/projects/delete", post(delete_project))
         .route(
             "/settings/repo-scm/apply-protection",

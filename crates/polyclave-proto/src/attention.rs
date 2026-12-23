@@ -2,7 +2,7 @@
 //!
 //! Every `match` below intentionally omits `_` wildcard arms so adding a new
 //! status variant fails compilation until its attention semantics are decided.
-use crate::{CouncilStatus, PrGateStatus, RunStatus};
+use crate::{CouncilStatus, PrGateStatus, RunStatus, TicketStatus};
 
 pub fn run_needs_attention(status: RunStatus) -> Option<&'static str> {
     match status {
@@ -37,6 +37,14 @@ pub fn council_needs_attention(status: CouncilStatus) -> Option<&'static str> {
         | CouncilStatus::Decided
         | CouncilStatus::Cancelled
         | CouncilStatus::Failed => None,
+    }
+}
+
+pub fn ticket_needs_attention(status: TicketStatus) -> Option<&'static str> {
+    match status {
+        TicketStatus::Proposed => Some("Ticket awaiting your confirmation"),
+        TicketStatus::BlockedOnUser => Some("Ticket is waiting for you"),
+        TicketStatus::Active | TicketStatus::Done | TicketStatus::Cancelled => None,
     }
 }
 

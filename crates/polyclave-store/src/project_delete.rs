@@ -41,6 +41,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "councils",
         "admission_policies",
         "project_control_state",
+        "lead_positions",
         "hidden_projects",
         "project_settings",
         "project_branch_cleanups",
@@ -297,6 +298,11 @@ impl Store {
             ] { db.execute(sql, [])?; }
             for table in ["admission_policies", "project_settings", "project_control_state", "project_branch_cleanups", "merge_branch_cleanups", "hidden_projects", "stop_unknown_processes"] {
                 db.execute(&format!("DELETE FROM {table} WHERE repo_cwd=?1"), [&repo])?;
+            }
+            // The position is stored under the canonical path, which need not be
+            // the spelling this deletion names.
+            for spelling in crate::control_mode::repo_cwd_variants(&repo)? {
+                db.execute("DELETE FROM lead_positions WHERE repo_cwd=?1", [spelling])?;
             }
             db.execute("DELETE FROM change_log WHERE topic='project_deleted' AND entity_id=?1", [&repo])?;
             let foreign_violation: bool = db.query_row("SELECT EXISTS(SELECT * FROM pragma_foreign_key_check EXCEPT SELECT * FROM pd_old_fk)", [], |row| row.get(0))?;

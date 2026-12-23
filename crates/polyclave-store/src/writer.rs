@@ -170,6 +170,7 @@ impl Store {
         crate::repo_scm::upgrade(&migration)?;
         crate::hidden_projects::upgrade(&migration)?;
         crate::control_mode::upgrade(&migration)?;
+        crate::lead_wait::upgrade(&migration)?;
         crate::scm_cursors::upgrade(&migration)?;
         crate::test_results::upgrade(&migration)?;
         crate::maintenance::upgrade(&migration)?;

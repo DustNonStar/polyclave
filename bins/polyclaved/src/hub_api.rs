@@ -64,6 +64,7 @@ mod delivery_privacy;
 mod delivery_push;
 mod host_grants;
 mod http;
+mod lead_wait;
 mod one_shot;
 #[cfg(all(test, unix))]
 mod one_shot_tests;
@@ -85,6 +86,8 @@ mod control_mode_tests;
 mod delivery_ci_tests;
 #[cfg(test)]
 mod gate_and_vendor_tests;
+#[cfg(test)]
+mod lead_wait_tests;
 #[cfg(test)]
 mod project_delete_tests;
 #[cfg(test)]
@@ -163,6 +166,9 @@ struct Lifecycle {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Told once, when a lead wait found nothing and is about to sleep.
+    #[cfg(test)]
+    lead_waiting: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
     api_provider: Mutex<Option<Arc<dyn HubModelProvider>>>,
     #[cfg(test)]

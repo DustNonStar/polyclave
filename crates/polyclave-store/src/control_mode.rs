@@ -54,7 +54,7 @@ fn strip_windows_verbatim_prefix(path: &str) -> String {
     }
 }
 
-fn repo_cwd_variants(repo_cwd: &str) -> Result<[String; 3]> {
+pub(crate) fn repo_cwd_variants(repo_cwd: &str) -> Result<[String; 3]> {
     let trimmed = repo_cwd.trim();
     if trimmed.is_empty() {
         return Err(Error::Invalid("repo_cwd must not be empty"));
@@ -79,7 +79,7 @@ fn default_state(repo_cwd: String) -> ProjectControlState {
     }
 }
 
-fn read_state(db: &Connection, repo_cwd: &str) -> Result<ProjectControlState> {
+pub(crate) fn read_state(db: &Connection, repo_cwd: &str) -> Result<ProjectControlState> {
     let [canonical_clean, canonical_raw, raw] = repo_cwd_variants(repo_cwd)?;
     let row = db
         .query_row(

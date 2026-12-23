@@ -3,6 +3,7 @@ mod attempts;
 mod control_mode;
 mod hidden_projects;
 mod hub;
+mod lead_wait;
 pub mod maintenance;
 mod memory;
 pub mod mesh_limits;
@@ -18,6 +19,7 @@ pub use hub::{
     ApiHistoryRow, HubCompletion, HubMessage, HubTurn, LeadMergeRunEvidence, LeadMergeSettlement,
     StopUnknownProcess, ThreadDelta, TicketBasis, TicketIntent, HOST_OBSERVATION_KIND,
 };
+pub use lead_wait::{LeadAck, LeadAnswer, LeadCheck, LeadItem, LeadSeen};
 pub use project_delete::{DeletedProject, LiveWork};
 pub use publish::{insert_run_origin_snapshot, OriginSnapshot};
 pub use repo_scm::{CiMode, RepoCiPolicy};
