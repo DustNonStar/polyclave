@@ -4,11 +4,12 @@ The user accepted the [stage 0 report](docs/handoff/stage0-report-2026-12-22.md)
 
 Claude is the planner, development manager and merge reviewer. Record: [HANDOFF.md](HANDOFF.md), [REVIEWER.md](REVIEWER.md). Decisions: [D11](docs/superpowers/specs/v5/11-decisions.md).
 
-## Models (user, 2026-12-22)
+## Models (user, 2026-12-22, on trial from job C Task C2)
 
-- Worker: `claude` / `claude-sonnet-5-6`, effort `medium` as the user set it.
-- Independent review: `agy` / `gemini-helium-high`, effort `high`, `review_only=true`.
-- The AGY account had about 5% of its weekly quota left. When it is exhausted, pause reviews and tell the user, who switches the account. Never switch vendor, model or account without the user.
+- Worker, two on trial: `codex` / `gpt-6.3-astra` and `claude` / `claude-opus-5-6`, both effort `medium`. They take turns by Task. Record per Run: result, rework, findings of the review, time.
+- Independent review, on trial: `agy` / `gemini-4-neon-medium`, effort `medium`, `review_only=true`. Every review also covers simplicity and integrity, see the [reviewer notes](docs/lessons/reviewer.md).
+- Before: Worker `claude` / `claude-sonnet-5-6` medium, review `agy` / `gemini-helium-high` high.
+- When a quota is exhausted, pause that role and tell the user. Never switch vendor, model or account without the user.
 
 ## Rules in force
 
