@@ -135,7 +135,8 @@ fn open_items(db: &Connection, repos: &str) -> Result<Vec<(LeadItem, bool)>> {
                 r.status='done' AND EXISTS(SELECT 1 FROM runs s WHERE s.ticket_id=r.ticket_id
                     AND s.status IN ('pending','running'))
          FROM runs r JOIN tickets t ON t.id=r.ticket_id
-         WHERE r.repo_cwd IN (SELECT value FROM json_each(?1)) AND t.status='active'
+         WHERE r.repo_cwd IN (SELECT value FROM json_each(?1))
+           AND t.status NOT IN ('done','cancelled')
            AND r.status NOT IN ('pending','running') AND r.resolution IS NULL
            AND NOT EXISTS(SELECT 1 FROM pr_gates g WHERE g.ticket_id=r.ticket_id
                AND g.status='merged' AND g.merger_anomaly IS NULL AND g.head_sha=r.result_sha)
@@ -198,12 +199,9 @@ fn check(db: &Connection, repo: &str, epoch: i64, seen: Option<LeadSeen>) -> Res
     let seq = |topic: &str, id: &str| changed.get(&(topic.to_owned(), id.to_owned())).copied();
     let mut items = Vec::new();
     for (mut item, held) in open_items(db, &spellings(db, repo)?)? {
-        // A Run is also brought up by its Ticket: it may have been left out
-        // while the Ticket was not active.
-        let ticket = (item.topic == "run")
-            .then(|| seq("ticket", &item.ticket_id))
-            .flatten();
-        let latest = seq(item.topic, &item.id).max(ticket);
+        // Only the item's own rows count. A dispatch journals the Ticket, which
+        // must not bring up Runs the lead has confirmed.
+        let latest = seq(item.topic, &item.id);
         if resync || latest.is_some() {
             item.seq = latest.unwrap_or(0);
             items.push((item, held));

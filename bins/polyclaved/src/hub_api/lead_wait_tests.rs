@@ -403,15 +403,15 @@ async fn run_resolved_while_the_lead_waits_is_not_reported() {
 }
 
 #[tokio::test]
-async fn run_left_out_under_a_blocked_ticket_returns_when_the_ticket_is_active() {
+async fn run_that_ends_under_a_blocked_ticket_is_reported_at_once() {
     let f = fixture().await;
     f.acked().await;
     f.ticket("t1", "blocked_on_user");
     f.run("r1", "t1", "done");
-    let body = f.acked().await;
-    assert_eq!(ids(&body), ["t1"]);
+    assert_eq!(ids(&f.acked().await), ["t1", "r1"]);
+    // The Ticket changing again does not bring the confirmed Run back.
     f.set_ticket("t1", "active");
-    assert_eq!(ids(&f.items().await), ["r1"]);
+    f.quiet().await;
     f.hub.close().await;
 }
 
@@ -538,11 +538,8 @@ async fn project_stored_under_another_spelling_is_found() {
     f.hub.close().await;
 }
 
-/// The real path: a Run admitted through the API ends in the runner, and the
-/// wait that was already asleep answers with it.
-#[tokio::test]
-async fn run_admitted_through_the_api_wakes_the_wait_when_it_ends() {
-    let f = fixture().await;
+/// A repository and an active Ticket that admission through the API accepts.
+fn admissible_ticket(f: &Fixture) {
     let repo = std::path::PathBuf::from(&f.repo);
     git_cmd(&repo, &["init", "-b", "main", "--template="]);
     git_cmd(&repo, &["config", "user.name", "Fixture"]);
@@ -555,19 +552,49 @@ async fn run_admitted_through_the_api_wakes_the_wait_when_it_ends() {
         "t-lead",
         "UPDATE tickets SET mandate_json='{\"allowed_paths\":[\"hello.txt\"]}'".into(),
     );
-    f.acked().await;
-    let wait = f.waiting().await;
-    let dispatch = json!({
+}
+
+async fn dispatch(f: &Fixture) -> Value {
+    let body = json!({
         "ticket_id": "t-lead",
         "hub_session_id": "hub", "request_id": "lead-1", "vendor": "codex",
         "repo_cwd": f.repo, "instructions": SECRET, "base_branch": "main",
     });
-    let (status, run) = respond(f.app.clone(), authed_post("/api/runs", dispatch)).await;
+    let (status, run) = respond(f.app.clone(), authed_post("/api/runs", body)).await;
     assert_eq!(status, StatusCode::OK, "{run}");
+    run
+}
+
+/// The real path: a Run admitted through the API ends in the runner, and the
+/// wait that was already asleep answers with it.
+#[tokio::test]
+async fn run_admitted_through_the_api_wakes_the_wait_when_it_ends() {
+    let f = fixture().await;
+    admissible_ticket(&f);
+    f.acked().await;
+    let wait = f.waiting().await;
+    let run = dispatch(&f).await;
     let (status, body) = wait.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["timed_out"], false, "{body}");
     assert_eq!(ids(&body), [run["id"].as_str().unwrap()]);
     assert!(!body.to_string().contains(SECRET), "{body}");
+    f.hub.close().await;
+}
+
+#[tokio::test]
+async fn dispatch_does_not_bring_up_confirmed_runs_of_its_ticket() {
+    let f = fixture().await;
+    admissible_ticket(&f);
+    f.run("r-done", "t-lead", "done");
+    f.run("r-failed", "t-lead", "failed");
+    assert_eq!(ids(&f.acked().await), ["r-done", "r-failed"]);
+    let wait = f.waiting().await;
+    let run = dispatch(&f).await;
+    let (status, body) = wait.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ids(&body), [run["id"].as_str().unwrap()], "{body}");
+    let ended = body["items"][0]["status"].as_str().unwrap();
+    assert!(!["pending", "running"].contains(&ended), "{body}");
     f.hub.close().await;
 }
