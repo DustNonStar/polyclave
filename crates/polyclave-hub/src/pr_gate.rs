@@ -14,6 +14,7 @@ use polyclave_core::{
 };
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{
+    delivery_receipt::{FailureCategory, StructuredFailureReceipt},
     is_heterogeneous, model_vendor, AgentRole, EscalationOption, EscalationReport, ModelVendor,
     PauseStateDto, PrGateDto, PrGateKind, PrGateStatus, ReasoningEffort, ReviewCoverageChunkDto,
     ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
@@ -39,9 +40,12 @@ pub mod delivery_ci;
 mod hosted_publish;
 mod old_test_rerun;
 mod project_checks;
+pub mod stage_combination;
 #[cfg(any(test, target_os = "macos"))]
 mod test_summary;
 use candidate::{CandidateReview, ReviewAnchor};
+use stage_combination::{escalation_receipt, gate_receipt, scope_receipt};
+pub use stage_combination::{verify_and_record_stage_combination, StageCombinationError};
 
 const MAX_REVISE_ROUNDS: u32 = 2;
 
@@ -2951,7 +2955,13 @@ fn reject_review(
     });
     let escalated = deps
         .store
-        .reject_pr_review(&gate.id, &gate.head_sha, &detail, evidence)
+        .reject_pr_review(
+            &gate.id,
+            &gate.head_sha,
+            &detail,
+            evidence,
+            &escalation_receipt(&gate.id, "review_verdict", &detail),
+        )
         .map_err(map_store_err)?;
     if escalated.status == PrGateStatus::Escalated {
         enqueue_hub_notice(
@@ -2971,9 +2981,21 @@ fn escalate(
     reason: &str,
     detail: &str,
 ) -> Result<PrGateDto> {
+    let receipt = escalation_receipt(gate_id, reason, detail);
+    escalate_with_receipt(deps, gate_id, hub_session_id, reason, detail, &receipt)
+}
+
+fn escalate_with_receipt(
+    deps: &PrGateDeps,
+    gate_id: &str,
+    hub_session_id: Option<&str>,
+    reason: &str,
+    detail: &str,
+    receipt: &StructuredFailureReceipt,
+) -> Result<PrGateDto> {
     let escalated = deps
         .store
-        .set_pr_gate_escalated_detail(gate_id, detail)
+        .escalate_pr_gate_with_receipt(gate_id, Some(detail), receipt)
         .map_err(map_store_err)?;
     enqueue_hub_notice(
         &deps.store,
@@ -3411,7 +3433,15 @@ pub fn recover_stalled_pr_gates(store: &Store) -> Result<usize> {
             );
         if stalled {
             let owner = gate_owner(store, &gate.run_id);
-            let _ = store.set_pr_gate_status(&gate.id, PrGateStatus::Escalated);
+            let _ = store.escalate_pr_gate_with_receipt(
+                &gate.id,
+                None,
+                &gate_receipt(
+                    &gate.id,
+                    FailureCategory::Interrupted,
+                    "The daemon restarted while the gate was running",
+                ),
+            );
             enqueue_hub_notice(
                 store,
                 owner.as_deref(),
@@ -3590,19 +3620,24 @@ async fn execute_per_run_pr_gate(
             match exec.bounce_scope_violation(&gate, &scope.violations).await {
                 Ok(sha) => sha,
                 Err(_) => {
-                    return escalate(
+                    return escalate_with_receipt(
                         deps,
                         &gate.id,
                         req.hub_session_id.as_deref(),
                         "bounce_unverified",
                         "the scope-bounce Worker turn produced no R1-verified result",
+                        &scope_receipt(&gate.id, &current_head, &scope.violations),
                     );
                 }
             }
         } else {
             let escalated = deps
                 .store
-                .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Escalated)
+                .escalate_pr_gate_with_receipt(
+                    &gate.id,
+                    None,
+                    &scope_receipt(&gate.id, &current_head, &scope.violations),
+                )
                 .map_err(map_store_err)?;
             enqueue_hub_notice(
                 &deps.store,
@@ -3636,7 +3671,11 @@ async fn execute_per_run_pr_gate(
                 .map_err(map_store_err)?;
             let escalated = deps
                 .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
+                .escalate_pr_gate_with_receipt(
+                    &gate.id,
+                    None,
+                    &scope_receipt(&gate.id, &current_head, &scope2.violations),
+                )
                 .map_err(map_store_err)?;
             enqueue_hub_notice(
                 &deps.store,
@@ -3974,7 +4013,16 @@ async fn execute_per_run_pr_gate(
             )?;
             let escalated = deps
                 .store
-                .record_pr_gate_escalation(&gate.id, &report, &route)
+                .record_pr_gate_escalation(
+                    &gate.id,
+                    &report,
+                    &route,
+                    &escalation_receipt(
+                        &gate.id,
+                        "max_revise",
+                        "The review did not converge within the revise limit",
+                    ),
+                )
                 .map_err(map_store_err)?;
             if escalated.escalation_report.as_ref() == Some(&report) {
                 let options = report
@@ -4036,7 +4084,7 @@ async fn execute_per_run_pr_gate(
                 .store
                 .record_scope_violations(&gate.id, violations.clone())
                 .map_err(map_store_err)?;
-            return escalate(
+            return escalate_with_receipt(
                 deps,
                 &gate.id,
                 req.hub_session_id.as_deref(),
@@ -4044,8 +4092,7 @@ async fn execute_per_run_pr_gate(
                 &format!(
                     "the revise Worker submitted {new_head}, which touches paths outside the Run's mandate ({}); neither candidate was published",
                     violations.join(", ")
-                ),
-            );
+                ), &scope_receipt(&gate.id, &new_head, &violations),);
         }
 
         // The revised head must also be reviewable before it is published.
@@ -4274,17 +4321,7 @@ fn escalate_job_branch_with_detail(
     reason: &str,
     detail: &str,
 ) -> Result<PrGateDto> {
-    let escalated = deps
-        .store
-        .set_pr_gate_escalated_detail(gate_id, detail)
-        .map_err(map_store_err)?;
-    enqueue_hub_notice(
-        &deps.store,
-        hub_session_id,
-        &format!("pr_gate:{}:{reason}", escalated.id),
-        &format!("PR gate {} escalated: {detail}", escalated.id),
-    );
-    Ok(escalated)
+    escalate(deps, gate_id, hub_session_id, reason, detail)
 }
 
 fn reviewable_diff_job_branch(
@@ -4733,17 +4770,18 @@ async fn execute_job_branch_gate(
                 match exec.bounce_scope_violation(&gate, &scope.violations).await {
                     Ok(sha) => sha,
                     Err(_) => {
-                        return escalate(
+                        return escalate_with_receipt(
                             deps,
                             &gate.id,
                             notice_hub.as_deref(),
                             "bounce_unverified",
                             "the scope-bounce Worker turn produced no R1-verified result",
+                            &scope_receipt(&gate.id, &current_head, &scope.violations),
                         );
                     }
                 }
             } else {
-                return escalate_job_branch_with_detail(
+                return escalate_with_receipt(
                     deps,
                     &gate.id,
                     notice_hub.as_deref(),
@@ -4753,6 +4791,7 @@ async fn execute_job_branch_gate(
                         gate.id,
                         scope.violations.join(", ")
                     ),
+                    &scope_receipt(&gate.id, &current_head, &scope.violations),
                 );
             };
 
@@ -4780,7 +4819,7 @@ async fn execute_job_branch_gate(
                     .store
                     .record_scope_violations(&gate.id, scope2.violations.clone())
                     .map_err(map_store_err)?;
-                return escalate_job_branch_with_detail(
+                return escalate_with_receipt(
                     deps,
                     &gate.id,
                     notice_hub.as_deref(),
@@ -4790,6 +4829,7 @@ async fn execute_job_branch_gate(
                         gate.id,
                         scope2.violations.join(", ")
                     ),
+                    &scope_receipt(&gate.id, &bounced, &scope2.violations),
                 );
             }
             if let Some(escalated) = verify_and_record_job_branch_fix_round(
@@ -5231,7 +5271,16 @@ async fn execute_job_branch_gate(
                 };
                 let escalated = deps
                     .store
-                    .record_pr_gate_escalation(&gate.id, &report, &route)
+                    .record_pr_gate_escalation(
+                        &gate.id,
+                        &report,
+                        &route,
+                        &escalation_receipt(
+                            &gate.id,
+                            "max_revise",
+                            "The review did not converge within the revise limit",
+                        ),
+                    )
                     .map_err(map_store_err)?;
                 if let Some(hub) = notice_hub.as_deref() {
                     if escalated.escalation_report.as_ref() == Some(&report) {
@@ -5324,7 +5373,7 @@ async fn execute_job_branch_gate(
                     .store
                     .record_scope_violations(&gate.id, violations.clone())
                     .map_err(map_store_err)?;
-                return escalate_job_branch_with_detail(
+                return escalate_with_receipt(
                     deps,
                     &gate.id,
                     notice_hub.as_deref(),
@@ -5333,8 +5382,7 @@ async fn execute_job_branch_gate(
                         "the revise Worker submitted {new_head}, which touches paths outside the Run's mandate ({}); {} stays at {current_head}",
                         violations.join(", "),
                         gate.branch
-                    ),
-                );
+                    ), &scope_receipt(&gate.id, &new_head, &violations),);
             }
 
             if let Some(escalated) = reviewable_diff_job_branch(
@@ -5633,7 +5681,15 @@ async fn execute_job_branch_gate(
         };
         let awaiting_gate = deps
             .store
-            .set_pr_gate_awaiting_checks_detail(&gate.id, &detail)
+            .record_pr_gate_check_failure(
+                &gate.id,
+                &detail,
+                &StructuredFailureReceipt {
+                    expected_sha: Some(current_head.clone()),
+                    observed_sha: Some(current_head.clone()),
+                    ..gate_receipt(&gate.id, FailureCategory::HostCheckFailed, &detail)
+                },
+            )
             .map_err(map_store_err)?;
         let notice = if missing_browser {
             format!(
@@ -5802,7 +5858,13 @@ pub(crate) async fn auto_merge_checked_gate(
         );
         return Ok(waiting);
     }
-    if let Some(reason) = project_checks::automatic_merge_gap(store, gate) {
+    let combination_gap = store
+        .refuse_incomplete_combination(&gate.id)
+        .map_err(map_store_err)?
+        .map(|receipt| receipt.summary);
+    if let Some(reason) =
+        combination_gap.or_else(|| project_checks::automatic_merge_gap(store, gate))
+    {
         let waiting = store
             .await_human_approval_with_detail(&gate.id, &gate.head_sha, Some(&reason))
             .map_err(map_store_err)?;
@@ -5940,27 +6002,48 @@ pub fn begin_gate_approval(store: &Store) -> Result<polyclave_store::GateActionW
 /// What a person's approval of a job branch rests on, local or hosted: the
 /// reviews and host checks of exactly `head`, and no open scope violation.
 pub fn check_job_branch_evidence(gate: &PrGateDto, head: &str) -> Result<()> {
+    match job_branch_evidence_problem(gate, head) {
+        None => Ok(()),
+        Some((_, problem)) => Err(Error::Http {
+            status: 409,
+            detail: problem.into(),
+        }),
+    }
+}
+
+fn job_branch_evidence_problem(
+    gate: &PrGateDto,
+    head: &str,
+) -> Option<(FailureCategory, &'static str)> {
     let on_head = || gate.reviews.iter().filter(|r| r.reviewed_sha == head);
-    let problem = if gate.review_mode == Some(ReviewMode::Off) {
-        "job-branch gates require a reviewer before merge"
+    if gate.review_mode == Some(ReviewMode::Off) {
+        Some((
+            FailureCategory::PolicyRefused,
+            "job-branch gates require a reviewer before merge",
+        ))
     } else if !gate.scope_violations.is_empty() {
-        "job-branch gate has unresolved scope violations"
+        Some((
+            FailureCategory::ScopeViolation,
+            "job-branch gate has unresolved scope violations",
+        ))
     } else if on_head().next().is_none() || on_head().any(|r| r.verdict != ReviewVerdict::Approve) {
-        "job-branch gate requires approving review(s) for the current head before merge"
+        Some((
+            FailureCategory::ReviewBlocked,
+            "job-branch gate requires approving review(s) for the current head before merge",
+        ))
     } else if gate
         .host_checks
         .iter()
         // A check that never finished is recorded as not passed.
         .any(|c| c.checked_sha == head && !c.passed)
     {
-        "job-branch gate has failing host checks for the current head"
+        Some((
+            FailureCategory::HostCheckFailed,
+            "job-branch gate has failing host checks for the current head",
+        ))
     } else {
-        return Ok(());
-    };
-    Err(Error::Http {
-        status: 409,
-        detail: problem.into(),
-    })
+        None
+    }
 }
 
 struct MergeDeps<'a> {
@@ -6027,8 +6110,13 @@ async fn read_candidate(
                 {
                     return Err(Error::Policy);
                 }
-            } else {
-                check_open_candidate(gate, &state)?;
+            } else if let Err(error) = check_open_candidate(gate, &state) {
+                if let Some(receipt) = stage_combination::moved_pr_receipt(gate, &state) {
+                    deps.store
+                        .record_pr_gate_failure_receipt(&gate.id, &receipt)
+                        .map_err(map_store_err)?;
+                }
+                return Err(error);
             }
             Ok(state)
         });
@@ -6157,7 +6245,28 @@ pub(crate) async fn merge_or_arm_approved_gate(
     if waiting_gate.status != allowed_status || waiting_gate.auto_merge_armed {
         return Err(Error::Policy);
     }
+    if let Some(receipt) = deps
+        .store
+        .refuse_incomplete_combination(gate_id)
+        .map_err(map_store_err)?
+    {
+        return Err(Error::Http {
+            status: 409,
+            detail: receipt.summary,
+        });
+    }
     if job_branch {
+        if let Some((category, problem)) =
+            job_branch_evidence_problem(&waiting_gate, expected_head_sha)
+        {
+            let mut receipt = gate_receipt(gate_id, category, problem);
+            if category == FailureCategory::ScopeViolation {
+                receipt.affected_paths = waiting_gate.scope_violations.clone();
+            }
+            deps.store
+                .record_pr_gate_failure_receipt(gate_id, &receipt)
+                .map_err(map_store_err)?;
+        }
         check_job_branch_evidence(&waiting_gate, expected_head_sha)?;
     }
     let pr_state = read_candidate(&deps, &waiting_gate, hub_session_id).await?;

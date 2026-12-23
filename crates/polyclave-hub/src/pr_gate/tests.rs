@@ -19,6 +19,7 @@ mod hosted_job_branch;
 mod old_test_rerun;
 mod project_checks;
 mod reconciliation;
+mod stage_combination;
 mod workflow_checks;
 
 #[tokio::test]

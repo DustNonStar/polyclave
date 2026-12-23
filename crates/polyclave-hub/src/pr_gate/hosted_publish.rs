@@ -80,14 +80,16 @@ pub(super) async fn preflight(
         }
     };
     if !report.passed {
-        let _ = deps
-            .store
-            .set_pr_gate_failed(&gate.id, "PR preflight failed");
         let summary = if report.issues.is_empty() {
             "PR preflight failed".to_owned()
         } else {
             format!("PR preflight failed: {}", report.issues.join("; "))
         };
+        let _ = deps.store.fail_pr_gate_with_receipt(
+            &gate.id,
+            "PR preflight failed",
+            &gate_receipt(&gate.id, FailureCategory::PolicyRefused, &summary),
+        );
         enqueue_hub_notice(
             &deps.store,
             hub,
@@ -112,15 +114,21 @@ pub(super) async fn preflight(
             Some(number) => format!("PR #{number} was opened earlier and is left as it is"),
             None => "nothing was pushed and no PR was opened".into(),
         };
-        return stop(escalate(
+        let detail = format!(
+                "the remote branch {} of {} no longer contains the reviewed base {}; the PR would show a range no reviewer read, so {outcome}",
+                req.base_branch, req.repo_slug, req.base_sha
+            );
+        return stop(escalate_with_receipt(
             deps,
             &gate.id,
             hub,
             "review_base",
-            &format!(
-                "the remote branch {} of {} no longer contains the reviewed base {}; the PR would show a range no reviewer read, so {outcome}",
-                req.base_branch, req.repo_slug, req.base_sha
-            ),
+            &detail,
+            &StructuredFailureReceipt {
+                expected_sha: Some(req.base_sha.clone()),
+                observed_sha: None,
+                ..escalation_receipt(&gate.id, "review_base", &detail)
+            },
         ));
     }
     // An already opened PR has its text; a resumed gate drafts nothing.
@@ -173,7 +181,18 @@ pub(super) async fn publish(
                 "The reviewed baseline changed before publication; nothing was pushed".to_owned()
             }
         };
-        return stop(escalate(deps, &gate.id, hub, "review_base", &detail));
+        return stop(escalate_with_receipt(
+            deps,
+            &gate.id,
+            hub,
+            "review_base",
+            &detail,
+            &StructuredFailureReceipt {
+                expected_sha: Some(req.base_sha.clone()),
+                observed_sha: None,
+                ..escalation_receipt(&gate.id, "review_base", &detail)
+            },
+        ));
     }
     if let Some(stopped) = candidate::publication_stopped(deps, &gate)? {
         return stop(Ok(stopped));
@@ -296,15 +315,21 @@ async fn refuse_stale_pr(
     if !remote.merged && remote.state.eq_ignore_ascii_case("open") && remote.head_sha == head {
         return Ok(None);
     }
-    escalate(
+    let detail = format!(
+            "refusing stale review on PR #{pr_number}: remote PR state is {} (merged={}) at {}, expected open at {head}",
+            remote.state, remote.merged, remote.head_sha
+        );
+    escalate_with_receipt(
         deps,
         &gate.id,
         req.hub_session_id.as_deref(),
         "stale_review_refused",
-        &format!(
-            "refusing stale review on PR #{pr_number}: remote PR state is {} (merged={}) at {}, expected open at {head}",
-            remote.state, remote.merged, remote.head_sha
-        ),
+        &detail,
+        &StructuredFailureReceipt {
+            expected_sha: Some(head.to_owned()),
+            observed_sha: Some(remote.head_sha.clone()),
+            ..escalation_receipt(&gate.id, "stale_review_refused", &detail)
+        },
     )
     .map(Some)
 }

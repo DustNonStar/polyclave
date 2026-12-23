@@ -5621,3 +5621,94 @@ fn notification_delivery_is_read_from_one_moment() {
         assert_eq!(torn, None);
     });
 }
+
+#[test]
+fn failure_receipt_and_combined_head_upgrade_a_legacy_ledger_and_round_trip() {
+    use polyclave_proto::delivery_receipt::{
+        FailureCategory, ProtectedActionTier, StructuredFailureReceipt,
+    };
+
+    // `rebuild` also gives the ledger an older status CHECK, so that opening it
+    // rebuilds the whole table instead of only adding columns.
+    for rebuild in [false, true] {
+        let (dir, store) = fixture();
+        let path = dir.path().join("state.sqlite");
+        let gate = store
+            .create_pr_gate(NewPrGate {
+                run_id: "run".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/legacy".into(),
+                base_sha: "base".into(),
+                head_sha: "head".into(),
+                touched_paths: vec!["src/**".into()],
+            })
+            .unwrap();
+        drop(store);
+        let age_check = |db: &Connection| {
+            if rebuild {
+                db.execute_batch("PRAGMA writable_schema=ON; UPDATE sqlite_master SET sql=replace(sql, '''awaiting_checks'', ', '') WHERE name='pr_gates'; PRAGMA writable_schema=OFF;").unwrap();
+            }
+        };
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "ALTER TABLE pr_gates DROP COLUMN failure_receipt_json;
+             ALTER TABLE pr_gates DROP COLUMN combined_head_sha;",
+        )
+        .unwrap();
+        age_check(&db);
+        drop(db);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.pr_gate(&gate.id).unwrap(), gate);
+        assert_eq!(store.pr_gate_failure_receipt(&gate.id).unwrap(), None);
+        assert_eq!(store.pr_gate_combined_head(&gate.id).unwrap(), None);
+        assert!(matches!(
+            store.pr_gate_failure_receipt("missing"),
+            Err(Error::NotFound)
+        ));
+
+        store
+            .record_verified_combination(&gate, "combined", true)
+            .unwrap();
+        let receipt = StructuredFailureReceipt {
+            category: FailureCategory::MergeConflict,
+            tier: ProtectedActionTier::Ordinary,
+            summary: "conflict".into(),
+            affected_paths: vec!["src/a.rs".into()],
+            expected_sha: Some("expected".into()),
+            observed_sha: None,
+            recoverable: true,
+            next_action: "rework".into(),
+            evidence_refs: vec!["ticket:T1".into()],
+            recorded_at: "2026-12-23T00:00:00.000Z".into(),
+        };
+        store
+            .record_pr_gate_failure_receipt(&gate.id, &receipt)
+            .unwrap();
+        drop(store);
+
+        // Both values survive a restart, and a rebuild of the populated table.
+        let db = Connection::open(&path).unwrap();
+        age_check(&db);
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.pr_gate_failure_receipt(&gate.id).unwrap(),
+            Some(receipt.clone())
+        );
+        assert_eq!(
+            store.pr_gate_combined_head(&gate.id).unwrap().as_deref(),
+            Some("combined")
+        );
+        // An escalation without a structured reason must not keep the old one.
+        store
+            .set_pr_gate_escalated_detail(&gate.id, "other")
+            .unwrap();
+        assert_eq!(store.pr_gate_failure_receipt(&gate.id).unwrap(), None);
+        // A closed gate is not changed by a late refusal.
+        store
+            .record_pr_gate_failure_receipt(&gate.id, &receipt)
+            .unwrap();
+        assert_eq!(store.pr_gate_failure_receipt(&gate.id).unwrap(), None);
+    }
+}

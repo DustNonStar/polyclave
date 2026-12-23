@@ -551,7 +551,7 @@ fn stdout_text(cmd: &mut Command, action: &str) -> Verified<String> {
     Ok(text.trim_end_matches(['\n', '\r']).to_owned())
 }
 
-fn receipt(
+pub(crate) fn receipt(
     category: FailureCategory,
     summary: impl Into<String>,
     next_action: &str,

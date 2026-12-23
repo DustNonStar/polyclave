@@ -96,6 +96,8 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "merger_anomaly",
         "result_published_sha",
         "settlement_json",
+        "failure_receipt_json",
+        "combined_head_sha",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -279,15 +281,19 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            rejected_review_json  TEXT,
            approval_history_json TEXT,
            merger_anomaly        TEXT,
-           settlement_json       TEXT);
+           settlement_json       TEXT,
+           failure_receipt_json  TEXT,
+           combined_head_sha     TEXT);
          INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly,settlement_json)
+                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly,settlement_json,
+                  failure_receipt_json,combined_head_sha)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly,settlement_json
+                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly,settlement_json,
+                  failure_receipt_json,combined_head_sha
            FROM pr_gates_parked;
          DROP TABLE pr_gates_parked;
          CREATE INDEX IF NOT EXISTS pr_gates_armed ON pr_gates(auto_merge_armed) WHERE auto_merge_armed = 1;",
@@ -308,6 +314,7 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
     Ok(())
 }
 use polyclave_proto::{
+    delivery_receipt::{FailureCategory, ProtectedActionTier, StructuredFailureReceipt},
     ChangeTopic, CouncilDto, CouncilLevel, CouncilProposalDto, CouncilStatus, EscalationReport,
     PauseStateDto, PlanningPreference, PrGateCheckDto, PrGateDto, PrGateStatus, PrReviewDto,
     ProposalPayload, ReviewCoverageDto, ReviewVerdict, RouteTarget, Vendor,
@@ -472,7 +479,9 @@ CREATE TABLE IF NOT EXISTS pr_gates (
   auto_merge_armed      INTEGER NOT NULL DEFAULT 0 CHECK (auto_merge_armed IN (0, 1)),
   remote_intent         TEXT CHECK (remote_intent IN ('enable', 'disable')),
   created_at            TEXT NOT NULL,
-  updated_at            TEXT NOT NULL
+  updated_at            TEXT NOT NULL,
+  failure_receipt_json  TEXT,
+  combined_head_sha     TEXT
 );
 CREATE INDEX IF NOT EXISTS pr_gates_armed ON pr_gates(auto_merge_armed) WHERE auto_merge_armed = 1;
 CREATE TABLE IF NOT EXISTS pr_reviews (
@@ -854,6 +863,75 @@ fn gate_state(db: &Connection, id: &str) -> Result<(PrGateStatus, bool, String)>
         .optional()?;
     let (status, armed, head) = row.ok_or(Error::NotFound)?;
     Ok((decode_enum(&status)?, armed, head))
+}
+
+/// Why the evidence on `gate` does not cover the combined commit it is bound to.
+/// `None` when it does, or when the gate is not bound to a combination.
+fn combined_evidence_gap(
+    db: &Connection,
+    gate: &PrGateDto,
+) -> Result<Option<StructuredFailureReceipt>> {
+    let combined: Option<String> = db.query_row(
+        "SELECT combined_head_sha FROM pr_gates WHERE id=?1",
+        [&gate.id],
+        |r| r.get(0),
+    )?;
+    let Some(combined) = combined else {
+        return Ok(None);
+    };
+    let reviews = || gate.reviews.iter().filter(|r| r.reviewed_sha == combined);
+    let checks = || {
+        gate.host_checks
+            .iter()
+            .filter(|c| c.checked_sha == combined)
+    };
+    let (category, summary) = if gate.head_sha != combined {
+        (
+            FailureCategory::PolicyRefused,
+            "The gate's candidate is not the verified combined commit",
+        )
+    } else if !gate.scope_violations.is_empty() {
+        (
+            FailureCategory::ScopeViolation,
+            "The combined commit has unresolved scope violations",
+        )
+    } else if reviews().next().is_none() || reviews().any(|r| r.verdict != ReviewVerdict::Approve) {
+        (
+            FailureCategory::ReviewBlocked,
+            "The combined commit has no complete approving review",
+        )
+    // An unfinished check counts as not passed. A skipped one proves nothing.
+    } else if checks().any(|c| !c.passed) || !checks().any(|c| c.passed && !c.skipped) {
+        (
+            FailureCategory::HostCheckFailed,
+            "The combined commit has no complete passing host checks",
+        )
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(StructuredFailureReceipt {
+        category,
+        tier: ProtectedActionTier::Ordinary,
+        summary: summary.to_owned(),
+        affected_paths: gate.scope_violations.clone(),
+        expected_sha: Some(combined),
+        observed_sha: Some(gate.head_sha.clone()),
+        recoverable: true,
+        next_action: "Run the full gate on the combined commit, then approve that commit"
+            .to_owned(),
+        evidence_refs: vec![format!("pr_gate:{}", gate.id)],
+        recorded_at: now(db)?,
+    }))
+}
+
+/// The one phase list for binding: an approved or delivering gate is fixed.
+fn may_bind_combination(gate: &PrGateDto) -> bool {
+    !gate.auto_merge_armed
+        && !terminal_gate(gate.status)
+        && !matches!(
+            gate.status,
+            PrGateStatus::Approved | PrGateStatus::AwaitingMerger | PrGateStatus::AutoMergeArmed
+        )
 }
 
 /// Snapshot taken before waiting for a gate. A Pause followed by Resume
@@ -1619,8 +1697,27 @@ impl Store {
 
     /// Records a sanitized explanation alongside the failed status atomically.
     pub fn set_pr_gate_failed(&self, gate_id: &str, detail: &str) -> Result<PrGateDto> {
+        self.fail_gate(gate_id, detail, None)
+    }
+
+    pub fn fail_pr_gate_with_receipt(
+        &self,
+        gate_id: &str,
+        detail: &str,
+        receipt: &StructuredFailureReceipt,
+    ) -> Result<PrGateDto> {
+        self.fail_gate(gate_id, detail, Some(receipt))
+    }
+
+    fn fail_gate(
+        &self,
+        gate_id: &str,
+        detail: &str,
+        receipt: Option<&StructuredFailureReceipt>,
+    ) -> Result<PrGateDto> {
         let gate_id = gate_id.to_owned();
         let detail = detail.to_owned();
+        let receipt = receipt.map(serde_json::to_string).transpose()?;
         self.write(move |db| {
             let (current, armed, _) = gate_state(db, &gate_id)?;
             if terminal_gate(current) {
@@ -1630,30 +1727,188 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             db.execute(
-                "UPDATE pr_gates SET status='failed', status_detail=?2 WHERE id=?1",
-                params![gate_id, detail],
+                "UPDATE pr_gates SET status='failed', status_detail=?2, failure_receipt_json=?3
+                 WHERE id=?1",
+                params![gate_id, detail, receipt],
             )?;
             publish_pr_gate(db, &gate_id)
         })
     }
 
+    /// Escalates without a structured reason, so an older receipt is dropped.
     pub fn set_pr_gate_escalated_detail(&self, gate_id: &str, detail: &str) -> Result<PrGateDto> {
+        self.escalate_gate(gate_id, Some(detail), None)
+    }
+
+    /// Escalates and records why in the same write.
+    pub fn escalate_pr_gate_with_receipt(
+        &self,
+        gate_id: &str,
+        detail: Option<&str>,
+        receipt: &StructuredFailureReceipt,
+    ) -> Result<PrGateDto> {
+        self.escalate_gate(gate_id, detail, Some(receipt))
+    }
+
+    fn escalate_gate(
+        &self,
+        gate_id: &str,
+        detail: Option<&str>,
+        receipt: Option<&StructuredFailureReceipt>,
+    ) -> Result<PrGateDto> {
         let gate_id = gate_id.to_owned();
-        let detail = detail.to_owned();
+        let detail = detail.map(str::to_owned);
+        let receipt = receipt.map(serde_json::to_string).transpose()?;
         self.write(move |db| {
             let (status, armed, _) = gate_state(db, &gate_id)?;
             if armed {
                 return Err(Error::ConflictError);
             }
-            if matches!(status, PrGateStatus::Merged | PrGateStatus::Failed) {
+            // Without a detail there is nothing to add to an earlier escalation.
+            if matches!(status, PrGateStatus::Merged | PrGateStatus::Failed)
+                || (status == PrGateStatus::Escalated && detail.is_none())
+            {
                 return load_pr_gate(db, &gate_id);
             }
             db.execute(
-                "UPDATE pr_gates SET status='escalated', status_detail=?2 WHERE id=?1",
-                params![gate_id, detail],
+                "UPDATE pr_gates SET status='escalated', status_detail=?2, failure_receipt_json=?3
+                 WHERE id=?1",
+                params![gate_id, detail, receipt],
             )?;
             publish_pr_gate(db, &gate_id)
         })
+    }
+
+    /// Records why a gate was refused without changing its status. A closed
+    /// gate keeps the receipt that closed it.
+    pub fn record_pr_gate_failure_receipt(
+        &self,
+        gate_id: &str,
+        receipt: &StructuredFailureReceipt,
+    ) -> Result<()> {
+        let gate_id = gate_id.to_owned();
+        let receipt = serde_json::to_string(receipt)?;
+        self.write(move |db| {
+            let (status, _, _) = gate_state(db, &gate_id)?;
+            if !terminal_gate(status) {
+                db.execute(
+                    "UPDATE pr_gates SET failure_receipt_json=?2 WHERE id=?1",
+                    params![gate_id, receipt],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The latest failure, until an approval or a verified combination clears it.
+    pub fn pr_gate_failure_receipt(
+        &self,
+        gate_id: &str,
+    ) -> Result<Option<StructuredFailureReceipt>> {
+        let gate_id = gate_id.to_owned();
+        self.read(move |db| {
+            let raw: Option<Option<String>> = db
+                .query_row(
+                    "SELECT failure_receipt_json FROM pr_gates WHERE id=?1",
+                    [&gate_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw
+                .ok_or(Error::NotFound)?
+                .map(|text| parse_json(text, 0))
+                .transpose()?)
+        })
+    }
+
+    /// The only commit whose evidence can approve this gate, if it is bound.
+    pub fn pr_gate_combined_head(&self, gate_id: &str) -> Result<Option<String>> {
+        let gate_id = gate_id.to_owned();
+        self.read(move |db| {
+            db.query_row(
+                "SELECT combined_head_sha FROM pr_gates WHERE id=?1",
+                [&gate_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)
+        })
+    }
+
+    /// Refuses a gate that is closed, approved or already being delivered.
+    pub fn check_combination_phase(&self, gate_id: &str) -> Result<()> {
+        let gate_id = gate_id.to_owned();
+        self.read(move |db| {
+            if !may_bind_combination(&load_pr_gate(db, &gate_id)?)
+                || settlement::journal(db, &gate_id)?.is_some()
+            {
+                return Err(Error::ConflictError);
+            }
+            Ok(())
+        })
+    }
+
+    /// Records a verified combination for the candidate that was read as
+    /// `gate`. A bound gate stays bound: a later combination that needs no full
+    /// gate by itself moves the binding, but never removes it.
+    pub fn record_verified_combination(
+        &self,
+        gate: &PrGateDto,
+        combined_head_sha: &str,
+        requires_full_gate: bool,
+    ) -> Result<()> {
+        ensure(
+            !combined_head_sha.is_empty(),
+            "combined head sha is required",
+        )?;
+        let (snapshot, combined) = (gate.clone(), combined_head_sha.to_owned());
+        self.write(move |db| {
+            let current = load_pr_gate(db, &snapshot.id)?;
+            if !may_bind_combination(&current)
+                || current.head_sha != snapshot.head_sha
+                || settlement::journal(db, &snapshot.id)?.is_some()
+            {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "UPDATE pr_gates SET failure_receipt_json=NULL,
+                     combined_head_sha=CASE WHEN ?3 OR combined_head_sha IS NOT NULL THEN ?2 END
+                 WHERE id=?1",
+                params![snapshot.id, combined, requires_full_gate],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records and returns why the bound combined commit cannot be approved
+    /// yet. `None` when nothing is missing or the gate is not bound.
+    pub fn refuse_incomplete_combination(
+        &self,
+        gate_id: &str,
+    ) -> Result<Option<StructuredFailureReceipt>> {
+        let gate_id = gate_id.to_owned();
+        self.write(move |db| {
+            let gate = load_pr_gate(db, &gate_id)?;
+            if terminal_gate(gate.status) {
+                return Ok(None);
+            }
+            let gap = combined_evidence_gap(db, &gate)?;
+            if let Some(receipt) = &gap {
+                db.execute(
+                    "UPDATE pr_gates SET failure_receipt_json=?2 WHERE id=?1",
+                    params![gate_id, serde_json::to_string(receipt)?],
+                )?;
+            }
+            Ok(gap)
+        })
+    }
+
+    /// The refusal rolled its own write back, so its reason is stored after it.
+    fn keep_combination_refusal<T>(&self, gate_id: &str, result: Result<T>) -> Result<T> {
+        if matches!(result, Err(Error::ConflictError)) {
+            let _ = self.refuse_incomplete_combination(gate_id);
+        }
+        result
     }
 
     pub fn set_pr_gate_awaiting_checks_detail(
@@ -1661,8 +1916,28 @@ impl Store {
         gate_id: &str,
         detail: &str,
     ) -> Result<PrGateDto> {
+        self.await_checks(gate_id, detail, None)
+    }
+
+    /// A failed check keeps the gate waiting; its reason is the same write.
+    pub fn record_pr_gate_check_failure(
+        &self,
+        gate_id: &str,
+        detail: &str,
+        receipt: &StructuredFailureReceipt,
+    ) -> Result<PrGateDto> {
+        self.await_checks(gate_id, detail, Some(receipt))
+    }
+
+    fn await_checks(
+        &self,
+        gate_id: &str,
+        detail: &str,
+        receipt: Option<&StructuredFailureReceipt>,
+    ) -> Result<PrGateDto> {
         let gate_id = gate_id.to_owned();
         let detail = detail.to_owned();
+        let receipt = receipt.map(serde_json::to_string).transpose()?;
         self.write(move |db| {
             let (status, armed, _) = gate_state(db, &gate_id)?;
             if armed {
@@ -1675,8 +1950,9 @@ impl Store {
                 return load_pr_gate(db, &gate_id);
             }
             db.execute(
-                "UPDATE pr_gates SET status='awaiting_checks', status_detail=?2 WHERE id=?1",
-                params![gate_id, detail],
+                "UPDATE pr_gates SET status='awaiting_checks', status_detail=?2,
+                     failure_receipt_json=COALESCE(?3, failure_receipt_json) WHERE id=?1",
+                params![gate_id, detail, receipt],
             )?;
             publish_pr_gate(db, &gate_id)
         })
@@ -1882,8 +2158,10 @@ impl Store {
         gate_id: &str,
         report: &EscalationReport,
         route: &RouteTarget,
+        receipt: &StructuredFailureReceipt,
     ) -> Result<PrGateDto> {
         let id = gate_id.to_owned();
+        let receipt = serde_json::to_string(receipt)?;
         let report = serde_json::to_string(report)?;
         let route = serde_json::to_string(route)?;
         self.write(move |db| {
@@ -1895,8 +2173,8 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             db.execute(
-                "UPDATE pr_gates SET status='escalated',status_detail=NULL,escalation_report_json=?2,escalation_route_json=?3 WHERE id=?1",
-                params![id, report, route],
+                "UPDATE pr_gates SET status='escalated',status_detail=NULL,escalation_report_json=?2,escalation_route_json=?3,failure_receipt_json=?4 WHERE id=?1",
+                params![id, report, route, receipt],
             )?;
             publish_pr_gate(db, &id)
         })
@@ -1976,7 +2254,9 @@ impl Store {
         expected_head: &str,
         detail: &str,
         evidence: Value,
+        receipt: &StructuredFailureReceipt,
     ) -> Result<PrGateDto> {
+        let receipt = serde_json::to_string(receipt)?;
         let (gate_id, expected_head, detail) = (
             gate_id.to_owned(),
             expected_head.to_owned(),
@@ -1984,13 +2264,15 @@ impl Store {
         );
         self.write(move |db| {
             let changed = db.execute(
-                "UPDATE pr_gates SET status='escalated',status_detail=?3,rejected_review_json=?4
+                "UPDATE pr_gates SET status='escalated',status_detail=?3,rejected_review_json=?4,
+                     failure_receipt_json=?5
                  WHERE id=?1 AND head_sha=?2 AND status='reviewing' AND auto_merge_armed=0",
                 params![
                     gate_id,
                     expected_head,
                     detail,
-                    serde_json::to_string(&evidence)?
+                    serde_json::to_string(&evidence)?,
+                    receipt
                 ],
             )?;
             if changed == 0 {
@@ -2381,7 +2663,7 @@ impl Store {
     ) -> Result<PrGateDto> {
         use polyclave_proto::{PrGateKind, ScmPolicy};
         let (id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
-        self.write(move |db| {
+        let result = self.write(move |db| {
             if let Some(window) = window {
                 if !window.open(db)? {
                     return Err(Error::ConflictError);
@@ -2438,6 +2720,10 @@ impl Store {
             if gate.status != actor.required_status() || gate.merged_sha.is_some() {
                 return Err(Error::ConflictError);
             }
+            // Evidence for the separate tickets never approves their combination.
+            if combined_evidence_gap(db, &gate)?.is_some() {
+                return Err(Error::ConflictError);
+            }
             if is_local_job_merge {
                 if let Some(row) = settlement::journal(db, &id)? {
                     row.check(db, &gate)?;
@@ -2489,7 +2775,8 @@ impl Store {
                      merged_sha=?5, result_published_sha=COALESCE(?8, result_published_sha),
                      approval_history_json=json_insert(
                          COALESCE(approval_history_json,'[]'),'$[#]',json(?6)),
-                     settlement_json=COALESCE(?9, settlement_json)
+                     settlement_json=COALESCE(?9, settlement_json),
+                     failure_receipt_json=NULL
                  WHERE id=?1 AND (approval_history_json IS NULL OR json_type(approval_history_json)='array')
                    AND (?7=0 OR remote_intent IS NULL)
                    AND (?9 IS NULL OR merger_anomaly IS NULL)",
@@ -2500,7 +2787,8 @@ impl Store {
             }
             Store::append_change(db, ChangeTopic::PrGate, &id, &receipt)?;
             publish_pr_gate(db, &id)
-        })
+        });
+        self.keep_combination_refusal(gate_id, result)
     }
 
     /// Crash-safe ledger: commits `auto_merge_armed = 1` *before* the caller
@@ -2933,13 +3221,18 @@ impl Store {
         phase: PrGateStatus,
     ) -> Result<()> {
         let (id, expected) = (gate_id.to_owned(), expected_head.to_owned());
-        self.write(move |db| {
+        let result = self.write(move |db| {
             let (status, armed, head) = gate_state(db, &id)?;
             if armed || status != phase || head != expected || !window.open(db)? {
                 return Err(Error::ConflictError);
             }
+            // Local delivery moves a branch before its approval is recorded.
+            if combined_evidence_gap(db, &load_pr_gate(db, &id)?)?.is_some() {
+                return Err(Error::ConflictError);
+            }
             Ok(())
-        })
+        });
+        self.keep_combination_refusal(gate_id, result)
     }
 
     pub fn pause_state(&self) -> Result<PauseStateDto> {
