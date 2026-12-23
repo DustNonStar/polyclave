@@ -105,7 +105,13 @@ fn check_activation(db: &Connection, expected: &RunDto) -> Result<()> {
     if &current != expected {
         return Err(Error::ConflictError);
     }
-    if matches!(current.status, RunStatus::Pending | RunStatus::Running) {
+    // Work in flight may continue past a stage hold. Everything else is a new
+    // start, including a Run admitted before the hold but not launched yet.
+    if current.status == RunStatus::Running {
+        return Ok(());
+    }
+    Store::check_stage_activation(db, &current.id)?;
+    if current.status == RunStatus::Pending {
         return Ok(());
     }
     let node: Option<String> = db
@@ -129,7 +135,8 @@ fn blocked_reason(db: &Connection, attempt: i64, turn: Option<i64>) -> Result<Op
     ).optional()?)
 }
 
-/// An extra condition on admitting a new Run, such as a per-node cap.
+/// An extra condition on admitting a new Run, such as a per-node cap. It never
+/// replaces the local Run cap or the stage checks.
 pub trait AdmissionGuard: Send + Sync + 'static {
     /// Read-only early refusal, before any mirror work is done.
     fn check(&self, db: &Connection) -> Result<()>;
@@ -887,19 +894,31 @@ impl RunManager {
         request: RunRequest,
         guard: Option<Arc<dyn AdmissionGuard>>,
     ) -> Result<(RunDto, bool)> {
-        self.accept_inner(request, guard, AdmissionPath::Standard)
+        self.accept_inner(request, guard, AdmissionPath::Standard, None)
     }
 
     /// Admission for the local direct-dispatch endpoint.
     pub fn accept_local_worker(&self, request: RunRequest) -> Result<(RunDto, bool)> {
-        self.accept_inner(request, None, AdmissionPath::LocalWorker)
+        self.accept_inner(request, None, AdmissionPath::LocalWorker, None)
     }
 
     /// A scoped Hub task, after Triage has applied the current mandate.
     /// Keep the new-request budget preflight under the admission gate: a
     /// concurrent retry must observe the first Run before testing the budget.
     pub fn accept_hub_task(&self, request: RunRequest) -> Result<(RunDto, bool)> {
-        self.accept_inner(request, None, AdmissionPath::HubTask)
+        self.accept_inner(request, None, AdmissionPath::HubTask, None)
+    }
+
+    /// Like [`RunManager::accept_hub_task`], for a caller that decided under one
+    /// stage authorization. The transaction refuses if another is in force.
+    pub fn accept_hub_task_for_stage(
+        &self,
+        request: RunRequest,
+        stage_id: &str,
+        auth_epoch: u64,
+    ) -> Result<(RunDto, bool)> {
+        let stage = Some((stage_id.to_owned(), auth_epoch));
+        self.accept_inner(request, None, AdmissionPath::HubTask, stage)
     }
 
     fn accept_inner(
@@ -907,9 +926,10 @@ impl RunManager {
         request: RunRequest,
         guard: Option<Arc<dyn AdmissionGuard>>,
         path: AdmissionPath,
+        stage: Option<(String, u64)>,
     ) -> Result<(RunDto, bool)> {
         let hub_session_id = request.hub_session_id.clone();
-        let res = self.accept_inner_impl(request, guard, path);
+        let res = self.accept_inner_impl(request, guard, path, stage);
         if let Err(ref err) = res {
             if is_local_run_cap_error(err) {
                 eprintln!("refusing local run dispatch for session {hub_session_id}: {err}");
@@ -923,6 +943,7 @@ impl RunManager {
         request: RunRequest,
         guard: Option<Arc<dyn AdmissionGuard>>,
         path: AdmissionPath,
+        stage: Option<(String, u64)>,
     ) -> Result<(RunDto, bool)> {
         let _gate = self.gate.lock().map_err(|_| Error::Closed)?;
         self.ensure_accepting()?;
@@ -988,15 +1009,27 @@ impl RunManager {
                 )?;
             }
         }
-        if let Some(guard) = &guard {
-            self.store.read(|db| guard.check(db))?;
-        } else {
-            self.store.read(check_local_run_cap)?;
-        }
         let repo = canonical_real_path(&request.repo_cwd)
             .map_err(|_| Error::Invalid("repository is unavailable"))?;
         let repo_text = path_text(&repo)?;
         let ticket_ref = request.ticket_id.clone();
+        // Early refusal before any Git work. The transaction below decides, and
+        // only under the authorization seen here.
+        let seen = self.store.read(|db| {
+            let expected = stage.as_ref().map(|(id, epoch)| (id.as_str(), *epoch));
+            Store::check_stage_dispatch(
+                db,
+                &repo_text,
+                ticket_ref.as_deref(),
+                review_only,
+                expected,
+            )
+        })?;
+        let stage = seen.map(|slot| (slot.stage_id, slot.auth_epoch));
+        if let Some(guard) = &guard {
+            self.store.read(|db| guard.check(db))?;
+        }
+        self.store.read(check_local_run_cap)?;
         let id = new_id('r');
         self.store.read(|db| {
             let hub: Option<(String, String)> = db
@@ -1060,9 +1093,14 @@ impl RunManager {
                     params![ticket,request.hub_session_id,repo_text,stamp])?;
                 ticket
             };
-            if guard.is_none() {
-                check_local_run_cap(db)?;
-            }
+            check_local_run_cap(db)?;
+            let slot = Store::check_stage_dispatch(
+                db,
+                &repo_text,
+                Some(&ticket),
+                review_only,
+                stage.as_ref().map(|(id, epoch)| (id.as_str(), *epoch)),
+            )?;
             reserve_ticket(db,&ticket,&repo_text)?;
             let worker=new_id('s');
             let vendor=enum_value(request.vendor)?;
@@ -1078,6 +1116,7 @@ impl RunManager {
                 params![id,ticket,request.hub_session_id,worker,request.request_id,repo_text,vendor,
                         request.model,effort.map(enum_value).transpose()?,request.instructions,path_text(&run_git.mirror)?,request.base_branch,run_git.base,i32::from(review_only),stamp])?;
             insert_run_origin_snapshot(db,&id,&origin)?;
+            if let Some(slot)=&slot { Store::record_stage_run(db,&id,slot)?; }
             if let Some(guard)=&guard { guard.admitted(db,&id)?; }
             change(db,ChangeTopic::Ticket,&ticket,&ticket_state(db,&ticket)?)?;
             change(db,ChangeTopic::Run,&id,&load_run(db,&id)?)?;

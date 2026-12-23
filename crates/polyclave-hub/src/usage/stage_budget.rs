@@ -1,10 +1,14 @@
 //! D19 stage-split budget and D50 stage authorization with endpoint stop.
 //!
-//! [`DispatchGuard`] is the only writer. It owns the authorization, the pause
-//! holds and the [`StageBudgetLedger`], so one `&mut` call checks and reserves
-//! as a unit. Callers that share a guard must hold one lock for the whole call
-//! and persist the guard in the same transaction as the dispatch intent, before
-//! any process starts. This module does no I/O and starts no model.
+//! Live dispatches are gated by `Store::check_stage_dispatch` inside the Run
+//! admission transaction, which counts usage from the `runs` rows. This module
+//! holds the same rules as a value for planning and what-if checks. It must not
+//! become a second persisted ledger beside those rows.
+//!
+//! [`DispatchGuard`] owns the authorization, the pause holds and the
+//! [`StageBudgetLedger`], so one `&mut` call checks and reserves as a unit.
+//! Callers that share a guard must hold one lock for the whole call. This module
+//! does no I/O and starts no model.
 //!
 //! Life of a dispatch: [`DispatchGuard::admit_dispatch`] reserves,
 //! [`DispatchGuard::confirm_start`] rechecks immediately before launch, and
@@ -16,15 +20,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Consecutive failed Runs that pause a stage unless the caller sets another value.
 pub const DEFAULT_CONSECUTIVE_FAILURE_LIMIT: u32 = 3;
 
-/// Separate accounts of one stage. No account can pay for another.
+/// What a dispatch is for. No account can pay for another, and both stage
+/// review buckets are part of the review account, [`BudgetBucket::TaskReview`].
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetBucket {
     /// Implementation and quality rework Runs.
     Worker,
-    /// Independent reviews of one job.
+    /// The one review account of the stage (D19). Reviews of one job are charged
+    /// to it directly, reviews of the whole stage through their own sub-caps.
     TaskReview,
+    /// A sub-cap within the review account, not an extra allowance.
     StageReviewFull,
+    /// A sub-cap within the review account, not an extra allowance.
     StageReviewIncremental,
     /// Opened cleanup tickets. This counts tickets, not Runs.
     CleanupTicket,
@@ -214,11 +222,25 @@ pub enum DispatchState {
     Released { proof: String },
 }
 
+/// Audit entry of one corrected outcome. The settled [`UsageRecord`] stays as
+/// it was reported.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutcomeCorrection {
+    pub correction_id: String,
+    pub from: RunOutcome,
+    pub to: RunOutcome,
+    pub reason: String,
+    pub corrected_by: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchEntry {
     pub request: DispatchRequest,
     pub state: DispatchState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<OutcomeCorrection>,
 }
 
 impl DispatchEntry {
@@ -226,12 +248,21 @@ impl DispatchEntry {
     /// fault moves the charge, so its replacement is paid by the fault account
     /// (D19) and does not consume quality rework.
     pub fn charged_bucket(&self) -> Option<BudgetBucket> {
-        match &self.state {
-            DispatchState::Released { .. } => None,
-            DispatchState::Settled { usage } if usage.outcome == RunOutcome::InfraFault => {
-                Some(BudgetBucket::InfraFault)
-            }
-            _ => Some(self.request.bucket),
+        if matches!(self.state, DispatchState::Released { .. }) {
+            None
+        } else if self.outcome() == Some(RunOutcome::InfraFault) {
+            Some(BudgetBucket::InfraFault)
+        } else {
+            Some(self.request.bucket)
+        }
+    }
+
+    /// The settled outcome, after any correction.
+    pub fn outcome(&self) -> Option<RunOutcome> {
+        match (&self.state, &self.correction) {
+            (DispatchState::Settled { .. }, Some(correction)) => Some(correction.to),
+            (DispatchState::Settled { usage }, None) => Some(usage.outcome),
+            _ => None,
         }
     }
 
@@ -266,6 +297,13 @@ pub struct BudgetAdjustment {
     pub from: u32,
     pub to: u32,
     pub reason: String,
+}
+
+fn is_stage_review(bucket: BudgetBucket) -> bool {
+    matches!(
+        bucket,
+        BudgetBucket::StageReviewFull | BudgetBucket::StageReviewIncremental
+    )
 }
 
 /// Charges of one stage. Usage is always computed from the entries, so there is
@@ -320,14 +358,19 @@ impl StageBudgetLedger {
             .find(|e| e.request.run_id == run_id && e.request.attempt_no == attempt_no)
     }
 
-    /// Reserved plus used.
+    /// Reserved plus used. The review account includes the stage reviews.
     pub fn used(&self, target: LimitTarget) -> u32 {
         let count = match target {
             LimitTarget::Bucket(BudgetBucket::CleanupTicket) => self.cleanup_tickets.len(),
             LimitTarget::Bucket(bucket) => self
                 .dispatches
                 .iter()
-                .filter(|e| e.charged_bucket() == Some(bucket))
+                .filter(|e| {
+                    e.charged_bucket().is_some_and(|charged| {
+                        charged == bucket
+                            || (bucket == BudgetBucket::TaskReview && is_stage_review(charged))
+                    })
+                })
                 .count(),
             LimitTarget::Overall => self
                 .dispatches
@@ -338,6 +381,8 @@ impl StageBudgetLedger {
         u32::try_from(count).unwrap_or(u32::MAX)
     }
 
+    /// Left under this one limit. A stage review also needs room in the review
+    /// account, and every Run needs room in `overall`.
     pub fn remaining(&self, target: LimitTarget) -> u32 {
         self.limits.get(target).saturating_sub(self.used(target))
     }
@@ -498,6 +543,11 @@ pub enum StageBudgetError {
     BudgetExhausted { target: LimitTarget, limit: u32 },
     #[error("a different request already uses this identity: {id}")]
     ConflictingReplay { id: String },
+    #[error("outcome {from:?} cannot be corrected to {to:?}")]
+    InvalidCorrection {
+        from: Option<RunOutcome>,
+        to: RunOutcome,
+    },
     #[error("no dispatch is recorded for {run_id} attempt {attempt_no}")]
     UnknownDispatch { run_id: String, attempt_no: u32 },
     #[error("the dispatch is already {0}")]
@@ -686,10 +736,15 @@ impl DispatchGuard {
         }
         self.ledger
             .require_available(LimitTarget::Bucket(request.bucket))?;
+        if is_stage_review(request.bucket) {
+            self.ledger
+                .require_available(LimitTarget::Bucket(BudgetBucket::TaskReview))?;
+        }
         self.ledger.require_available(LimitTarget::Overall)?;
         self.ledger.dispatches.push(DispatchEntry {
             request,
             state: DispatchState::Reserved,
+            correction: None,
         });
         Ok(Admission::Admitted)
     }
@@ -782,6 +837,67 @@ impl DispatchGuard {
         Ok(Admission::Admitted)
     }
 
+    /// Move the charge of a settled `Failed` Run to the infrastructure account
+    /// once its cause is proven (D19). The caller must have verified the proof
+    /// and `corrected_by`. The original record stays, a replay of
+    /// `correction_id` changes nothing, and a full fault account pauses the
+    /// stage. The Run already counted as a failure, so the failure streak stays.
+    /// Accepted in every pause state, for the current stage only.
+    pub fn correct_outcome(
+        &mut self,
+        correction_id: &str,
+        run_id: &str,
+        attempt_no: u32,
+        new_outcome: RunOutcome,
+        reason: &str,
+        corrected_by: &str,
+    ) -> Result<Admission, StageBudgetError> {
+        require_text("correction_id", correction_id)?;
+        require_text("reason", reason)?;
+        require_text("corrected_by", corrected_by)?;
+        let correction = OutcomeCorrection {
+            correction_id: correction_id.to_owned(),
+            from: RunOutcome::Failed,
+            to: new_outcome,
+            reason: reason.to_owned(),
+            corrected_by: corrected_by.to_owned(),
+        };
+        let recorded = self
+            .closed_stages
+            .iter()
+            .chain([&self.ledger])
+            .flat_map(|ledger| &ledger.dispatches)
+            .find(|e| {
+                e.correction
+                    .as_ref()
+                    .is_some_and(|c| c.correction_id == correction_id)
+            });
+        if let Some(entry) = recorded {
+            let same = entry.request.run_id == run_id
+                && entry.request.attempt_no == attempt_no
+                && entry.correction.as_ref() == Some(&correction);
+            return if same {
+                Ok(Admission::Replayed)
+            } else {
+                Err(StageBudgetError::ConflictingReplay {
+                    id: correction_id.to_owned(),
+                })
+            };
+        }
+        let index = self.ledger.position(run_id, attempt_no)?;
+        let entry = &mut self.ledger.dispatches[index];
+        let from = entry.outcome();
+        if from != Some(RunOutcome::Failed) || new_outcome != RunOutcome::InfraFault {
+            return Err(StageBudgetError::InvalidCorrection {
+                from,
+                to: new_outcome,
+            });
+        }
+        entry.correction = Some(correction);
+        self.pause_at_fault_limit(new_outcome);
+        Ok(Admission::Admitted)
+    }
+
     fn apply_fault_policy(&mut self, outcome: RunOutcome) {
         match outcome {
             RunOutcome::Succeeded => {
@@ -794,6 +910,10 @@ impl DispatchGuard {
                     self.ledger.consecutive_failures.saturating_add(1);
             }
         }
+        self.pause_at_fault_limit(outcome);
+    }
+
+    fn pause_at_fault_limit(&mut self, outcome: RunOutcome) {
         let used = self
             .ledger
             .used(LimitTarget::Bucket(BudgetBucket::InfraFault));

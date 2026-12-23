@@ -31,6 +31,8 @@ fn setup() -> (tempfile::TempDir, Store) {
                 INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at) VALUES('run-{name}',{id},{id},0,'{{}}','now');
                 INSERT INTO hub_consumed_receipts VALUES('run-{name}','done');
                 INSERT INTO mesh_admissions VALUES('run-{name}','node','now');
+                INSERT INTO stage_runs VALUES('run-{name}','stage',1,'worker');
+                INSERT INTO stage_outcome_corrections VALUES('correction-{name}','run-{name}',1,'failed','infra_fault','reason','hub','now');
                 INSERT INTO run_publish_origins VALUES('run-{name}','[]','[]','now');
                 INSERT INTO test_results(run_id,sha,source,name,check_id,status,summary,recorded_at) VALUES('run-{name}','sha','host_run','','','passed','ok','now');
                 INSERT INTO memory_items(id,scope,repo_cwd,kind,title,content,status,created_by,source_run_id,source_turn_id,created_at,updated_at) VALUES('memory-{name}','project','{repo}','decision','unique{name}','content','verified','user','run-{name}',{id},'now','now');
@@ -81,6 +83,9 @@ const DELETED_TABLES: &[&str] = &[
     "results",
     "hub_consumed_receipts",
     "mesh_admissions",
+    "stage_authorizations",
+    "stage_runs",
+    "stage_outcome_corrections",
     "run_publish_origins",
     "test_results",
     "memory_items",
@@ -113,6 +118,12 @@ fn count(db: &Connection, table: &str) -> i64 {
 #[test]
 fn all_project_tables_are_classified_and_deleted() {
     let (_dir, store) = setup();
+    // Not in `setup`: stage mode refuses the remote dispatches other tests add.
+    for repo in ["/a", "/b"] {
+        store
+            .authorize_stage(repo, "stage", 1, 1, &[], None, "user")
+            .unwrap();
+    }
     let kept = [
         "provider_profiles",
         "change_log",
@@ -206,6 +217,9 @@ fn all_project_tables_are_classified_and_deleted() {
                 ("results", "run_id='run-b'", 1),
                 ("hub_consumed_receipts", "run_id='run-b'", 1),
                 ("mesh_admissions", "run_id='run-b'", 1),
+                ("stage_authorizations", "repo_cwd='/b'", 1),
+                ("stage_runs", "run_id='run-b'", 1),
+                ("stage_outcome_corrections", "run_id='run-b'", 1),
                 ("run_publish_origins", "run_id='run-b'", 1),
                 ("test_results", "run_id='run-b'", 1),
                 ("memory_items", "repo_cwd='/b'", 2),

@@ -47,6 +47,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "project_branch_cleanups",
         "merge_branch_cleanups",
         "memory_items",
+        "stage_authorizations",
     ] {
         // Older, partially upgraded ledgers can lack a project table.
         if !db.table_exists(None, table)? {
@@ -71,7 +72,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
             ))?;
         }
     }
-    Ok(())
+    crate::stage2::upgrade_remote_stage_fence(db)
 }
 
 fn live_work(db: &Connection, repo: &str) -> Result<Option<LiveWork>> {
@@ -278,6 +279,8 @@ impl Store {
                 "DELETE FROM events WHERE turn_id IN (SELECT id FROM pd_turns)",
                 "DELETE FROM results WHERE run_id IN (SELECT id FROM pd_runs)",
                 "DELETE FROM hub_consumed_receipts WHERE run_id IN (SELECT id FROM pd_runs)",
+                "DELETE FROM stage_outcome_corrections WHERE run_id IN (SELECT id FROM pd_runs)",
+                "DELETE FROM stage_runs WHERE run_id IN (SELECT id FROM pd_runs)",
                 "DELETE FROM mesh_admissions WHERE run_id IN (SELECT id FROM pd_runs)",
                 "DELETE FROM run_publish_origins WHERE run_id IN (SELECT id FROM pd_runs)",
                 "DELETE FROM test_results WHERE run_id IN (SELECT id FROM pd_runs)",
@@ -296,7 +299,7 @@ impl Store {
                 "DELETE FROM tickets WHERE id IN (SELECT id FROM pd_tickets)",
                 "DELETE FROM sessions WHERE id IN (SELECT id FROM pd_sessions)",
             ] { db.execute(sql, [])?; }
-            for table in ["admission_policies", "project_settings", "project_control_state", "project_branch_cleanups", "merge_branch_cleanups", "hidden_projects", "stop_unknown_processes"] {
+            for table in ["admission_policies", "project_settings", "project_control_state", "project_branch_cleanups", "merge_branch_cleanups", "hidden_projects", "stop_unknown_processes", "stage_authorizations"] {
                 db.execute(&format!("DELETE FROM {table} WHERE repo_cwd=?1"), [&repo])?;
             }
             // The position is stored under the canonical path, which need not be

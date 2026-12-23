@@ -185,6 +185,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
            report_json TEXT NOT NULL
          );",
     )?;
+    db.execute_batch(STAGE_DISPATCH_SCHEMA)?;
     crate::project_checks::upgrade(db)?;
     let has_check_status: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gate_checks') WHERE name='status')",
@@ -3729,6 +3730,726 @@ fn repo_cwd_variants(repo_cwd: &str) -> [String; 3] {
         .map(str::to_owned)
         .unwrap_or_else(|| canonical_raw.clone());
     [canonical_clean, canonical_raw, raw]
+}
+
+/// D19/D50 state that the dispatch transaction reads.
+///
+/// There is no usage counter: usage is counted from `runs`. `stage_runs` only
+/// records, once and in the admission transaction, which stage and account a
+/// Run belongs to. An authorization is one row per epoch and the highest epoch
+/// is in force, so older decisions stay readable. A project without a row keeps
+/// the per-ticket mode.
+const STAGE_DISPATCH_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS stage_authorizations (
+  repo_cwd         TEXT NOT NULL,
+  auth_epoch       INTEGER NOT NULL CHECK (auth_epoch >= 0),
+  stage_id         TEXT NOT NULL,
+  planned_tasks    INTEGER NOT NULL CHECK (planned_tasks >= 0),
+  tickets_json     TEXT NOT NULL,
+  cleanup_ticket   TEXT,
+  approved_by      TEXT NOT NULL,
+  endpoint_reached INTEGER NOT NULL DEFAULT 0 CHECK (endpoint_reached IN (0, 1)),
+  revoked          TEXT,
+  fault_pause      TEXT,
+  user_pause       TEXT,
+  audit_json       TEXT NOT NULL DEFAULT '[]',
+  created_at       TEXT NOT NULL,
+  PRIMARY KEY (repo_cwd, auth_epoch)
+);
+CREATE TABLE IF NOT EXISTS stage_runs (
+  run_id     TEXT PRIMARY KEY REFERENCES runs(id),
+  stage_id   TEXT NOT NULL,
+  auth_epoch INTEGER NOT NULL,
+  account    TEXT NOT NULL CHECK (account IN ('worker', 'review', 'cleanup'))
+);
+CREATE TABLE IF NOT EXISTS stage_outcome_corrections (
+  correction_id TEXT PRIMARY KEY,
+  run_id        TEXT NOT NULL UNIQUE REFERENCES runs(id),
+  attempt_no    INTEGER NOT NULL,
+  from_status   TEXT NOT NULL,
+  new_outcome   TEXT NOT NULL CHECK (new_outcome = 'infra_fault'),
+  reason        TEXT NOT NULL,
+  corrected_by  TEXT NOT NULL,
+  created_at    TEXT NOT NULL
+);";
+
+/// A dispatch to another node writes no local Run, so the stage accounts cannot
+/// see it. While a project is in stage mode such a dispatch is refused instead
+/// of going uncounted. Needs `remote_dispatches`, so it runs after all upgrades.
+pub(crate) fn upgrade_remote_stage_fence(db: &Connection) -> Result<()> {
+    for (name, event, resend) in [
+        ("stage_remote_insert", "INSERT", ""),
+        (
+            "stage_remote_resend",
+            "UPDATE OF outcome",
+            "OLD.outcome != 'reserved' AND",
+        ),
+    ] {
+        // `Error::from` turns exactly this trigger message into ConflictError.
+        db.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS {name} BEFORE {event} ON remote_dispatches
+             WHEN {resend} NEW.outcome = 'reserved' AND EXISTS(
+               SELECT 1 FROM sessions s JOIN stage_authorizations a ON a.repo_cwd = s.repo_cwd
+               WHERE s.id = NEW.hub_session_id)
+             BEGIN SELECT RAISE(ABORT, 'project deletion fence'); END;"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Run counts per D19 account. As limits, the caps of the same accounts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StageAccounts {
+    pub worker: u32,
+    pub review: u32,
+    pub cleanup: u32,
+    pub infra_fault: u32,
+    pub overall: u32,
+}
+
+impl StageAccounts {
+    /// The D19 trial limits. `polyclave-hub` tests that they match its own.
+    fn limits(planned_tasks: u32) -> Self {
+        Self {
+            worker: planned_tasks.saturating_add(planned_tasks.div_ceil(2)),
+            review: planned_tasks,
+            cleanup: 3,
+            infra_fault: planned_tasks.div_ceil(5),
+            overall: planned_tasks.saturating_mul(5).div_ceil(2),
+        }
+    }
+}
+
+/// The authorization in force, with usage counted from `runs`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct StageDispatchState {
+    pub repo_cwd: String,
+    pub stage_id: String,
+    pub auth_epoch: u64,
+    pub planned_tasks: u32,
+    pub tickets: Vec<String>,
+    pub cleanup_ticket: Option<String>,
+    pub endpoint_reached: bool,
+    pub revoked: Option<String>,
+    pub fault_pause: Option<String>,
+    pub user_pause: Option<String>,
+    /// Every hold and lift of this epoch, oldest first.
+    pub audit: Value,
+    pub limits: StageAccounts,
+    pub used: StageAccounts,
+}
+
+/// Where an admitted Run is charged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageSlot {
+    pub stage_id: String,
+    pub auth_epoch: u64,
+    account: &'static str,
+}
+
+impl StageDispatchState {
+    fn require_open(&self) -> Result<()> {
+        let why = if let Some(reason) = &self.revoked {
+            format!("its authorization is revoked: {reason}")
+        } else if self.endpoint_reached {
+            "its endpoint is reached; the next stage needs user confirmation".into()
+        } else if let Some(reason) = &self.user_pause {
+            format!("it is paused for a user decision: {reason}")
+        } else if let Some(reason) = &self.fault_pause {
+            format!("it is paused for a fault: {reason}")
+        } else {
+            return Ok(());
+        };
+        Err(self.refuse(&why))
+    }
+
+    fn refuse(&self, why: &str) -> Error {
+        Error::Refused(format!(
+            "stage {} refuses the dispatch: {why}",
+            self.stage_id
+        ))
+    }
+
+    fn account(&self, ticket: Option<&str>, review_only: bool) -> Result<&'static str> {
+        let cleanup = ticket.is_some() && ticket == self.cleanup_ticket.as_deref();
+        let planned = ticket.is_some_and(|t| self.tickets.iter().any(|known| known == t));
+        match (planned || cleanup, review_only) {
+            (false, _) => Err(self.refuse("the ticket is outside its approved scope")),
+            (true, true) => Ok("review"),
+            (true, false) => Ok(if cleanup { "cleanup" } else { "worker" }),
+        }
+    }
+
+    fn require_available(&self, account: &str) -> Result<()> {
+        let (used, limit) = match account {
+            "worker" => (self.used.worker, self.limits.worker),
+            "review" => (self.used.review, self.limits.review),
+            _ => (self.used.cleanup, self.limits.cleanup),
+        };
+        for (name, used, limit) in [
+            (account, used, limit),
+            ("overall", self.used.overall, self.limits.overall),
+        ] {
+            if used >= limit {
+                return Err(self.refuse(&format!("its {name} budget of {limit} Runs is exhausted")));
+            }
+        }
+        Ok(())
+    }
+
+    fn fault_limit_reached(&self) -> bool {
+        self.used.infra_fault > 0 && self.used.infra_fault >= self.limits.infra_fault
+    }
+}
+
+/// SQL condition: the reservation of Run `r` was returned because it provably
+/// never started. `polyclave-core` creates that table on the first release.
+fn released_sql(db: &Connection) -> Result<&'static str> {
+    Ok(if db.table_exists(None, "run_ticket_releases")? {
+        "EXISTS(SELECT 1 FROM run_ticket_releases x WHERE x.run_id=r.id AND x.reacquired_at IS NULL)"
+    } else {
+        "0"
+    })
+}
+
+fn stage_usage(db: &Connection, repo: &str, stage: &str) -> Result<StageAccounts> {
+    let released = released_sql(db)?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT CASE WHEN c.run_id IS NULL THEN s.account ELSE 'infra_fault' END, COUNT(*)
+         FROM stage_runs s JOIN runs r ON r.id=s.run_id
+         LEFT JOIN stage_outcome_corrections c ON c.run_id=s.run_id
+         WHERE r.repo_cwd=?1 AND s.stage_id=?2 AND NOT {released} GROUP BY 1"
+    ))?;
+    let rows = stmt.query_map([repo, stage], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+    })?;
+    let mut used = StageAccounts::default();
+    for row in rows {
+        let (account, count) = row?;
+        match account.as_str() {
+            "worker" => used.worker = count,
+            "review" => used.review = count,
+            "cleanup" => used.cleanup = count,
+            _ => used.infra_fault = count,
+        }
+        used.overall += count;
+    }
+    Ok(used)
+}
+
+fn load_stage(db: &Connection, repo: &str) -> Result<Option<StageDispatchState>> {
+    let state = db
+        .query_row(
+            "SELECT stage_id,auth_epoch,planned_tasks,tickets_json,cleanup_ticket,endpoint_reached,
+                    revoked,fault_pause,user_pause,audit_json
+             FROM stage_authorizations WHERE repo_cwd=?1 ORDER BY auth_epoch DESC LIMIT 1",
+            [repo],
+            |r| {
+                let planned_tasks = r.get(2)?;
+                Ok(StageDispatchState {
+                    repo_cwd: repo.to_owned(),
+                    stage_id: r.get(0)?,
+                    auth_epoch: r.get(1)?,
+                    planned_tasks,
+                    tickets: parse_json(r.get(3)?, 3)?,
+                    cleanup_ticket: r.get(4)?,
+                    endpoint_reached: r.get(5)?,
+                    revoked: r.get(6)?,
+                    fault_pause: r.get(7)?,
+                    user_pause: r.get(8)?,
+                    audit: parse_json(r.get(9)?, 9)?,
+                    limits: StageAccounts::limits(planned_tasks),
+                    used: StageAccounts::default(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut state) = state else {
+        return Ok(None);
+    };
+    state.used = stage_usage(db, repo, &state.stage_id)?;
+    Ok(Some(state))
+}
+
+/// The spelling under which the project's Runs are recorded. Another spelling
+/// would leave the project silently ungated, so an unknown one is an error.
+fn stage_repo(db: &Connection, variants: &[String; 3]) -> Result<String> {
+    for repo in variants {
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE role='hub' AND repo_cwd=?1)",
+            [repo],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(repo.clone());
+        }
+    }
+    Err(Error::NotFound)
+}
+
+fn stage_text(value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(Error::Invalid("stage fields must not be blank"));
+    }
+    Ok(())
+}
+
+/// Sets or clears one hold column of the row in force and records it.
+fn write_stage_hold(
+    db: &Connection,
+    state: &StageDispatchState,
+    column: &'static str,
+    value: Option<&str>,
+    by: &str,
+) -> Result<()> {
+    let endpoint = column == "endpoint_reached";
+    let set = endpoint || value.is_some();
+    db.execute(
+        &format!(
+            "UPDATE stage_authorizations SET {column}={},
+               audit_json=json_insert(audit_json,'$[#]',
+                 json_object('hold',?4,'set',json(?5),'detail',?3,'by',?6,'at',?7))
+             WHERE repo_cwd=?1 AND auth_epoch=?2",
+            if endpoint { "1" } else { "?3" }
+        ),
+        params![
+            state.repo_cwd,
+            state.auth_epoch,
+            value,
+            column,
+            set.to_string(),
+            by,
+            now(db)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Stage admission. The associated functions take the connection of the
+/// caller's transaction, so the check and the Run it allows commit together.
+impl Store {
+    /// Checks authorization, holds, scope and budget for one new Run. `None`
+    /// means the project is not in stage mode. `expected` is the stage and epoch
+    /// the caller decided under; any other one in force refuses.
+    pub fn check_stage_dispatch(
+        db: &Connection,
+        repo: &str,
+        ticket: Option<&str>,
+        review_only: bool,
+        expected: Option<(&str, u64)>,
+    ) -> Result<Option<StageSlot>> {
+        let Some(state) = load_stage(db, repo)? else {
+            return match expected {
+                Some(_) => Err(Error::Refused("the project has no authorized stage".into())),
+                None => Ok(None),
+            };
+        };
+        if expected.is_some_and(|e| e != (state.stage_id.as_str(), state.auth_epoch)) {
+            return Err(state.refuse(&format!(
+                "the request was made under another authorization than epoch {}",
+                state.auth_epoch
+            )));
+        }
+        state.require_open()?;
+        let account = state.account(ticket, review_only)?;
+        state.require_available(account)?;
+        Ok(Some(StageSlot {
+            stage_id: state.stage_id,
+            auth_epoch: state.auth_epoch,
+            account,
+        }))
+    }
+
+    /// Attributes a just inserted Run. Call it in the same transaction.
+    pub fn record_stage_run(db: &Connection, run_id: &str, slot: &StageSlot) -> Result<()> {
+        db.execute(
+            "INSERT INTO stage_runs(run_id,stage_id,auth_epoch,account) VALUES(?1,?2,?3,?4)",
+            params![run_id, slot.stage_id, slot.auth_epoch, slot.account],
+        )?;
+        Ok(())
+    }
+
+    /// Rechecks before an existing Run starts a new process: a hold, a renewed
+    /// scope or the next stage may have arrived since its admission. A Run whose
+    /// reservation was returned needs a free slot again.
+    pub fn check_stage_activation(db: &Connection, run_id: &str) -> Result<()> {
+        let released = released_sql(db)?;
+        let (repo, ticket, pending, released) = db.query_row(
+            &format!(
+                "SELECT repo_cwd,ticket_id,status='pending',{released} FROM runs r WHERE id=?1"
+            ),
+            [run_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
+        )?;
+        let Some(state) = load_stage(db, &repo)? else {
+            return Ok(());
+        };
+        state.require_open()?;
+        let link = db
+            .query_row(
+                "SELECT stage_id,auth_epoch,account FROM stage_runs WHERE run_id=?1",
+                [run_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        // A Run from before stage mode has no account; only the holds apply.
+        let Some((stage, epoch, account)) = link else {
+            return Ok(());
+        };
+        if stage != state.stage_id || (pending && epoch != state.auth_epoch) {
+            return Err(state.refuse("the Run was admitted under another authorization"));
+        }
+        state.account(Some(&ticket), account == "review")?;
+        if released {
+            state.require_available(&account)?;
+        }
+        Ok(())
+    }
+
+    /// The caller must have verified that `approved_by` is the user's decision.
+    /// `auth_epoch` must be above the one in force. For the same stage this
+    /// renews scope and size, ends a revocation and keeps every charge, the
+    /// endpoint and both pauses. Another stage may only follow a reached
+    /// endpoint with nothing in flight, and a stage ID never gets a second budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_stage(
+        &self,
+        repo_cwd: &str,
+        stage_id: &str,
+        auth_epoch: u64,
+        planned_tasks: u32,
+        tickets: &[String],
+        cleanup_ticket: Option<&str>,
+        approved_by: &str,
+    ) -> Result<StageDispatchState> {
+        stage_text(stage_id)?;
+        stage_text(approved_by)?;
+        for ticket in tickets.iter().map(String::as_str).chain(cleanup_ticket) {
+            stage_text(ticket)?;
+        }
+        if i64::try_from(auth_epoch).is_err() {
+            return Err(Error::Invalid("auth_epoch is out of range"));
+        }
+        if cleanup_ticket.is_some_and(|c| tickets.iter().any(|t| t == c)) {
+            return Err(Error::Invalid("the cleanup ticket cannot be a planned one"));
+        }
+        let variants = repo_cwd_variants(repo_cwd);
+        let (stage, by) = (stage_id.to_owned(), approved_by.to_owned());
+        let (tickets, cleanup) = (tickets.to_vec(), cleanup_ticket.map(str::to_owned));
+        self.write(move |db| {
+            let repo = stage_repo(db, &variants)?;
+            let current = load_stage(db, &repo)?;
+            let mut holds = (false, None, None);
+            if let Some(current) = &current {
+                if auth_epoch <= current.auth_epoch {
+                    return Err(Error::ConflictError);
+                }
+                if current.stage_id == stage {
+                    // One cleanup ticket per stage, and no planned ticket may
+                    // move to that account to gain Runs.
+                    let moved = cleanup
+                        .as_ref()
+                        .is_some_and(|c| current.tickets.contains(c));
+                    if moved
+                        || (current.cleanup_ticket.is_some() && current.cleanup_ticket != cleanup)
+                    {
+                        return Err(Error::ConflictError);
+                    }
+                    holds = (
+                        current.endpoint_reached,
+                        current.fault_pause.clone(),
+                        current.user_pause.clone(),
+                    );
+                } else {
+                    let blocked: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM stage_authorizations
+                                       WHERE repo_cwd=?1 AND stage_id=?2)
+                             OR EXISTS(SELECT 1 FROM stage_runs s JOIN runs r ON r.id=s.run_id
+                                       WHERE r.repo_cwd=?1 AND r.status IN ('pending','running'))",
+                        [&repo, &stage],
+                        |r| r.get(0),
+                    )?;
+                    if blocked
+                        || !current.endpoint_reached
+                        || current.revoked.is_some()
+                        || current.fault_pause.is_some()
+                        || current.user_pause.is_some()
+                    {
+                        return Err(Error::ConflictError);
+                    }
+                }
+            }
+            db.execute(
+                "INSERT INTO stage_authorizations(repo_cwd,auth_epoch,stage_id,planned_tasks,
+                    tickets_json,cleanup_ticket,approved_by,endpoint_reached,fault_pause,user_pause,
+                    created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    repo,
+                    auth_epoch,
+                    stage,
+                    planned_tasks,
+                    serde_json::to_string(&tickets)?,
+                    cleanup,
+                    by,
+                    holds.0,
+                    holds.1,
+                    holds.2,
+                    now(db)?
+                ],
+            )?;
+            load_stage(db, &repo)?.ok_or(Error::NotFound)
+        })
+    }
+
+    pub fn stage_dispatch_state(&self, repo_cwd: &str) -> Result<Option<StageDispatchState>> {
+        let variants = repo_cwd_variants(repo_cwd);
+        self.read(move |db| load_stage(db, &stage_repo(db, &variants)?))
+    }
+
+    /// Stops at the authorized endpoint. Runs already executing may finish.
+    pub fn reach_stage_endpoint(
+        &self,
+        repo_cwd: &str,
+        stage_id: &str,
+        auth_epoch: u64,
+        by: &str,
+    ) -> Result<StageDispatchState> {
+        self.change_stage_hold(repo_cwd, stage_id, auth_epoch, "endpoint_reached", None, by)
+    }
+
+    pub fn pause_stage_for_fault(
+        &self,
+        repo_cwd: &str,
+        stage_id: &str,
+        auth_epoch: u64,
+        reason: &str,
+        by: &str,
+    ) -> Result<StageDispatchState> {
+        stage_text(reason)?;
+        self.change_stage_hold(
+            repo_cwd,
+            stage_id,
+            auth_epoch,
+            "fault_pause",
+            Some(reason),
+            by,
+        )
+    }
+
+    pub fn pause_stage_for_user(
+        &self,
+        repo_cwd: &str,
+        stage_id: &str,
+        auth_epoch: u64,
+        reason: &str,
+        by: &str,
+    ) -> Result<StageDispatchState> {
+        stage_text(reason)?;
+        self.change_stage_hold(
+            repo_cwd,
+            stage_id,
+            auth_epoch,
+            "user_pause",
+            Some(reason),
+            by,
+        )
+    }
+
+    /// Withdraws the authorization. Only [`Store::authorize_stage`] with a newer
+    /// epoch ends this.
+    pub fn revoke_stage(
+        &self,
+        repo_cwd: &str,
+        stage_id: &str,
+        auth_epoch: u64,
+        reason: &str,
+        by: &str,
+    ) -> Result<StageDispatchState> {
+        stage_text(reason)?;
+        self.change_stage_hold(repo_cwd, stage_id, auth_epoch, "revoked", Some(reason), by)
+    }
+
+    /// Lifts the fault pause only. Refused while the fault account is full.
+    pub fn resume_stage_fault(
+        &self,
+        repo_cwd: &str,
+        stage_id: &str,
+        auth_epoch: u64,
+        approved_by: &str,
+    ) -> Result<StageDispatchState> {
+        self.change_stage_hold(
+            repo_cwd,
+            stage_id,
+            auth_epoch,
+            "fault_pause",
+            None,
+            approved_by,
+        )
+    }
+
+    /// Lifts the user-decision pause only.
+    pub fn resume_stage_user(
+        &self,
+        repo_cwd: &str,
+        stage_id: &str,
+        auth_epoch: u64,
+        approved_by: &str,
+    ) -> Result<StageDispatchState> {
+        self.change_stage_hold(
+            repo_cwd,
+            stage_id,
+            auth_epoch,
+            "user_pause",
+            None,
+            approved_by,
+        )
+    }
+
+    /// The stage and epoch keep a late message of an earlier one from acting.
+    /// Repeating a hold keeps its first reason.
+    fn change_stage_hold(
+        &self,
+        repo_cwd: &str,
+        stage_id: &str,
+        auth_epoch: u64,
+        column: &'static str,
+        value: Option<&str>,
+        by: &str,
+    ) -> Result<StageDispatchState> {
+        stage_text(by)?;
+        let variants = repo_cwd_variants(repo_cwd);
+        let (stage, by) = (stage_id.to_owned(), by.to_owned());
+        let value = value.map(str::to_owned);
+        self.write(move |db| {
+            let repo = stage_repo(db, &variants)?;
+            let state = load_stage(db, &repo)?.ok_or(Error::NotFound)?;
+            if state.stage_id != stage || state.auth_epoch != auth_epoch {
+                return Err(Error::ConflictError);
+            }
+            let (held, setting) = match column {
+                "endpoint_reached" => (state.endpoint_reached, true),
+                "revoked" => (state.revoked.is_some(), true),
+                "fault_pause" => (state.fault_pause.is_some(), value.is_some()),
+                _ => (state.user_pause.is_some(), value.is_some()),
+            };
+            if held == setting {
+                return Ok(state);
+            }
+            if column == "fault_pause" && !setting && state.fault_limit_reached() {
+                return Err(Error::Refused(format!(
+                    "stage {stage} still has {} of {} infrastructure faults",
+                    state.used.infra_fault, state.limits.infra_fault
+                )));
+            }
+            write_stage_hold(db, &state, column, value.as_deref(), &by)?;
+            load_stage(db, &repo)?.ok_or(Error::NotFound)
+        })
+    }
+
+    /// Moves the charge of a Run that ended without a result to the
+    /// infrastructure account, and pauses its stage when that account is full.
+    /// The Run row keeps its status. Returns `false` for a replay of
+    /// `correction_id`; the same ID with other facts is a conflict.
+    pub fn correct_stage_outcome(
+        &self,
+        correction_id: &str,
+        run_id: &str,
+        attempt_no: u32,
+        new_outcome: &str,
+        reason: &str,
+        corrected_by: &str,
+    ) -> Result<bool> {
+        for text in [correction_id, reason, corrected_by] {
+            stage_text(text)?;
+        }
+        if new_outcome != "infra_fault" {
+            return Err(Error::Invalid(
+                "only infra_fault can be a corrected outcome",
+            ));
+        }
+        let [id, run, reason, by] =
+            [correction_id, run_id, reason, corrected_by].map(str::to_owned);
+        self.write(move |db| {
+            let saved = db
+                .query_row(
+                    "SELECT run_id,attempt_no,reason,corrected_by FROM stage_outcome_corrections
+                     WHERE correction_id=?1",
+                    [&id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, u32>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some(saved) = saved {
+                return if saved == (run, attempt_no, reason, by) {
+                    Ok(false)
+                } else {
+                    Err(Error::ConflictError)
+                };
+            }
+            // A returned reservation has no charge to move, and a Run with a
+            // result did not fail.
+            let released = released_sql(db)?;
+            let (repo, stage, status) = db
+                .query_row(
+                    &format!(
+                        "SELECT r.repo_cwd,s.stage_id,r.status
+                         FROM runs r JOIN stage_runs s ON s.run_id=r.id
+                         WHERE r.id=?1 AND r.current_attempt=?2 AND r.current_attempt>0
+                           AND r.status IN ('failed','interrupted','needs_review')
+                           AND r.result_sha IS NULL AND NOT {released}"
+                    ),
+                    params![run, attempt_no],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or(Error::ConflictError)?;
+            // UNIQUE(run_id) refuses a second correction of the same Run.
+            db.execute(
+                "INSERT INTO stage_outcome_corrections(correction_id,run_id,attempt_no,from_status,
+                    new_outcome,reason,corrected_by,created_at)
+                 VALUES(?1,?2,?3,?4,'infra_fault',?5,?6,?7)",
+                params![id, run, attempt_no, status, reason, by, now(db)?],
+            )?;
+            if let Some(state) = load_stage(db, &repo)? {
+                if state.stage_id == stage
+                    && state.fault_pause.is_none()
+                    && state.fault_limit_reached()
+                {
+                    let detail = format!(
+                        "{} of {} infrastructure faults",
+                        state.used.infra_fault, state.limits.infra_fault
+                    );
+                    write_stage_hold(db, &state, "fault_pause", Some(&detail), &by)?;
+                }
+            }
+            Ok(true)
+        })
+    }
 }
 
 #[cfg(test)]

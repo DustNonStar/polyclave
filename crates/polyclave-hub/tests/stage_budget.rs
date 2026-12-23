@@ -161,6 +161,29 @@ fn planned_task_limits_follow_d19() {
 }
 
 #[test]
+fn persisted_stage_limits_match_the_d19_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = polyclave_store::Store::open(dir.path().join("db.sqlite")).unwrap();
+    for (epoch, planned) in [0, 1, 3, 14, 20, u32::MAX].into_iter().enumerate() {
+        let repo = format!("/project-{epoch}");
+        store.project_hub(&repo, "Hub").unwrap();
+        let saved = store
+            .authorize_stage(&repo, STAGE, EPOCH, planned, &[], None, "user")
+            .unwrap()
+            .limits;
+        let limits = BudgetLimits::for_planned_tasks(planned);
+        assert_eq!(
+            (saved.worker, saved.review, saved.cleanup),
+            (limits.worker, limits.task_review, limits.cleanup_run)
+        );
+        assert_eq!(
+            (saved.infra_fault, saved.overall),
+            (limits.infra_fault, limits.overall)
+        );
+    }
+}
+
+#[test]
 fn every_run_bucket_stops_at_its_own_limit_without_borrowing() {
     for (bucket, limit) in [
         (Worker, 4),
@@ -170,6 +193,7 @@ fn every_run_bucket_stops_at_its_own_limit_without_borrowing() {
         (CleanupRun, 3),
     ] {
         let mut guard = guard();
+        let stage_review = matches!(bucket, StageReviewFull | StageReviewIncremental);
         assert_eq!(
             guard.open_cleanup_ticket("C1", approval("cleanup")),
             Ok(Admitted)
@@ -188,15 +212,189 @@ fn every_run_bucket_stops_at_its_own_limit_without_borrowing() {
             StageReviewIncremental,
             CleanupRun,
         ] {
-            assert_eq!(used(&guard, other), if other == bucket { limit } else { 0 });
-            if other != bucket {
-                assert_eq!(
-                    guard.admit_dispatch(request(&format!("{other:?}"), other)),
-                    Ok(Admitted)
-                );
+            // Stage reviews are charged to the review account as well.
+            let charged = other == bucket || (other == TaskReview && stage_review);
+            assert_eq!(used(&guard, other), if charged { limit } else { 0 });
+        }
+        for other in [
+            Worker,
+            TaskReview,
+            StageReviewFull,
+            StageReviewIncremental,
+            CleanupRun,
+        ] {
+            if other == bucket {
+                continue;
+            }
+            let next = request(&format!("{other:?}"), other);
+            let review = !matches!(other, Worker | CleanupRun);
+            if review && used(&guard, TaskReview) == 2 {
+                refused(&mut guard, exhausted(TaskReview, 2), |g| {
+                    g.admit_dispatch(next)
+                });
+            } else {
+                assert_eq!(guard.admit_dispatch(next), Ok(Admitted));
             }
         }
     }
+}
+
+#[test]
+fn stage_reviews_spend_the_review_account_and_keep_their_own_caps() {
+    // Room for all: only the sub-caps stop the stage reviews.
+    let mut guard = guard_with(BudgetLimits::for_planned_tasks(5));
+    for (id, bucket) in [
+        ("full", StageReviewFull),
+        ("inc1", StageReviewIncremental),
+        ("inc2", StageReviewIncremental),
+    ] {
+        run(&mut guard, id, bucket, RunOutcome::Succeeded);
+    }
+    assert_eq!(used(&guard, TaskReview), 3);
+    assert_eq!(guard.ledger().used(LimitTarget::Overall), 3);
+    refused(&mut guard, exhausted(StageReviewFull, 1), |g| {
+        g.admit_dispatch(request("full2", StageReviewFull))
+    });
+    refused(&mut guard, exhausted(StageReviewIncremental, 2), |g| {
+        g.admit_dispatch(request("inc3", StageReviewIncremental))
+    });
+    // N reviews in total, not N + 3.
+    run(&mut guard, "t1", TaskReview, RunOutcome::Succeeded);
+    run(&mut guard, "t2", TaskReview, RunOutcome::Succeeded);
+    refused(&mut guard, exhausted(TaskReview, 5), |g| {
+        g.admit_dispatch(request("t3", TaskReview))
+    });
+
+    // Job reviews that used the account leave nothing for a stage review.
+    let mut guard = guard_with(BudgetLimits::for_planned_tasks(1));
+    run(&mut guard, "t1", TaskReview, RunOutcome::Succeeded);
+    refused(&mut guard, exhausted(TaskReview, 1), |g| {
+        g.admit_dispatch(request("full", StageReviewFull))
+    });
+}
+
+#[test]
+fn a_correction_moves_the_charge_once_and_keeps_the_record() {
+    let mut guard = guard();
+    run(&mut guard, "w1", Worker, RunOutcome::Failed);
+    assert_eq!((used(&guard, Worker), used(&guard, InfraFault)), (1, 0));
+    let fix = |g: &mut DispatchGuard, id: &str, reason: &str| {
+        g.correct_outcome(id, "w1", 1, RunOutcome::InfraFault, reason, "hub")
+    };
+    for (id, reason, blank) in [
+        (" ", "proof", E::Blank("correction_id")),
+        ("c1", "", E::Blank("reason")),
+    ] {
+        refused(&mut guard, blank, |g| fix(g, id, reason));
+    }
+    refused(&mut guard, E::Blank("corrected_by"), |g| {
+        g.correct_outcome("c1", "w1", 1, RunOutcome::InfraFault, "proof", "")
+    });
+    assert_eq!(fix(&mut guard, "c1", "vendor status page"), Ok(Admitted));
+    assert_eq!((used(&guard, Worker), used(&guard, InfraFault)), (0, 1));
+    assert_eq!(guard.ledger().used(LimitTarget::Overall), 1);
+    assert_eq!(guard.ledger().consecutive_failures(), 1);
+    assert_eq!(guard.pause_state(), PauseState::Running);
+
+    let mut guard = reload(&guard);
+    let entry = guard.ledger().dispatch("w1", 1).unwrap();
+    let audit = entry.correction.as_ref().unwrap();
+    assert_eq!(
+        (audit.from, audit.to),
+        (RunOutcome::Failed, RunOutcome::InfraFault)
+    );
+    assert_eq!(
+        (audit.reason.as_str(), audit.corrected_by.as_str()),
+        ("vendor status page", "hub")
+    );
+    let DispatchState::Settled { usage: original } = &entry.state else {
+        panic!("expected a settled dispatch");
+    };
+    assert_eq!(original.outcome, RunOutcome::Failed);
+
+    // A replay changes nothing. Neither does a redelivery of the first report.
+    let before = guard.clone();
+    assert_eq!(fix(&mut guard, "c1", "vendor status page"), Ok(Replayed));
+    assert_eq!(
+        guard.record_outcome(usage(&request("w1", Worker), RunOutcome::Failed)),
+        Ok(Replayed)
+    );
+    assert_eq!(guard, before);
+    refused(&mut guard, E::ConflictingReplay { id: "c1".into() }, |g| {
+        fix(g, "c1", "another reason")
+    });
+    let twice = E::InvalidCorrection {
+        from: Some(RunOutcome::InfraFault),
+        to: RunOutcome::InfraFault,
+    };
+    refused(&mut guard, twice, |g| fix(g, "c2", "again"));
+}
+
+#[test]
+fn only_a_settled_failure_can_become_an_infrastructure_fault() {
+    let mut guard = guard();
+    run(&mut guard, "ok", Worker, RunOutcome::Succeeded);
+    run(&mut guard, "bad", Worker, RunOutcome::Failed);
+    assert_eq!(guard.admit_dispatch(request("open", Worker)), Ok(Admitted));
+    let infra = RunOutcome::InfraFault;
+    for (id, from, to) in [
+        ("ok", Some(RunOutcome::Succeeded), infra),
+        ("open", None, infra),
+        ("bad", Some(RunOutcome::Failed), RunOutcome::Succeeded),
+        ("bad", Some(RunOutcome::Failed), RunOutcome::Cancelled),
+    ] {
+        refused(&mut guard, E::InvalidCorrection { from, to }, |g| {
+            g.correct_outcome("c", id, 1, to, "proof", "hub")
+        });
+    }
+    let unknown = E::UnknownDispatch {
+        run_id: "bad".into(),
+        attempt_no: 2,
+    };
+    refused(&mut guard, unknown, |g| {
+        g.correct_outcome("c", "bad", 2, infra, "proof", "hub")
+    });
+}
+
+#[test]
+fn a_correction_that_fills_the_fault_account_pauses_the_stage() {
+    let mut guard = guard();
+    run(&mut guard, "w1", Worker, RunOutcome::Failed);
+    run(&mut guard, "ok", Worker, RunOutcome::Succeeded);
+    run(&mut guard, "w2", Worker, RunOutcome::Failed);
+    for (id, state) in [
+        ("w1", PauseState::Running),
+        ("w2", PauseState::PausedForFault),
+    ] {
+        assert_eq!(
+            guard.correct_outcome(id, id, 1, RunOutcome::InfraFault, "outage", "hub"),
+            Ok(Admitted)
+        );
+        assert_eq!(guard.pause_state(), state);
+    }
+    let mut guard = reload(&guard);
+    assert_eq!(
+        guard.pause_reason(),
+        Some(PauseReason::InfraFaultLimit { used: 2, limit: 2 })
+    );
+    refused(&mut guard, E::Paused(PauseState::PausedForFault), |g| {
+        g.admit_dispatch(request("w3", Worker))
+    });
+    // A replay after the resume must not pause the stage again.
+    let infra = LimitTarget::Bucket(InfraFault);
+    assert_eq!(
+        guard.resume(
+            PauseState::PausedForFault,
+            approval("a"),
+            Some(raise(infra, 3))
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        guard.correct_outcome("w2", "w2", 1, RunOutcome::InfraFault, "outage", "hub"),
+        Ok(Replayed)
+    );
+    assert_eq!(guard.pause_state(), PauseState::Running);
 }
 
 #[test]
@@ -527,7 +725,10 @@ fn consecutive_failures_pause_and_resume_restarts_the_count() {
 
 #[test]
 fn raising_a_limit_alone_is_audited_and_opens_only_that_account() {
-    let mut guard = guard();
+    let mut guard = guard_with(BudgetLimits {
+        task_review: 3,
+        ..limits()
+    });
     for (id, bucket) in [
         ("full", StageReviewFull),
         ("t1", TaskReview),
@@ -539,9 +740,14 @@ fn raising_a_limit_alone_is_audited_and_opens_only_that_account() {
     assert_eq!(guard.raise_limit(approval("a"), raise(target, 2)), Ok(()));
     assert_eq!(guard.ledger().adjustments().len(), 1);
     assert_eq!(guard.ledger().remaining(target), 1);
-    refused(&mut guard, exhausted(TaskReview, 2), |g| {
-        g.admit_dispatch(request("t3", TaskReview))
-    });
+    // The raised sub-cap brings no review Runs of its own.
+    for (id, bucket) in [("t3", TaskReview), ("full2", StageReviewFull)] {
+        refused(&mut guard, exhausted(TaskReview, 3), |g| {
+            g.admit_dispatch(request(id, bucket))
+        });
+    }
+    let account = LimitTarget::Bucket(TaskReview);
+    assert_eq!(guard.raise_limit(approval("b"), raise(account, 4)), Ok(()));
     run(&mut guard, "full2", StageReviewFull, RunOutcome::Succeeded);
 }
 
