@@ -134,7 +134,7 @@ stateDiagram-v2
    | 客户端 | 已知入口（2026-12-22，按官方文档与现有适配器代码核对，未实测唤醒） | 待验证 |
    |---|---|---|
    | Gemini App | 无受支持入站接口 | 官方开放接口后再评估 |
-   | Claude Code | `--resume` 续接会话。命令行另有 [Channels](https://code.claude.com/docs/en/channels) 研究预览，可向已打开的会话推送事件，自建通道需开发参数，无送达回执 | 桌面版是否支持 |
+   | Claude Code | **首选：会话在后台运行等待命令，命令结束即开始新一轮**（2026-12-22 桌面版多次实测，官方文档未写明这一行为，保留人工检查兜底）。`--resume` 不用于仍打开的会话，官方提示两个进程会写同一份记录并可能丢消息。命令行另有 [Channels](https://code.claude.com/docs/en/channels) 研究预览，可向已打开的会话推送事件，自建通道需开发参数，无送达回执 | Channels 桌面版是否支持 |
    | Codex | `exec resume` 续接会话，另有 [app-server](https://learn.chatgpt.com/docs/app-server) | 能否与桌面版共用同一会话 |
    | agy、dsh | ACP 续接会话 | 能否推送到已打开的会话 |
 

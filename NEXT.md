@@ -1,8 +1,6 @@
-# Active · Stage 0 trusted baseline · 2026-12-22
+# Active · Stage 1 single-repository delivery · 2026-12-23 UTC
 
-The user ended the design review and resumed development on 2026-12-22. **Only stage 0 is authorized.** Follow the [stage 0 work list](docs/superpowers/plans/2026-12-22-stage0-trusted-baseline.md) and the [roadmap](docs/superpowers/plans/v5/58-roadmap.md). When stage 0 is finished, report and stop. Stage 1 needs the user's confirmation.
-
-**Stage 0 is finished (2026-12-23 UTC).** See the [report](docs/handoff/stage0-report-2026-12-22.md). No job is active. Wait for the user.
+The user accepted the [stage 0 report](docs/handoff/stage0-report-2026-12-22.md) and started stage 1 on 2026-12-22 (local date), beginning with the trial that wakes the external lead. **Only stage 1 is authorized.** Follow the [stage 1 work list](docs/superpowers/plans/2026-12-23-stage1-single-repo-delivery.md) and the [roadmap](docs/superpowers/plans/v5/58-roadmap.md). When stage 1 is finished, report and stop. Stage 2 needs the user's confirmation.
 
 Claude is the planner, development manager and merge reviewer. Record: [HANDOFF.md](HANDOFF.md), [REVIEWER.md](REVIEWER.md). Decisions: [D11](docs/superpowers/specs/v5/11-decisions.md).
 
@@ -14,10 +12,10 @@ Claude is the planner, development manager and merge reviewer. Record: [HANDOFF.
 
 ## Rules in force
 
-- Order: real build cache reclaim, maintenance effect, notification recovery, CI time. Then the rest of the work list. Small jobs that merge on their own.
+- Order: the work list. Small jobs that merge on their own.
 - Code is written by Polyclave Runs. Independent review, exact-head CI on macOS and Windows, privacy scan and merge gates stay unchanged.
-- The lead checks progress every 20 minutes and decides ordinary rework, dispatch, CI reruns and raises of the Run budget (user, 2026-12-22). It records each raise and its reason in HANDOFF.md.
-- Historical caches: list and ownership check only. Deletion needs separate approval from the user.
+- The lead is woken by background waiters and decides ordinary rework, dispatch, CI reruns, small trial Runs and raises of the Run budget (user, 2026-12-22). It records each raise and its reason in HANDOFF.md.
+- Build caches stay until the disk is low, then one cleanup with the approval of the user. Other deletions need a separate approval too.
 - CI and test-time numbers are trial targets, never a reason to remove tests.
 - Do not build on parts that are about to be replaced. Reopen the design only for a major architecture problem.
 - Never use RunPod by any means.

@@ -123,36 +123,22 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
 | Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions, worktree reclaim, disk limit, CI split, Chrome updater. [Stage 0 report](docs/handoff/stage0-report-2026-12-22.md) | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 
-## Current state (2026-12-22)
+## Current state (2026-12-23 UTC)
 
-Development resumed by the user on 2026-12-22, stage 0 only. Claude is planner, development manager and merge reviewer. The [stage 0 work list](docs/superpowers/plans/2026-12-22-stage0-trusted-baseline.md) is active, [NEXT.md](NEXT.md) holds the authorization and models. The design review is closed, decisions in [D11](docs/superpowers/specs/v5/11-decisions.md).
+Stage 0 is finished and accepted. The user started stage 1 on 2026-12-22 (local date), first the trial that wakes the external lead. The [stage 1 work list](docs/superpowers/plans/2026-12-23-stage1-single-repo-delivery.md) is active, [NEXT.md](NEXT.md) holds the authorization and models. Claude is planner, development manager and merge reviewer (control epoch 3).
 
-Baseline before stage 0: `main` code at c0e08461, running daemon on the D36 build. D35 Batch 1, D36, delivery preview (93999ac), trusted privacy gate (f01f223), native candidate push (9232b31), CI evidence (dd3a7aaf) and ticket-bound CI status (c0e08461) are merged and settled. Historical cloud reviews and historical active tickets stay untouched.
-
-Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user approved deleting the 76 listed historical `target/` folders. Each was rechecked for identity, run state, Cargo tag, contents, links, tracked and open files, then deleted. Listed 197.9 GiB, measured free space rose from 162.0 to 355.9 GiB. All 76 worktrees remain. The unlisted folder of a running Run was not touched.
-
-| Stage 0 budget | Started | Trial limit |
+| Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 24 | 24 |
-| Review | 19 | 19 |
-| Infrastructure faults | 0 | 3 |
-| All | 43 | 43 |
+| Worker | 1 | 20 |
+| Review | 0 | 15 |
+| Infrastructure faults | 0 | 4 |
+| All | 1 | 36 |
 
-- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery`, D `s0-ci-speed`, E `s0-remove-weekly-suggestions`, F `s0-worktree-reclaim`, G `s0-disk-limit`, H `s0-ci-split` and I `s0-ci-chrome-updater`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
-- Budget raised from 18, 12 and 30 to 20, 16 and 36 (user, 2026-12-22): F needed a rework and a re-review, and one Review Run was wasted. The user lets the lead decide such raises itself from now on.
-- **Stage 0 is complete.** All nine jobs are merged, see the [stage 0 report](docs/handoff/stage0-report-2026-12-22.md). Development waits for the user. Stage 1 has not started.
-- Trial job J `s0-trial`, ticket tde778e28: merged, see below. Its code is not in the running daemon, which stays on 4ff36ab5 until the next rebuild.
-- Budget raised by the lead from 22, 18 and 40 to 24, 19 and 43 (2026-12-23 UTC): one Run was lost to a wrong Ticket path, and job I removes the cause of the slow macOS browser checks, the updater that Chrome starts.
-- r71db8e01 stopped without a commit. The lead had left the test that pins the CI split out of the paths of ticket t2b9fc950. That ticket is cancelled and t47d5f1e0 replaces it.
-- On 2026-12-23 (UTC) the lead deleted 27 build folders after the approval of the user and a check of identity, Cargo tag, Run state, tracked and open files: the `target` of the 18 stage 0 Worker worktrees, 8 old gate targets and the `target` of the old integration checkout. Free space rose from 255 to 408 GiB. All worktrees and checkouts remain. Not deleted: the `target` of this checkout, the daemon runs from it, and about 770 older worktrees, which need a list and a separate approval.
-- Budget raised by the lead from 20, 16 and 36 to 22, 18 and 40 (2026-12-22): G needed two reworks, and the user approved one more small job H that splits the slowest CI job.
-- The lead now waits for Runs, reviews and CI with background waiters instead of the 20-minute check, which stays as a fallback (user, 2026-12-22). Measured before: 12 finished Worker Runs waited about 12 minutes on average for the next step.
-- On 2026-12-23 (UTC), after the approval of the user, five more build folders went the same way, three old `target-b1` and the `target` of the two job H Runs. The user wants no more cache cleanups until the disk gets full, then all at once.
-- The daemon was rebuilt from the stage 0 code (4ff36ab5), signed and restarted on 2026-12-23 01:26 UTC after the approval of the user, with the page built again. No Run was active. Runs, Tickets and all 783 worktrees are unchanged. The three maintenance jobs ran without a failure, the worktree job only counted. Ledger, program and page from before are under `backups/20261223-stage0` in the state folder. The launchd job is temporary as before, a reboot ends it. The first real vendor Runs on this build are ree9a4450 and r7b38b8b6, see job J.
-- t771ac49e and tedcc7a1f stay open although their work is merged. New tests had to move out of files at the 400 KB limit of the privacy scan, so the Worker patches no longer match and both the merge evidence route and a plain close refuse. Nothing was forced. This goes into the stage 0 report.
-- Known UI gap, older than stage 0: the devices, mesh, notification, suggestion and skill lists in an open settings window do not redraw after an action. Close and reopen the window to see the result.
-- r475938f8 is a wasted Review Run. The lead dispatched it before the local lead branch had moved to the commit under review.
-- r13596b78 and rd5f23c2e were cancelled by the lead after about two minutes, because they ran at effort high instead of the user's medium. They count as Worker Runs and left no work.
+- The running daemon is the stage 0 build 4ff36ab5, restarted on 2026-12-23 01:26 UTC. baff1233 is in `main` only. The launchd job is temporary, a reboot ends it.
+- To check from 2026-12-23 01:29 UTC plus 24 hours: the sweep removes the build folder of ree9a4450 (1.1 GiB) and records the bytes.
+- Tickets t771ac49e and tedcc7a1f stay open although their work is merged, see the stage 0 archive.
+- Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+- The state at the end of stage 0 with all budget and cleanup notes is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
 
 ## Recent jobs
 
