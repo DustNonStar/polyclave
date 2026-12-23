@@ -1,5 +1,6 @@
 use super::*;
 use crate::worktree::prepare_attempt_build;
+use polyclave_store::maintenance::{MaintenanceJob, MaintenanceResult, BUILD_CACHE_SWEEP};
 use std::{
     fs,
     time::{Duration, SystemTime},
@@ -458,12 +459,16 @@ impl Fixture {
         path
     }
 
-    /// The counts the ledger gets from one production pass.
-    fn ledger(&self) -> (u64, u64, Option<String>, bool) {
+    fn production_pass(&self) -> MaintenanceResult {
         fs::create_dir_all(self.state.join("worktrees")).unwrap();
         let runner =
             crate::runner::TurnRunner::for_sweep_test(self.runs.clone(), self.state.clone());
-        let result = runner.sweep_build_caches().unwrap();
+        runner.sweep_build_caches().unwrap()
+    }
+
+    /// The counts the ledger gets from one production pass.
+    fn ledger(&self) -> (u64, u64, Option<String>, bool) {
+        let result = self.production_pass();
         (result.eligible, result.done, result.reason, result.partial)
     }
 }
@@ -568,4 +573,78 @@ fn a_busy_scheduling_gate_makes_the_pass_partial() {
     let builds = f.runs.with_project_delete(|| Ok(f.ledger())).unwrap();
     assert!(builds.3, "{builds:?}");
     assert!(!f.ledger().3);
+}
+
+impl Fixture {
+    /// One production pass while the scheduling gate is held, recorded in the
+    /// maintenance ledger as the daemon does.
+    fn recorded_busy_pass(&self) -> (MaintenanceResult, MaintenanceJob) {
+        self.store
+            .start_maintenance(BUILD_CACHE_SWEEP, "bytes", 0, 1)
+            .unwrap();
+        let result = self
+            .runs
+            .with_project_delete(|| Ok(self.production_pass()))
+            .unwrap();
+        self.store
+            .finish_maintenance(BUILD_CACHE_SWEEP, 1, 2, Some(result.clone()))
+            .unwrap();
+        let job = self.store.maintenance_job(BUILD_CACHE_SWEEP).unwrap();
+        (result, job.unwrap())
+    }
+}
+
+#[test]
+fn a_busy_item_does_not_hide_a_failed_removal() {
+    let f = fixture();
+    f.built("r1");
+    // An earlier pass claimed r1, and its quarantine cannot be removed since.
+    f.runs
+        .sweep_attempt_builds(SystemTime::now(), "boot", None, || {
+            let quarantine = f.registry(".reclaim").remove(0);
+            fs::rename(&quarantine, f.state.join("original")).unwrap();
+            fs::write(&quarantine, "not the claimed directory").unwrap();
+        })
+        .unwrap();
+    // The held gate stops both passes from looking at these two.
+    f.built("r2");
+    f.finished_worktree("r3");
+
+    for pass in 1..=2 {
+        let (result, job) = f.recorded_busy_pass();
+        assert_eq!(
+            result,
+            MaintenanceResult {
+                eligible: 1,
+                done: 0,
+                effect: 0,
+                reason: Some("busy=1,removal_failed=1".into()),
+                partial: false,
+            }
+        );
+        assert_eq!(job.ineffective, pass);
+        assert_eq!(job.notice(), (pass == 2).then_some("ineffective"));
+    }
+    assert!(f.root("r2").join("target/artifact").exists());
+}
+
+#[test]
+fn a_pass_with_only_busy_items_is_partial_and_not_counted() {
+    let f = fixture();
+    f.built("r1");
+    f.finished_worktree("r2");
+    for _ in 0..2 {
+        let (result, job) = f.recorded_busy_pass();
+        assert_eq!(
+            result,
+            MaintenanceResult {
+                eligible: 0,
+                done: 0,
+                effect: 0,
+                reason: Some("busy=1".into()),
+                partial: true,
+            }
+        );
+        assert_eq!((job.ineffective, job.notice()), (0, None));
+    }
 }

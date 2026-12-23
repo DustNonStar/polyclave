@@ -206,7 +206,7 @@ impl TurnRunner {
                 if bytes > 0 || build_dirs.bytes > 0 {
                     self.runs.request_disk_measurement();
                 }
-                let partial = tally.busy || build_dirs.kept.contains_key("busy");
+                let busy = tally.busy || build_dirs.kept.contains_key("busy");
                 let mut kept = build_dirs.kept;
                 if tally.retained > 0 {
                     kept.insert("cache_retained", tally.retained);
@@ -216,13 +216,15 @@ impl TurnRunner {
                 }
                 let worktrees = worktrees - tally.empty;
                 let kept: Vec<_> = kept.iter().map(|(why, n)| format!("{why}={n}")).collect();
+                let eligible = worktrees + tally.retained + build_dirs.eligible - build_dirs.gone;
+                let done = worktrees + build_dirs.removed - build_dirs.gone;
                 Some(MaintenanceResult {
-                    eligible: (worktrees + tally.retained + build_dirs.eligible - build_dirs.gone)
-                        as u64,
-                    done: (worktrees + build_dirs.removed - build_dirs.gone) as u64,
+                    eligible: eligible as u64,
+                    done: done as u64,
                     effect: bytes.saturating_add(build_dirs.bytes),
                     reason: (!kept.is_empty()).then(|| kept.join(",")),
-                    partial,
+                    // `BuildDirSweep::only_interrupted` over both passes.
+                    partial: busy && done == eligible,
                 })
             }
             (worktrees, build_dirs) => {
