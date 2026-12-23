@@ -1,3 +1,5 @@
+pub mod stage_budget;
+
 use polyclave_store::Store;
 use serde_json::{json, Value};
 use std::{
