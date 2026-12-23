@@ -19,6 +19,8 @@ use std::pin::Pin;
 use std::time::Duration;
 use tokio::time::Instant;
 
+pub mod manager_acceptance;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NotificationMetadata {
     pub topic: String,
