@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Component, Path};
 
+pub mod workflows;
+
 #[derive(Clone)]
 pub struct Triage {
     store: Store,
