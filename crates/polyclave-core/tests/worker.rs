@@ -224,6 +224,7 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
         request,
         server,
         events,
+        mcp_url: format!("http://{addr}/mcp"),
     };
 
     let msg = f
@@ -423,6 +424,7 @@ struct Fixture {
     request: RunRequest,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
     events: Arc<Mutex<Vec<AgentEvent>>>,
+    mcp_url: String,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -465,6 +467,7 @@ async fn fixture() -> Fixture {
         request,
         server,
         events,
+        mcp_url: format!("http://{addr}/mcp"),
     }
 }
 
@@ -5116,4 +5119,397 @@ sleep 30 >/dev/null 2>&1 &
         .unwrap();
     assert_eq!(finished(job).await.current_attempt, 1);
     assert_eq!(released(pending.id), 0);
+}
+
+/// An offline Codex stand-in behind the launcher shape of the real CLI: a
+/// `/bin/sh` wrapper that `exec`s a differently named binary. Launch N plays
+/// the Nth script, and the last one repeats.
+#[cfg(unix)]
+struct ScriptedCodex {
+    f: Fixture,
+    run_id: String,
+    launches: std::path::PathBuf,
+    sessions: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(unix)]
+impl ScriptedCodex {
+    /// Each script may set `stderr`, `stdout` (frames, written after stderr),
+    /// `submit`, `exit` and `hang` (run until the host stops the process).
+    /// `{TOKEN}` stands for the turn credential.
+    async fn new(scripts: serde_json::Value) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut f = fixture().await;
+        let root = polyclave_os::canonical_real_path(f._temp.path()).unwrap();
+        let launches = root.join("launches.jsonl");
+        let scripts_file = root.join("scripts.json");
+        std::fs::write(&scripts_file, scripts.to_string()).unwrap();
+        let vendor = root.join("fixture-vendor-bin");
+        std::fs::write(
+            &vendor,
+            r#"#!/usr/bin/env python3
+import json, os, signal, sys, urllib.request
+
+log, scripts = sys.argv[1:3]
+argv = sys.argv[3:]
+token = os.environ["POLYCLAVE_MCP_TOKEN"]
+prompt = sys.stdin.read()
+with open(log, "a+", encoding="utf-8") as fh:
+    fh.seek(0)
+    launch = len(fh.readlines())
+    fh.write(json.dumps({"argv": argv, "prompt": prompt}) + "\n")
+with open(scripts, encoding="utf-8") as fh:
+    turns = json.load(fh)
+turn = turns[min(launch, len(turns) - 1)]
+
+sys.stderr.write(turn.get("stderr", "").replace("{TOKEN}", token))
+sys.stderr.flush()
+for frame in turn.get("stdout", []):
+    print(json.dumps(frame).replace("{TOKEN}", token), flush=True)
+if turn.get("hang"):
+    signal.pause()
+if turn.get("submit"):
+    line = lambda key: next(l[len(key):] for l in prompt.splitlines() if l.startswith(key))
+    key = "mcp_servers.host.url="
+    url = json.loads(next(a[len(key):] for a in argv if a.startswith(key)))
+    request = urllib.request.Request(
+        url,
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "submit_result",
+            "arguments": {
+                "run_id": line("Run: "),
+                "branch": line("Attempt branch: "),
+                "complete": True,
+                "report": "VERDICT: APPROVE",
+            },
+        }}).encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        receipt = json.loads(response.read().decode())
+    assert receipt["result"]["isError"] is False, receipt
+sys.exit(turn.get("exit", 0))
+"#,
+        )
+        .unwrap();
+        let wrapper = root.join("codex");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec '{}' '{}' '{}' \"$@\"\n",
+                vendor.display(),
+                launches.display(),
+                scripts_file.display()
+            ),
+        )
+        .unwrap();
+        for path in [&vendor, &wrapper] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let codex_home = root.join("user-codex");
+        std::fs::create_dir(&codex_home).unwrap();
+        std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
+        let events = f.events.clone();
+        let (session, sessions) = std::sync::mpsc::channel();
+        f.runner = TurnRunner::new(
+            f.manager.clone(),
+            &root.join("state"),
+            "worker-suite".into(),
+            RunnerConfig {
+                supervisor: env!("CARGO_BIN_EXE_polyclave-fake-agent").into(),
+                mcp_url: f.mcp_url.clone(),
+                codex: wrapper,
+                claude: "unavailable".into(),
+                worker_isolation: None,
+            },
+            move |_, event| {
+                if matches!(event, AgentEvent::Session { .. }) {
+                    let _ = session.send(());
+                }
+                events.lock().unwrap().push(event);
+            },
+        )
+        .unwrap()
+        .with_codex_user_home(codex_home);
+
+        let store = &f.manager.store;
+        let msg = store.hub_enqueue("hub", "m-infra", "review").unwrap();
+        let ticket = store
+            .hub_ticket(
+                "hub",
+                msg.id,
+                "Infrastructure failure scope",
+                serde_json::json!({
+                    "goal": "review allowed.txt",
+                    "allowed_paths": ["allowed.txt"],
+                    "forbidden_actions": [],
+                    "acceptance_criteria": []
+                }),
+                2,
+            )
+            .unwrap();
+        let mut req = f.request.clone();
+        req.request_id = "infra-review".into();
+        req.vendor = polyclave_proto::Vendor::Codex;
+        req.instructions = "Review only: inspect allowed.txt".into();
+        req.ticket_id = Some(ticket.id);
+        req.review_only = true;
+        let run_id = f.manager.accept(req).unwrap().0.id;
+        Self {
+            f,
+            run_id,
+            launches,
+            sessions,
+        }
+    }
+
+    fn schedule(&self, mode: TurnMode) -> std::thread::JoinHandle<Result<RunDto, Error>> {
+        self.f
+            .runner
+            .schedule(&self.run_id, mode, "review".into())
+            .unwrap()
+    }
+
+    async fn run(&self, mode: TurnMode) -> RunDto {
+        let run = finished(self.schedule(mode)).await;
+        assert_cleanup(&self.f);
+        let text = format!("{:?}", self.f.events.lock().unwrap());
+        assert_no_token_leaks(&self.f.manager, &run.id, &text, run.detail.as_deref());
+        run
+    }
+
+    /// Every launch must have kept the read-only sandbox.
+    fn launches(&self) -> usize {
+        let log = std::fs::read_to_string(&self.launches).unwrap();
+        for line in log.lines() {
+            let launch: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(
+                launch["argv"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&r#"sandbox_mode="read-only""#.into()),
+                "{launch}"
+            );
+        }
+        log.lines().count()
+    }
+
+    /// `(mode, status, end_reason, writer_check)` of every turn, in order.
+    fn turns(&self) -> Vec<[String; 4]> {
+        self.f
+            .manager
+            .store
+            .read(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT mode,status,end_reason,writer_check FROM turns WHERE run_id=?1 ORDER BY id",
+                )?;
+                let rows = stmt
+                    .query_map([&self.run_id], |r| {
+                        Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?])
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    }
+
+    /// One failed turn, no correction, and an interrupted Run that says why.
+    async fn assert_stops_after_one_turn(&self, cause: &str) {
+        let run = self.run(TurnMode::Start).await;
+        assert_eq!(self.launches(), 1, "{run:?}");
+        assert_eq!(run.status, RunStatus::Interrupted, "{run:?}");
+        let detail = run.detail.as_deref().unwrap();
+        assert!(
+            detail.starts_with("worker exited with status 1: ") && detail.contains(cause),
+            "{detail}"
+        );
+        assert_eq!(self.turns(), [["start", "failed", "exit", "excluded"]]);
+        assert_eq!(facts(&self.f, &run.id), (0, 0, 1));
+    }
+
+    /// The first turn and both corrections, then the ordinary failure.
+    async fn assert_uses_both_corrections(&self) {
+        let run = self.run(TurnMode::Start).await;
+        assert_eq!(self.launches(), 3, "{run:?}");
+        assert_eq!(run.status, RunStatus::Failed, "{run:?}");
+        assert!(
+            run.detail
+                .as_deref()
+                .unwrap()
+                .starts_with("no accepted result after 2 corrections"),
+            "{run:?}"
+        );
+        assert_eq!(facts(&self.f, &run.id).0, 2);
+    }
+}
+
+#[cfg(unix)]
+const MODEL_REFRESH_FAILURE: &str =
+    "failed to refresh available models: Connection failed: error sending request";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn infra_codex_stderr_failure_stops_without_correction_and_can_be_retried() {
+    for stderr in [
+        format!("{MODEL_REFRESH_FAILURE}\n"),
+        format!(
+            "2026-12-23T01:02:03.000Z ERROR codex_models_manager::manager: {MODEL_REFRESH_FAILURE} for url (https://example.invalid/models)\n"
+        ),
+        "Error: Connection failed: error sending request for url (https://example.invalid/responses)\n".into(),
+    ] {
+        let codex = ScriptedCodex::new(serde_json::json!([
+            {"stderr": stderr, "exit": 1},
+            {"submit": true},
+        ]))
+        .await;
+        codex
+            .assert_stops_after_one_turn("Connection failed: error sending request")
+            .await;
+
+        // Manual recovery stays open, on a fresh Attempt.
+        let retried = codex.run(TurnMode::Retry).await;
+        assert_eq!(retried.status, RunStatus::Done, "{retried:?}");
+        assert_eq!(retried.current_attempt, 2);
+        assert_eq!(codex.launches(), 2);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn infra_codex_structured_error_and_turn_failed_stop_without_correction() {
+    let cause = "stream disconnected before completion: error sending request for url (https://example.invalid/responses)";
+    for frame in [
+        serde_json::json!({"type": "error", "message": cause}),
+        serde_json::json!({"type": "turn.failed", "error": {"message": cause}}),
+    ] {
+        let codex = ScriptedCodex::new(serde_json::json!([{
+            "stdout": [
+                {"type": "thread.started", "thread_id": "infra-thread"},
+                {"type": "turn.started"},
+                frame,
+            ],
+            "stderr": "Reading prompt from stdin...\n",
+            "exit": 1,
+        }]))
+        .await;
+        codex.assert_stops_after_one_turn(cause).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn infra_warning_before_a_valid_delivery_stays_done() {
+    let codex = ScriptedCodex::new(serde_json::json!([{
+        "stdout": [
+            {"type": "error", "message": format!("Reconnecting... 1/5 ({MODEL_REFRESH_FAILURE})")},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "reviewed"}},
+            {"type": "turn.completed"},
+        ],
+        "stderr": format!("{MODEL_REFRESH_FAILURE}\n"),
+        "submit": true,
+    }]))
+    .await;
+    let run = codex.run(TurnMode::Start).await;
+    assert_eq!(run.status, RunStatus::Done, "{run:?}");
+    assert_eq!(run.detail, None);
+    assert_eq!(codex.launches(), 1);
+    assert_eq!(facts(&codex.f, &run.id), (0, 1, 0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn infra_words_without_a_vendor_diagnostic_still_get_two_corrections() {
+    for script in [
+        // Nothing at all.
+        serde_json::json!({}),
+        // A clean exit without a receipt, after a recovered network warning.
+        serde_json::json!({
+            "stdout": [{"type": "turn.completed"}],
+            "stderr": format!("{MODEL_REFRESH_FAILURE}\n"),
+        }),
+        // The model quotes the diagnostic, then the process fails.
+        serde_json::json!({
+            "stdout": [{"type": "item.completed", "item": {"type": "agent_message", "text": MODEL_REFRESH_FAILURE}}],
+            "exit": 1,
+        }),
+        // Vague words on stderr.
+        serde_json::json!({"stderr": "warning: connection failed\n", "exit": 1}),
+        // The CLI names another cause.
+        serde_json::json!({
+            "stdout": [{"type": "turn.failed", "error": {"message": "invalid request"}}],
+            "stderr": format!("{MODEL_REFRESH_FAILURE}\n"),
+            "exit": 1,
+        }),
+    ] {
+        ScriptedCodex::new(serde_json::json!([script]))
+            .await
+            .assert_uses_both_corrections()
+            .await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn infra_failure_in_the_last_correction_is_interrupted_not_failed() {
+    let codex = ScriptedCodex::new(serde_json::json!([
+        {},
+        {},
+        {"stderr": format!("{MODEL_REFRESH_FAILURE}\n"), "exit": 1},
+    ]))
+    .await;
+    let run = codex.run(TurnMode::Start).await;
+    assert_eq!(codex.launches(), 3);
+    assert_eq!(run.status, RunStatus::Interrupted, "{run:?}");
+    assert_eq!(facts(&codex.f, &run.id).0, 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn infra_failure_detail_hides_the_turn_credential() {
+    let codex = ScriptedCodex::new(serde_json::json!([{
+        "stderr": format!("Error: {MODEL_REFRESH_FAILURE} for url (https://example.invalid/?key={{TOKEN}}) Bearer {{TOKEN}}\n"),
+        "exit": 1,
+    }]))
+    .await;
+    // `run` also checks the ledger, the events and the detail for the token.
+    codex.assert_stops_after_one_turn("?key=[redacted]").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn infra_diagnostic_does_not_change_a_cancelled_turn() {
+    let codex = ScriptedCodex::new(serde_json::json!([{
+        "stdout": [
+            {"type": "error", "message": MODEL_REFRESH_FAILURE},
+            {"type": "thread.started", "thread_id": "infra-thread"},
+        ],
+        "stderr": format!("{MODEL_REFRESH_FAILURE}\n"),
+        "hang": true,
+    }]))
+    .await;
+    let job = codex.schedule(TurnMode::Start);
+    // The session frame follows both diagnostics; the CLI then hangs.
+    codex
+        .sessions
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    codex.f.runner.cancel(&codex.run_id).unwrap();
+    let run = finished(job).await;
+    let (status, writer) = if polyclave_os::hard_stop_excludes_writers() {
+        (RunStatus::Interrupted, "excluded")
+    } else {
+        (RunStatus::NeedsReview, "possible")
+    };
+    assert_eq!(run.status, status, "{run:?}");
+    assert!(
+        !run.detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("Connection failed"),
+        "{run:?}"
+    );
+    assert_eq!(codex.turns(), [["start", "cancelled", "cancel", writer]]);
+    assert_eq!(codex.launches(), 1);
+    assert_cleanup(&codex.f);
 }

@@ -1,3 +1,4 @@
+use crate::classify::CodexTurnEvidence;
 use crate::runs::{
     change, load_attempt, load_run, reservation, BuildDirSweep, CacheTally, Result, RunManager,
     RunWork,
@@ -734,8 +735,10 @@ impl TurnRunner {
                 if end == EndReason::Exit && writer != WriterCheck::Possible && allow_correction {
                     self.revoke(turn)?;
                     let verdict = self.runs.verdict(&work, writer, Some(turn))?;
-                    let retryable =
-                        verdict.detail.as_deref() == Some(crate::classify::RETRYABLE_DETAIL);
+                    // Asking the model again cannot repair the network. Such a
+                    // turn settles as interrupted and waits for a manual retry.
+                    let retryable = !outcome.infrastructure
+                        && verdict.detail.as_deref() == Some(crate::classify::RETRYABLE_DETAIL);
                     if retryable
                         && work.attempt.corrections < 2
                         && !cancel.load(Ordering::Acquire)
@@ -762,15 +765,8 @@ impl TurnRunner {
                         return Ok(None);
                     }
                 }
-                self.finish(
-                    turn,
-                    Some(&work),
-                    end,
-                    writer,
-                    outcome.code,
-                    outcome.detail.as_deref(),
-                )
-                .map(Some)
+                self.finish(turn, Some(&work), end, writer, &outcome)
+                    .map(Some)
             })();
             match step {
                 Ok(Some(run)) => return Ok(run),
@@ -1013,6 +1009,8 @@ impl TurnRunner {
         // stdout, not stderr; keep the last one so a failed turn is diagnosable.
         let reported_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let reader_error = reported_error.clone();
+        let codex_turn = Arc::new(Mutex::new(CodexTurnEvidence::default()));
+        let reader_codex_turn = codex_turn.clone();
         let reported_denied_tools: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let reader_denied = reported_denied_tools.clone();
         let reader_thread = if let Some(mut stdout) = stdout {
@@ -1047,7 +1045,18 @@ impl TurnRunner {
                     if stdout_secrets.iter().any(|s| text.contains(s)) {
                         continue;
                     }
-                    if let Some(message) = reported_worker_error(&text) {
+                    let reported = reported_worker_error(&text);
+                    if vendor == Vendor::Codex {
+                        if let Ok(frame) = serde_json::from_str(&text) {
+                            let message = reported
+                                .as_deref()
+                                .map(|message| diagnostic(message, &stdout_secrets));
+                            if let Ok(mut turn) = reader_codex_turn.lock() {
+                                turn.observe(&frame, message.as_deref());
+                            }
+                        }
+                    }
+                    if let Some(message) = reported {
                         if let Ok(mut slot) = reader_error.lock() {
                             *slot = redact_stderr_tail(&message, &stdout_secrets);
                         }
@@ -1115,7 +1124,7 @@ impl TurnRunner {
         };
         let stderr_thread = stderr.map(|stderr| {
             std::thread::spawn(move || {
-                read_stderr_tail_with_activity(stderr, &secrets, || {
+                read_stderr_with_activity(stderr, &secrets, || {
                     stderr_output_seq.fetch_add(1, Ordering::Release);
                 })
             })
@@ -1199,10 +1208,22 @@ impl TurnRunner {
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                         }
                     }
+                    let mut infrastructure = false;
                     let detail = if code != 0 {
-                        stderr_thread
+                        let stderr = stderr_thread
                             .and_then(|handle| handle.join().ok())
-                            .flatten()
+                            .unwrap_or_default();
+                        let cause = if vendor == Vendor::Codex {
+                            codex_turn.lock().ok().and_then(|turn| {
+                                turn.infrastructure_error(&stderr)
+                                    .and_then(format_diagnostic)
+                            })
+                        } else {
+                            None
+                        };
+                        infrastructure = cause.is_some();
+                        cause
+                            .or_else(|| format_diagnostic(&stderr))
                             .or_else(|| reported_error.lock().ok().and_then(|slot| slot.clone()))
                             .map(|tail| format!("worker exited with status {code}: {tail}"))
                     } else {
@@ -1218,6 +1239,7 @@ impl TurnRunner {
                         unconfirmed: false,
                         cancelled: false,
                         detail,
+                        infrastructure,
                         denied_tools,
                     };
                 }
@@ -1383,16 +1405,23 @@ impl TurnRunner {
         }
     }
 
-    pub(crate) fn finish(
+    fn finish(
         &self,
         turn: i64,
         work: Option<&RunWork>,
         end: EndReason,
         writer: WriterCheck,
-        exit: Option<i32>,
-        error_detail: Option<&str>,
+        outcome: &Exit,
     ) -> Result<RunDto> {
-        let run = self.settle(turn, work, end, writer, exit, error_detail)?;
+        let run = self.settle_turn(
+            turn,
+            work,
+            end,
+            writer,
+            outcome.code,
+            outcome.detail.as_deref(),
+            outcome.infrastructure,
+        )?;
         self.remove_turn_files(turn)?;
         if let (Some(work), Some(run)) = (work, &run) {
             if let Some(sha) = run.result_sha.as_deref() {
@@ -1417,6 +1446,22 @@ impl TurnRunner {
         exit: Option<i32>,
         error_detail: Option<&str>,
     ) -> Result<Option<RunDto>> {
+        self.settle_turn(turn, work, end, writer, exit, error_detail, false)
+    }
+
+    /// `infrastructure` marks an exit that the vendor's transport caused. It is
+    /// never settled as a missing result after the last correction.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_turn(
+        &self,
+        turn: i64,
+        work: Option<&RunWork>,
+        end: EndReason,
+        writer: WriterCheck,
+        exit: Option<i32>,
+        error_detail: Option<&str>,
+        infrastructure: bool,
+    ) -> Result<Option<RunDto>> {
         // Revoke the token before importing Git state, so an in-flight MCP
         // verification cannot create a late receipt after this snapshot.
         self.revoke(turn)?;
@@ -1425,6 +1470,7 @@ impl TurnRunner {
             .transpose()?;
         if let (Some(w), Some(v)) = (work, &mut verdict) {
             if end == EndReason::Exit
+                && !infrastructure
                 && w.attempt.corrections >= 2
                 && v.detail.as_deref() == Some(crate::classify::RETRYABLE_DETAIL)
                 && self
@@ -1519,6 +1565,8 @@ struct Exit {
     unconfirmed: bool,
     cancelled: bool,
     detail: Option<String>,
+    // The vendor CLI itself reported a transport failure as the cause.
+    infrastructure: bool,
     denied_tools: Vec<String>,
 }
 impl Exit {
@@ -1558,6 +1606,7 @@ impl Exit {
             unconfirmed: false,
             cancelled: true,
             detail: None,
+            infrastructure: false,
             denied_tools: Vec::new(),
         }
     }
@@ -1567,6 +1616,7 @@ impl Exit {
             unconfirmed: false,
             cancelled: false,
             detail: Some(detail.into()),
+            infrastructure: false,
             denied_tools: Vec::new(),
         }
     }
@@ -1649,14 +1699,15 @@ pub(crate) fn reported_worker_error(line: &str) -> Option<String> {
 
 #[cfg(test)]
 fn read_stderr_tail(stderr: impl Read, secrets: &[String]) -> Option<String> {
-    read_stderr_tail_with_activity(stderr, secrets, || {})
+    format_diagnostic(&read_stderr_with_activity(stderr, secrets, || {}))
 }
 
-fn read_stderr_tail_with_activity(
+/// The redacted end of stderr, with its lines intact.
+fn read_stderr_with_activity(
     mut stderr: impl Read,
     secrets: &[String],
     mut on_chunk: impl FnMut(),
-) -> Option<String> {
+) -> String {
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 4096];
     let mut filter = Redactor::for_diagnostics();
@@ -1674,7 +1725,7 @@ fn read_stderr_tail_with_activity(
     if filter.has_pending() {
         buf.extend_from_slice(b"[redacted]");
     }
-    format_diagnostic(&String::from_utf8_lossy(&buf))
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 pub(crate) fn redact_stderr_tail(raw: &str, secrets: &[String]) -> Option<String> {
