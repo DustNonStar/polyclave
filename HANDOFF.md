@@ -121,7 +121,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 native Git candidate push | 2026-12-21 | [Native push](docs/handoff/d35-native-push-2026-12-21.md) |
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
-| Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions, worktree reclaim | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
+| Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions, worktree reclaim, disk limit | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 
 ## Current state (2026-12-22)
 
@@ -133,14 +133,16 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 | Stage 0 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 20 | 22 |
-| Review | 16 | 18 |
+| Worker | 22 | 22 |
+| Review | 17 | 18 |
 | Infrastructure faults | 0 | 3 |
-| All | 36 | 40 |
+| All | 39 | 40 |
 
-- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery`, D `s0-ci-speed`, E `s0-remove-weekly-suggestions` and F `s0-worktree-reclaim`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
+- Jobs A `s0-cache-reclaim`, B `s0-maintenance-effect`, C `s0-notify-recovery`, D `s0-ci-speed`, E `s0-remove-weekly-suggestions`, F `s0-worktree-reclaim` and G `s0-disk-limit`: merged, see the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
 - Budget raised from 18, 12 and 30 to 20, 16 and 36 (user, 2026-12-22): F needed a rework and a re-review, and one Review Run was wasted. The user lets the lead decide such raises itself from now on.
-- Job G `s0-disk-limit`, ticket t27cc0198: merged, see below.
+- Job H `s0-ci-split`, ticket t47d5f1e0: merged, see below. It is the last job of stage 0. The report follows.
+- r71db8e01 stopped without a commit. The lead had left the test that pins the CI split out of the paths of ticket t2b9fc950. That ticket is cancelled and t47d5f1e0 replaces it.
+- On 2026-12-23 (UTC) the lead deleted 27 build folders after the approval of the user and a check of identity, Cargo tag, Run state, tracked and open files: the `target` of the 18 stage 0 Worker worktrees, 8 old gate targets and the `target` of the old integration checkout. Free space rose from 255 to 408 GiB. All worktrees and checkouts remain. Not deleted: the `target` of this checkout, the daemon runs from it, and about 770 older worktrees, which need a list and a separate approval.
 - Budget raised by the lead from 20, 16 and 36 to 22, 18 and 40 (2026-12-22): G needed two reworks, and the user approved one more small job H that splits the slowest CI job.
 - The lead now waits for Runs, reviews and CI with background waiters instead of the 20-minute check, which stays as a fallback (user, 2026-12-22). Measured before: 12 finished Worker Runs waited about 12 minutes on average for the next step.
 - A, B, C, E, F and G act on this machine only after the daemon is rebuilt and restarted.
@@ -151,22 +153,14 @@ Control moved from Codex (epoch 2) to Claude (epoch 3) on 2026-12-22. The user a
 
 ## Recent jobs
 
-## Stage 0 job G · s0-disk-limit
+## Stage 0 job H · s0-ci-split
 
-- 7df43b89 feat(storage): enforce a user-set disk limit
-- 14d2941b fix(storage): follow a limit that changes during the disk pass
-- a14043fc test(core): tell the fake CLI with a file to build nothing
-- 411dd774 test(core): stop Git's background maintenance in the reclaim tests
-- fa633da8 fix(storage): measure again after an early removal
-- f08acee6 test(daemon): start the test daemon on a port nobody else is given
-- 034056d2 test(adapters): give the fake mcode time to start before the timeout
+- f82c51f5 ci: test the hub crate in its own job
 
-An optional limit for managed worktrees, build directories and caches, set through `disk_limit_bytes` in `/api/settings/local-runs`. Without it nothing changes. The hourly pass measures allocated bytes. Over the limit it removes finished build directories before their 24 hours, oldest first, down to 90 %, and measures again. Still over the limit, new dispatches are refused with the numbers. Running work, retries, review, stop and cleanup go on.
+`polyclave-hub` has its own test job on macOS and Windows. The catch-all job excludes only the two packages with their own job, so new packages need no list. The test in main that pins the split checks the exact set of three commands with 17 mutations.
 
 ### Merge review verdict — Claude, 2026-12-22
 
-APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r6f60453e, reworks rc97177e1 and r6c3f5685. Independent review AGY Gemini Helium high: r3e44fa13 REQUEST CHANGES (a limit changed during the pass was ignored), re3e961c2 REQUEST CHANGES (with several build directories the stored total could be too low, so dispatches passed over the limit), then re2a82086 APPROVE WITH NITS on e6d3b89d. Host gate on e6d3b89d: format, Clippy, 1546 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. The real-path test cannot start in a Worker sandbox. On the host it passes, and it fails when an empty build directory is left to the hourly sweep. Exact head e6d3b89d passed all six jobs in [51201552705](https://github.com/DustNonStar/polyclave/actions/runs/51201552705), longest 752 s, and [privacy 51201552773](https://github.com/DustNonStar/polyclave/actions/runs/51201552773). Ported onto main by cherry-pick. Only documents differ from the tested tree.
+APPROVE. Worker Claude Sonnet 5.6 medium: r335e4231, after r71db8e01 stopped on a missing path. Independent review AGY Gemini Helium high: re70c1313 APPROVE on f82c51f5, no findings. Host gate on f82c51f5: format, Clippy, 1546 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. The changed test fails with the old test code on the new workflow. Exact head f82c51f5 passed all eight jobs in [51206213603](https://github.com/DustNonStar/polyclave/actions/runs/51206213603) and [privacy 51206214172](https://github.com/DustNonStar/polyclave/actions/runs/51206214172). Merged by fast-forward.
 
-Four test-only commits by the lead are included, no assertion changed. The fake CLI of the real-path test gets its case from a file. The other three repair tests that sometimes failed: the reclaim tests turn off Git's background maintenance (likely cause, not reproduced), the daemon start tests use a port below the ephemeral range (main failed 2 of 150 rounds on Windows with error 10048, the new helper 0 of 450), and one mcode bridge test gives its fake 2 s instead of 800 ms.
-
-Accepted limits: a limit without a usable measurement refuses nothing and is logged. A limit lowered during a pass applies with the next one. The PR gate escalation text does not name the limit as the reason. An empty build directory whose removal fails is counted by the hourly sweep. Clearing the limit during a pass can cost one extra walk. The page does not show the limit. Not verified: real vendor Runs under the new build, Windows beyond CI.
+Measured in that run: the longest Rust test job took 491 s, before 499 to 774 s. The trial target of 8 minutes for the longest job is missed: the macOS UI and static job took 620 s, and 752 and 791 s in the two runs before. Single browser tests stall there for minutes and then pass, `turn-liveness` 320 s twice instead of 20 s and `qr-roundtrip` 181 s once instead of 55 s. The cause is not known yet.
