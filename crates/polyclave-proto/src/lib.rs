@@ -1,5 +1,6 @@
 //! Transport-only types. This crate owns no platform or persistence primitives.
 pub mod attention;
+pub mod delivery_receipt;
 mod dto;
 mod error;
 mod events;

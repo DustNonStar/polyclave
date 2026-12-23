@@ -15,6 +15,7 @@ pub mod routing;
 pub mod scm;
 pub mod scm_observer;
 pub mod settlement;
+pub mod stage_delivery;
 pub mod triage;
 pub mod usage;
 
