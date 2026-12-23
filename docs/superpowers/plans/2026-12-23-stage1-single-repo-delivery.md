@@ -12,7 +12,8 @@ Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave,
 | B PerRun inventory, read-only, by the lead | 0 | none |
 | C `s1-local-landing` | 2 | A, B |
 | Small fix `s1-sweep-and-sandbox-test` | 2 | C |
-| D onwards, now aimed at one goal first: the host merges GitHub job branches itself. Explicit kind, shared step record for hosted delivery, then callers one by one | to be planned | C |
+| D `s1-explicit-gate-kind` | 2 | C |
+| E onwards: shared step record for hosted job delivery, then callers one by one | to be planned | D |
 
 Jobs from D on get their own section later. They follow the stage 1 row of the roadmap: smallest durable steps for one delivery, the three authorization scopes, the project check list, old-test rerun, then JobBranch from review to cleanup, local before hosted. PerRun is deleted only when every condition of D50 §10 is proven.
 
@@ -99,6 +100,33 @@ Tests that store or compare paths also run once with the temporary folder behind
 - Note: `bins/polyclaved/src/hub_api/tests.rs` is ~397 KB (near the 400 KB privacy-scan limit). Keep edits to `tests.rs` minimal or move/place new helpers/tests under `bins/polyclaved/src/hub_api/tests/`.
 - Real-path test: verify the existing test still exercises the full `Hub::close()` cancellation and settlement path on the host, and add a targeted regression test proving the sandbox-blocked path returns promptly instead of hanging.
 - Paths: `bins/polyclaved/src/hub_api/tests.rs`, `bins/polyclaved/src/hub_api/tests/`.
+
+## Job D · s1-explicit-gate-kind
+
+Today callers cannot pass an explicit `kind` (`per_run` or `job_branch`) when opening a PR gate; `prepare_pr_gate_run_with_resume` infers it from `job_branch` or a `lead/` prefix. Job D makes `kind` explicit at admission while keeping every existing default unchanged when `kind` is omitted (changing the default for local projects requires a separate user decision).
+
+**D1 `feat(gate): accept explicit gate kind at admission without changing defaults`**
+
+- Add `kind: Option<PrGateKind>` to `PrGateRunInputs` (`bins/polyclaved/src/hub_api.rs`) and `RunPrGateBody` (`bins/polyclaved/src/hub_api/http.rs`), and pass explicit `Some(...)` from `offer_pr_gate_for_done_locked`.
+- In `prepare_pr_gate_run_with_resume`, honor explicit `kind` and refuse contradictions:
+  - Resuming an existing gate with a mismatched `kind` is refused.
+  - Explicit `per_run` with `job_branch` or a `lead/` branch is refused; explicit `per_run` on a `lead/`-based Run (without `job_branch` or `lead/` branch) is admitted as `per_run` instead of being forced to `job_branch`.
+  - Explicit `job_branch` requires a valid `lead/` job branch and preserves all existing job-branch checks (including refusing `review_mode: off`).
+  - Omitting `kind` preserves the exact existing default inference for both local and hosted projects.
+- Real-path HTTP tests through `POST /api/pr-gates/{id}/run` (put new tests in a new file under `bins/polyclaved/src/hub_api/tests/` because `tests.rs` is near the 400 KB limit): explicit `job_branch`, explicit `per_run` on a `lead/`-based Run, contradictory `kind` requests refused without creating/mutating a gate, and omitted `kind` preserving defaults.
+- Paths: `bins/polyclaved/src/hub_api.rs`, `bins/polyclaved/src/hub_api/http.rs`, `bins/polyclaved/src/hub_api/job_branch_tests.rs`, `bins/polyclaved/src/hub_api/gate_and_vendor_tests.rs`, `bins/polyclaved/src/hub_api/tests.rs`, `bins/polyclaved/src/hub_api/tests/`.
+
+**D2 `feat(gate): expose explicit gate kind on Hub tool and lead MCP open_pr_gate`**
+
+- Expose optional `kind` (`"per_run"` | `"job_branch"`) on:
+  - Hub tool `run_pr_gate` (`RunPrGateTool` and its schema in `bins/polyclaved/src/hub_api/tools.rs`);
+  - Lead MCP tool `open_pr_gate` (schema, argument validation, and forwarding in `bins/polyclaved/src/lead_mcp_tools.rs`).
+- Real-path tests:
+  - `bins/polyclaved/src/lead_mcp_tests.rs`: schema exposes `kind`, `open_pr_gate` forwards `kind` in the POST body and rejects invalid values/types.
+  - Hub tool test (`bins/polyclaved/src/hub_api/tests/`): `hub.call_tool(..., "run_pr_gate", ...)` forwards explicit `kind` and rejects invalid/contradictory `kind`.
+- Paths: `bins/polyclaved/src/hub_api/tools.rs`, `bins/polyclaved/src/lead_mcp_tools.rs`, `bins/polyclaved/src/lead_mcp_tests.rs`, `bins/polyclaved/src/hub_api/tests/`.
+
+Out of scope: hosted JobBranch approval/merge execution (Job E), changing any default gate kind, UI/page changes.
 
 ## Budget, trial limits
 
