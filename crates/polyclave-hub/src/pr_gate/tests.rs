@@ -6515,7 +6515,7 @@ async fn job_branch_gate_revise_advances_fast_forward_and_escalates_on_third_rou
 }
 
 #[tokio::test]
-async fn job_branch_gate_requires_reviewer_and_refuses_github_approval() {
+async fn job_branch_gate_requires_reviewer_and_merges_on_github_after_approval() {
     let fix = setup_job_branch_scratch("lead/gh-approve-refuse");
     fix.store
         .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
@@ -6558,7 +6558,7 @@ async fn job_branch_gate_requires_reviewer_and_refuses_github_approval() {
         Err(Error::Policy)
     ));
 
-    // GitHub-mode job-branch gate reaches awaiting_human_approval, then approval is refused.
+    // GitHub-mode job-branch gate reaches awaiting_human_approval, then approval merges.
     let req = job_branch_request(
         &fix,
         "lead/gh-approve-refuse",
@@ -6567,18 +6567,14 @@ async fn job_branch_gate_requires_reviewer_and_refuses_github_approval() {
     );
     let gate = run_pr_gate(&deps, req).await.unwrap();
     assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
-    let err = approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, Error::Http { status: 409, ref detail } if detail == "GitHub push for job-branch gates is a later job"),
-        "{err:?}"
-    );
     assert!(scm.ops().is_empty());
-    assert_eq!(
-        fix.store.pr_gate(&gate.id).unwrap().status,
-        PrGateStatus::AwaitingHumanApproval
-    );
+    *scm.state.base_sha.lock().unwrap() = fix.base_sha.clone();
+    *scm.state.merge_status.lock().unwrap() = Some("CLEAN".into());
+    let merged = approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
+        .await
+        .unwrap();
+    assert_eq!(merged.status, PrGateStatus::Merged);
+    assert_eq!(scm.ops(), ["merge"]);
 }
 
 #[cfg(target_os = "macos")]

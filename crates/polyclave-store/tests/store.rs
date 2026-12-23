@@ -4243,6 +4243,188 @@ fn close_ticket_allows_local_job_branch_fast_forward_after_rework() {
     assert_eq!(closed.status, "done");
 }
 
+/// A job of two Runs, `initial` on `main` and `head` on `lead/job`.
+fn job_gate(store: &Store, policy: polyclave_proto::ScmPolicy) -> polyclave_proto::PrGateDto {
+    store
+        .write(|db| {
+            db.execute_batch(
+                "UPDATE runs SET status='done', result_sha='initial', result_source='agent' WHERE id='run';
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w2','w2','worker','repo','profile','test','now');
+                 INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                     mirror_remote,base_branch,base_sha,result_sha,status,result_source,created_at,updated_at)
+                     VALUES('run2','ticket','hub','w2','req2','repo','codex','task 2',
+                            'mirror','lead/job','initial','head','done','agent','now','now');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let gate = store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: "run2".into(),
+                ticket_id: "ticket".into(),
+                repo_slug: "org/repo".into(),
+                job_branch: "lead/job".into(),
+                base_branch: "main".into(),
+                base_sha: "base".into(),
+                head_sha: "head".into(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(policy),
+            None,
+        )
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+        .unwrap()
+}
+
+#[test]
+fn hosted_job_branch_approval_needs_a_person_a_pr_and_the_exact_head() {
+    use polyclave_proto::ScmPolicy;
+    use polyclave_store::ApprovalActor;
+    let (_dir, store) = fixture();
+    let gate = job_gate(&store, ScmPolicy::SingleAccount);
+    let approve = |sha: &str, actor| store.approve_pr_gate_by(&gate.id, sha, actor);
+    let refused = |sha: &str, actor| {
+        assert!(matches!(approve(sha, actor), Err(Error::ConflictError)));
+    };
+    refused("head", ApprovalActor::LocalClient); // No PR yet.
+    store
+        .record_pr_opened(&gate.id, 42, "https://example.invalid/42")
+        .unwrap();
+    refused("other", ApprovalActor::LocalClient);
+    let waits_for = |status| store.set_pr_gate_status(&gate.id, status).unwrap();
+    waits_for(PrGateStatus::AwaitingChecks);
+    refused("head", ApprovalActor::HostAuto);
+    refused("head", ApprovalActor::LocalClient);
+    waits_for(PrGateStatus::AwaitingHumanApproval);
+    // A hosted gate is never recorded as a local merge.
+    assert!(store
+        .record_local_job_branch_merged(&gate.id, "head", "head", "local")
+        .is_err());
+
+    let approved = approve("head", ApprovalActor::LocalClient).unwrap();
+    assert_eq!(approved.status, PrGateStatus::Approved);
+    assert!(approved.approved_at.is_some());
+    refused("head", ApprovalActor::LocalClient);
+
+    // The local path stays closed to a remote approval.
+    let (_dir, store) = fixture();
+    let local = job_gate(&store, ScmPolicy::LocalOnly);
+    assert!(matches!(
+        store.approve_pr_gate_by(&local.id, "head", ApprovalActor::LocalClient),
+        Err(Error::ConflictError)
+    ));
+}
+
+#[test]
+fn interrupted_hosted_job_branch_approval_returns_to_the_person() {
+    use polyclave_proto::ScmPolicy;
+    let (_dir, store) = fixture();
+    let gate = job_gate(&store, ScmPolicy::Strict);
+    store
+        .record_pr_opened(&gate.id, 42, "https://example.invalid/42")
+        .unwrap();
+    // Without the receipt of an approval there is nothing to take back.
+    let bare = store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+        .unwrap();
+    assert!(store.unregistered_pr_approvals().unwrap().is_empty());
+    assert!(!store.recover_unregistered_pr_approval(&bare, None).unwrap());
+
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+        .unwrap();
+    let approved = store.approve_pr_gate(&gate.id, "head").unwrap();
+    assert_eq!(
+        store.unregistered_pr_approvals().unwrap(),
+        std::slice::from_ref(&approved)
+    );
+    let mut stale = approved.clone();
+    stale.head_sha = "other".into();
+    assert!(!store
+        .recover_unregistered_pr_approval(&stale, None)
+        .unwrap());
+    assert!(store
+        .recover_unregistered_pr_approval(&approved, None)
+        .unwrap());
+    let waiting = store.pr_gate(&gate.id).unwrap();
+    assert_eq!(waiting.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(waiting.approved_at, None);
+
+    // Once armed, only the auto-merge ledger may settle it.
+    let approved = store.approve_pr_gate(&gate.id, "head").unwrap();
+    store.arm_auto_merge(&gate.id, "head").unwrap().unwrap();
+    assert!(store.unregistered_pr_approvals().unwrap().is_empty());
+    assert!(!store
+        .recover_unregistered_pr_approval(&approved, None)
+        .unwrap());
+}
+
+#[test]
+fn hosted_job_branch_squash_closes_the_ticket_only_with_its_delivery_journal() {
+    use polyclave_proto::ScmPolicy;
+    use polyclave_store::{Delivery, GateSettlement};
+    let merged = |tamper: &str| {
+        let (dir, store) = fixture();
+        let gate = job_gate(&store, ScmPolicy::SingleAccount);
+        store
+            .record_pr_opened(&gate.id, 42, "https://example.invalid/42")
+            .unwrap();
+        let approved = store.approve_pr_gate(&gate.id, "head").unwrap();
+        let delivery = Delivery::Hosted {
+            repo_slug: "org/repo".into(),
+            pr: 42,
+            merger: None,
+            observed: false,
+        };
+        let (gate, anomaly) = store
+            .checkpoint_delivery(
+                &approved,
+                GateSettlement::new(&approved, delivery, None),
+                Some("squash"),
+                None,
+            )
+            .unwrap();
+        assert_eq!((gate.status, anomaly), (PrGateStatus::Merged, None));
+        assert_eq!(gate.merged_sha.as_deref(), Some("squash"));
+        let tamper = tamper.to_owned();
+        store
+            .write(move |db| {
+                db.execute_batch(&tamper)?;
+                Ok(())
+            })
+            .unwrap();
+        (dir, store, gate)
+    };
+    let (_dir, store, gate) = merged("");
+    for _ in 0..2 {
+        store.auto_close_ticket_for_gate(&gate).unwrap();
+        // Closed, and announced once.
+        assert_eq!(store.hub_messages("hub").unwrap().len(), 1);
+    }
+    assert!(store.close_ticket("ticket", "done").is_err());
+
+    for tamper in [
+        "UPDATE pr_gates SET settlement_json=NULL",
+        "UPDATE pr_gates SET settlement_json='not json'",
+        "UPDATE pr_gates SET settlement_json=json_set(settlement_json,'$.head','other')",
+        "UPDATE pr_gates SET pr_number=43",
+        "UPDATE pr_gates SET merged_sha=NULL",
+        "UPDATE pr_gates SET merger_anomaly='held'",
+        // The same record on a local gate does not replace its own head.
+        "UPDATE pr_gates SET scm_policy='local_only'",
+        // Work that the merged head does not descend from.
+        "UPDATE runs SET result_sha='elsewhere' WHERE id='run'",
+    ] {
+        let (_dir, store, _) = merged(tamper);
+        assert_completion_blocked(&store);
+    }
+}
+
 #[test]
 fn close_ticket_refuses_designated_merger_anomaly() {
     let (_dir, store) = fixture();

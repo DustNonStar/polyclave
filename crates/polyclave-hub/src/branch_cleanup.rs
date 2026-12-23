@@ -7,7 +7,9 @@
 //!   plus `HEAD`).
 //! - Never delete any ref not matching `refs/heads/polyclave/<runId>` (project),
 //!   `refs/heads/agent/<runId>/a<n>` (mirror), or `refs/bases/<runId>` (mirror)
-//!   for a Run ID known in the store.
+//!   for a Run ID known in the store. The one exception is the local
+//!   `refs/heads/lead/<job>` of a job that GitHub merged, while it still points
+//!   at the merged head.
 //! - Delete atomically via `git update-ref --no-deref -d <ref> <oldsha>` so a
 //!   concurrently moved ref is never deleted.
 //! - Failures are logged and recorded in the report and never fail a merge.
@@ -405,11 +407,19 @@ fn dir_or_git(git: &Path) -> &Path {
     git
 }
 
-/// A delivery target is a surviving local branch pinned to one object.
-/// Never treat a branch that this same maintenance pass may prune as proof.
+/// A delivery target is one object: a surviving local branch pinned to it, or
+/// the head that GitHub merged. Never treat a branch that this same maintenance
+/// pass may prune as proof.
 struct Landing {
-    reference: String,
+    proof: LandingProof,
     sha: String,
+}
+
+enum LandingProof {
+    Branch(String),
+    /// The settlement journal records this PR as merged at `sha`. A squash is
+    /// another commit, which this repository may not have.
+    HostedPr(u32),
 }
 
 impl Landing {
@@ -442,7 +452,10 @@ impl Landing {
         if expected.is_some_and(|e| e != sha) || !is_ancestor(git, repo, base, &sha) {
             return None;
         }
-        Some(Self { reference, sha })
+        Some(Self {
+            proof: LandingProof::Branch(reference),
+            sha,
+        })
     }
 
     fn for_job(git: &Path, repo: &Path, gate: &PrGateDto) -> Option<Self> {
@@ -460,6 +473,25 @@ impl Landing {
             &gate.base_sha,
             Some(merged),
         )
+    }
+
+    fn for_hosted_job(store: &Store, git: &Path, repo: &Path, gate: &PrGateDto) -> Option<Self> {
+        let progress = store.gate_settlement(&gate.id).ok()??;
+        let polyclave_store::Delivery::Hosted { pr, .. } = progress.delivery else {
+            return None;
+        };
+        if gate.kind != PrGateKind::JobBranch
+            || gate.status != PrGateStatus::Merged
+            || gate.merged_sha.is_none()
+            // Also proves that both commits are present.
+            || !is_ancestor(git, repo, &gate.base_sha, &gate.head_sha)
+        {
+            return None;
+        }
+        Some(Self {
+            proof: LandingProof::HostedPr(pr),
+            sha: gate.head_sha.clone(),
+        })
     }
 
     fn for_startup(store: &Store, git: &Path, repo: &Path, run: &RunCleanupInfo) -> Option<Self> {
@@ -486,8 +518,11 @@ impl Landing {
     }
 
     fn check(&self, git: &Path, repo: &Path) -> Result<(), String> {
-        if list_refs_with_tips(git, repo, &self.reference)?.get(&self.reference) != Some(&self.sha)
-            || run_git(git, repo, &["symbolic-ref", "-q", &self.reference])?
+        let LandingProof::Branch(reference) = &self.proof else {
+            return Ok(());
+        };
+        if list_refs_with_tips(git, repo, reference)?.get(reference) != Some(&self.sha)
+            || run_git(git, repo, &["symbolic-ref", "-q", reference])?
                 .status
                 .code()
                 != Some(1)
@@ -498,9 +533,12 @@ impl Landing {
     }
 
     fn reason(&self, run: &RunCleanupInfo) -> String {
+        let place = match &self.proof {
+            LandingProof::Branch(reference) => reference.clone(),
+            LandingProof::HostedPr(pr) => format!("GitHub PR #{pr}"),
+        };
         format!(
-            "merged in {} at {} (git cherry), {}",
-            self.reference,
+            "merged in {place} at {} (git cherry), {}",
             self.sha,
             status_slug(run.status)
         )
@@ -523,10 +561,11 @@ impl Landing {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())?;
-        let input = format!(
-            "verify {} {}\ndelete {name} {tip}\n",
-            self.reference, self.sha
-        );
+        let verify = match &self.proof {
+            LandingProof::Branch(reference) => format!("verify {reference} {}\n", self.sha),
+            LandingProof::HostedPr(_) => String::new(),
+        };
+        let input = format!("{verify}delete {name} {tip}\n");
         let sent = child
             .stdin
             .take()
@@ -1184,7 +1223,10 @@ fn cleanup_after_merge_observation(
                 .pr_gate(&gate.id)
                 .ok()
                 .filter(|saved| saved == gate)
-                .and_then(|saved| Landing::for_job(&git, &repo_cwd, &saved));
+                .and_then(|saved| {
+                    Landing::for_hosted_job(store, &git, &repo_cwd, &saved)
+                        .or_else(|| Landing::for_job(&git, &repo_cwd, &saved))
+                });
             for run in &ticket_runs {
                 if !owns_repository(run, &repo_cwd) {
                     continue;
@@ -1204,12 +1246,90 @@ fn cleanup_after_merge_observation(
                     );
                 }
             }
+            if target
+                .as_ref()
+                .is_some_and(|t| matches!(t.proof, LandingProof::HostedPr(_)))
+            {
+                let hold = primary_run.merger_verification_pending;
+                delete_merged_job_branch(&ctx, gate, hold, &mut report);
+            }
         }
     }
 
     report.flag_unproven_results(store, &repo_cwd);
     record_merge_report(store, &gate.id, &repo_str, &report);
     report
+}
+
+/// Deletes the local `lead/<job>` of a hosted merge while it still points at the
+/// merged head. The branch on GitHub is never touched.
+fn delete_merged_job_branch(
+    ctx: &CleanupContext<'_>,
+    gate: &PrGateDto,
+    hold: bool,
+    report: &mut BranchCleanupReport,
+) {
+    let job = gate.job_branch.as_deref().unwrap_or(&gate.branch);
+    if !job.starts_with("lead/") || gate.base_branch.as_deref() == Some(job) {
+        return;
+    }
+    let ref_name = format!("refs/heads/{job}");
+    let error = |detail| CleanupErrorEntry {
+        repo_kind: "project".to_owned(),
+        run_id: None,
+        ref_name: Some(ref_name.clone()),
+        detail,
+    };
+    let tip = match list_refs_with_tips(ctx.git, ctx.repo_cwd, &ref_name) {
+        Ok(mut refs) => match refs.remove(&ref_name) {
+            Some(tip) => tip,
+            None => return,
+        },
+        Err(detail) => {
+            report.errors.push(error(detail));
+            return;
+        }
+    };
+    let reason = if hold {
+        MERGER_HOLD
+    } else if tip != gate.head_sha {
+        "kept: job branch no longer points at the merged head"
+    } else if ctx.project_checked_out.contains(&ref_name) {
+        "checked out in a worktree"
+    } else {
+        match safe_delete_ref(
+            ctx.git,
+            ctx.repo_cwd,
+            &ref_name,
+            &tip,
+            ctx.project_checked_out,
+        ) {
+            Ok(()) => {
+                report.deleted.push(DeletedRefEntry {
+                    repo_kind: "project".to_owned(),
+                    run_id: None,
+                    ref_name,
+                    old_sha: tip,
+                    reason: format!(
+                        "merged on GitHub (PR #{})",
+                        gate.pr_number.unwrap_or_default()
+                    ),
+                });
+                return;
+            }
+            Err(detail) => {
+                report.errors.push(error(detail));
+                "delete failed"
+            }
+        }
+    };
+    report.kept.push(KeptRefEntry {
+        repo_kind: "project".to_owned(),
+        run_id: None,
+        ref_name,
+        tip_sha: Some(tip),
+        reason: reason.to_owned(),
+    });
 }
 
 fn record_merge_report(store: &Store, gate_id: &str, repo_str: &str, report: &BranchCleanupReport) {
@@ -4898,6 +5018,166 @@ mod tests {
         );
         assert!(!ref_exists(&mirror, "refs/heads/agent/rjob/a1"));
     }
+    /// A job of two Runs, squashed by GitHub as PR 7: `r1` landed as it is, `r2`
+    /// was cherry-picked onto it, and `left` never became part of the job.
+    struct HostedJob {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        repo: PathBuf,
+        mirror: PathBuf,
+        base: String,
+        head: String,
+        store: Store,
+        gate: PrGateDto,
+    }
+
+    const HOSTED_JOB: &str = "refs/heads/lead/hosted";
+
+    /// `journal`: record the merge as a delivery does, or only as a status.
+    fn hosted_job(journal: bool) -> HostedJob {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_real_path(dir.path()).unwrap();
+        let (repo, mirror, base) = init_scratch_repo(&root, "hosted");
+        let store = Store::open(root.join("ledger")).unwrap();
+        let commit = |id: &str| {
+            let file = format!("src/{id}.rs");
+            make_commit_on(&root, &repo, &mirror, &base, &file, "//\n", id, id, 1, true)
+        };
+        let (one, two, left) = (commit("r1"), commit("r2"), commit("left"));
+        git(&repo, &["checkout", "--detach", &one]);
+        git(&repo, &["cherry-pick", &two]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(head, two);
+        git(&repo, &["update-ref", HOSTED_JOB, &head]);
+        git(&repo, &["checkout", "main"]);
+        for (id, sha) in [("r1", &one), ("r2", &two), ("left", &left)] {
+            seed_run(&store, "t", id, &repo, &mirror, &base, Some(sha), "done");
+        }
+        let gate = store
+            .create_job_branch_pr_gate(
+                polyclave_store::NewJobBranchPrGate {
+                    run_id: "r1".into(),
+                    ticket_id: "t".into(),
+                    repo_slug: "org/repo".into(),
+                    job_branch: "lead/hosted".into(),
+                    base_branch: "main".into(),
+                    base_sha: base.clone(),
+                    head_sha: head.clone(),
+                    touched_paths: vec![],
+                },
+                Some("daily_heterogeneous".into()),
+                Some(ScmPolicy::SingleAccount),
+                None,
+            )
+            .unwrap();
+        let gate = store
+            .record_pr_opened(&gate.id, 7, "https://example.invalid/pr/7")
+            .unwrap();
+        let gate = if journal {
+            // The squash commit is not in this repository.
+            let squash = "f".repeat(40);
+            crate::settlement::checkpoint_hosted(&store, &gate, &squash, None, false)
+                .unwrap()
+                .0
+        } else {
+            store
+                .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+                .unwrap()
+        };
+        HostedJob {
+            _dir: dir,
+            root,
+            repo,
+            mirror,
+            base,
+            head,
+            store,
+            gate,
+        }
+    }
+
+    #[test]
+    fn hosted_job_squash_deletes_contained_runs_and_the_local_job_branch_only() {
+        let job = hosted_job(true);
+        let tracking = "refs/remotes/origin/lead/hosted";
+        let remote = job.root.join("github.git");
+        git(
+            &job.root,
+            &["init", "--bare", "--template=", remote.to_str().unwrap()],
+        );
+        git(
+            &job.repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&job.repo, &["push", "origin", "lead/hosted"]);
+        assert!(ref_exists(&job.repo, tracking));
+
+        let report = cleanup_after_confirmed_merge(&job.store, &job.gate);
+        assert!(report.errors.is_empty(), "{report:?}");
+        for id in ["r1", "r2"] {
+            let (local, attempt) = (
+                format!("refs/heads/polyclave/{id}"),
+                format!("refs/heads/agent/{id}/a1"),
+            );
+            assert!(!ref_exists(&job.repo, &local), "{report:?}");
+            assert!(!ref_exists(&job.mirror, &attempt), "{report:?}");
+        }
+        assert!(!ref_exists(&job.repo, HOSTED_JOB));
+        assert!(report
+            .deleted
+            .iter()
+            .any(|d| d.ref_name == HOSTED_JOB && d.old_sha == job.head && d.run_id.is_none()));
+        // Work outside the merged head stays, and so does everything remote.
+        assert!(ref_exists(&job.repo, "refs/heads/polyclave/left"));
+        assert!(ref_exists(&job.mirror, "refs/heads/agent/left/a1"));
+        assert_eq!(report.pending_confirmation, ["left"]);
+        assert!(ref_exists(&job.repo, tracking));
+        assert_eq!(git(&remote, &["rev-parse", HOSTED_JOB]), job.head);
+        assert_eq!(git(&job.repo, &["rev-parse", "main"]), job.base);
+
+        // A second pass has nothing left to do.
+        let again = cleanup_after_confirmed_merge(&job.store, &job.gate);
+        assert!(
+            again.deleted.is_empty() && again.errors.is_empty(),
+            "{again:?}"
+        );
+    }
+
+    #[test]
+    fn hosted_job_cleanup_keeps_a_moved_or_checked_out_job_branch() {
+        for moved in [true, false] {
+            let job = hosted_job(true);
+            if moved {
+                git(&job.repo, &["update-ref", HOSTED_JOB, &job.base]);
+            } else {
+                git(&job.repo, &["checkout", "lead/hosted"]);
+            }
+            let report = cleanup_after_confirmed_merge(&job.store, &job.gate);
+            assert!(report.errors.is_empty(), "{report:?}");
+            assert!(ref_exists(&job.repo, HOSTED_JOB), "moved={moved}");
+            assert!(report.kept.iter().any(|k| k.ref_name == HOSTED_JOB));
+            // The Runs are proven by the merged head, not by that branch.
+            assert!(!ref_exists(&job.repo, "refs/heads/polyclave/r1"));
+            assert!(!ref_exists(&job.repo, "refs/heads/polyclave/r2"));
+        }
+    }
+
+    #[test]
+    fn hosted_job_cleanup_needs_the_recorded_delivery() {
+        let job = hosted_job(false);
+        let report = cleanup_after_confirmed_merge(&job.store, &job.gate);
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert!(ref_exists(&job.repo, HOSTED_JOB));
+
+        // Nor does a snapshot that is not the recorded gate prove anything.
+        let job = hosted_job(true);
+        let mut other = job.gate.clone();
+        other.head_sha = job.base.clone();
+        let report = cleanup_after_confirmed_merge(&job.store, &other);
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert!(ref_exists(&job.repo, HOSTED_JOB));
+    }
+
     #[test]
     fn startup_cleanup_never_borrows_another_projects_same_named_run() {
         let dir = tempfile::tempdir().unwrap();

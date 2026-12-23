@@ -3311,12 +3311,6 @@ impl Hub {
             }
         }
         let local = gate.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly);
-        if gate.kind == polyclave_proto::PrGateKind::JobBranch && !local {
-            return Err(Error::Http {
-                status: 409,
-                detail: "GitHub push for job-branch gates is a later job".into(),
-            });
-        }
         if local {
             return self
                 .approve_local_pr_gate(gate_id, expected_sha, hub_session_id, actor)
@@ -3346,7 +3340,7 @@ impl Hub {
         hub_session_id: Option<String>,
         actor: ApprovalActor,
     ) -> HubResult<polyclave_proto::PrGateDto> {
-        use polyclave_proto::{PrGateKind, PrGateStatus, ReviewMode, ReviewVerdict};
+        use polyclave_proto::{PrGateKind, PrGateStatus};
         let admission_error = |err| match err {
             polyclave_store::Error::ConflictError => Error::Policy,
             _ => Error::Store,
@@ -3455,44 +3449,7 @@ impl Hub {
                 .await
             }
             PrGateKind::JobBranch => {
-                if gate.review_mode == Some(ReviewMode::Off) {
-                    return Err(Error::Http {
-                        status: 409,
-                        detail: "job-branch gates require a reviewer before merge".into(),
-                    });
-                }
-                if !gate.scope_violations.is_empty() {
-                    return Err(Error::Http {
-                        status: 409,
-                        detail: "job-branch gate has unresolved scope violations".into(),
-                    });
-                }
-                let sha_reviews: Vec<_> = gate
-                    .reviews
-                    .iter()
-                    .filter(|r| r.reviewed_sha == expected_sha)
-                    .collect();
-                if sha_reviews.is_empty()
-                    || sha_reviews
-                        .iter()
-                        .any(|r| r.verdict != ReviewVerdict::Approve)
-                {
-                    return Err(Error::Http {
-                        status: 409,
-                        detail: "job-branch gate requires approving review(s) for the current head before merge".into(),
-                    });
-                }
-                if gate
-                    .host_checks
-                    .iter()
-                    .any(|c| c.checked_sha == expected_sha && !c.passed)
-                {
-                    return Err(Error::Http {
-                        status: 409,
-                        detail: "job-branch gate has failing host checks for the current head"
-                            .into(),
-                    });
-                }
+                polyclave_hub::pr_gate::check_job_branch_evidence(&gate, expected_sha)?;
                 let run = self.runs.get(&gate.run_id).map_err(|_| Error::Store)?;
                 let mirror: String = self
                     .store
@@ -4258,8 +4215,11 @@ impl Hub {
             .as_deref()
             .map(|repo| self.runs.shared_cargo_target_dir(repo));
         let deps = self
-            .pr_gate_deps(true)
-            .map_err(|_| PrGatePrepError::Internal)?;
+            .pr_gate_deps(scm_policy == polyclave_proto::ScmPolicy::LocalOnly)
+            .map_err(|err| match err {
+                Error::Credential => PrGatePrepError::ScmUnconfigured,
+                _ => PrGatePrepError::Internal,
+            })?;
         let work_list = Some(derive_job_work_list(
             &self.store,
             &gate.ticket_id,
@@ -5076,10 +5036,10 @@ impl Hub {
             self.resolve_gate_reviewers(&run, mode, inputs.reviewers, &policy)?
         };
         let deps = self
-            .pr_gate_deps(
-                kind == polyclave_proto::PrGateKind::JobBranch
-                    || matches!(effective_policy, polyclave_proto::ScmPolicy::LocalOnly),
-            )
+            .pr_gate_deps(matches!(
+                effective_policy,
+                polyclave_proto::ScmPolicy::LocalOnly
+            ))
             .map_err(|err| match err {
                 Error::Credential => PrGatePrepError::ScmUnconfigured,
                 _ => PrGatePrepError::Internal,

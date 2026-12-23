@@ -21,7 +21,7 @@ struct FakeHub {
     /// Every PR that was really created, as opposed to found.
     created: Mutex<Vec<OpenPrRequest>>,
     reviews: Mutex<Vec<SubmitReviewRequest>>,
-    /// Arming, disarming or merging: never allowed here.
+    /// Arming, disarming or merging: only after an approval.
     merge_calls: Mutex<Vec<&'static str>>,
     hang_at: Mutex<Option<HangAt>>,
     hung: Notify,
@@ -581,4 +581,62 @@ async fn local_job_branch_gate_still_publishes_nothing() {
     assert_eq!(gate.reviews[0].github_review_id, None);
     assert_eq!(remote_ref(&t.remote, JOB), None);
     t.assert_nothing_published("local");
+}
+
+#[tokio::test]
+async fn hosted_job_branch_gate_is_never_merged_by_the_host_on_its_own() {
+    let t = hosted(HostChecks::Pass, 1);
+    let gate = run_pr_gate(&t.deps, t.request(ScmPolicy::SingleAccount))
+        .await
+        .unwrap();
+    let head = gate.head_sha.as_str();
+    let auto = ApprovalActor::HostAuto;
+    let store = &t.fix.store;
+    for status in [
+        PrGateStatus::AwaitingHumanApproval,
+        PrGateStatus::AwaitingChecks,
+    ] {
+        store.set_pr_gate_status(&gate.id, status).unwrap();
+        let merge =
+            merge_or_arm_approved_gate(store, t.scm.as_ref(), &gate.id, head, auto.clone(), None);
+        assert!(matches!(merge.await, Err(Error::Policy)), "{status:?}");
+        let asked = approve_pr_gate_by(&t.deps, &gate.id, head, None, auto.clone());
+        assert!(matches!(asked.await, Err(Error::Policy)), "{status:?}");
+        // The ledger refuses it as well.
+        assert!(store
+            .approve_pr_gate_by(&gate.id, head, auto.clone())
+            .is_err());
+        assert_eq!(store.pr_gate(&gate.id).unwrap().status, status);
+    }
+    assert!(t.scm.merge_calls.lock().unwrap().is_empty());
+
+    // A person may.
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+        .unwrap();
+    let merged = approve_pr_gate(&t.deps, &gate.id, head, None)
+        .await
+        .unwrap();
+    assert_eq!(merged.status, PrGateStatus::Merged);
+    assert_eq!(*t.scm.merge_calls.lock().unwrap(), ["merge"]);
+}
+
+#[tokio::test]
+async fn hosted_job_branch_merge_path_still_refuses_a_local_gate() {
+    let t = hosted(HostChecks::Pass, 1);
+    let gate = run_pr_gate(&t.deps, t.request(ScmPolicy::LocalOnly))
+        .await
+        .unwrap();
+    let err = approve_pr_gate(&t.deps, &gate.id, &gate.head_sha, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Http { status: 409, ref detail } if detail.contains("local job-branch gate is approved by the host daemon")),
+        "{err:?}"
+    );
+    assert!(t.scm.merge_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        t.fix.store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AwaitingHumanApproval
+    );
 }

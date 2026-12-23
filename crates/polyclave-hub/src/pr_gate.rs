@@ -5799,6 +5799,32 @@ pub fn begin_gate_approval(store: &Store) -> Result<polyclave_store::GateActionW
     })
 }
 
+/// What a person's approval of a job branch rests on, local or hosted: the
+/// reviews and host checks of exactly `head`, and no open scope violation.
+pub fn check_job_branch_evidence(gate: &PrGateDto, head: &str) -> Result<()> {
+    let on_head = || gate.reviews.iter().filter(|r| r.reviewed_sha == head);
+    let problem = if gate.review_mode == Some(ReviewMode::Off) {
+        "job-branch gates require a reviewer before merge"
+    } else if !gate.scope_violations.is_empty() {
+        "job-branch gate has unresolved scope violations"
+    } else if on_head().next().is_none() || on_head().any(|r| r.verdict != ReviewVerdict::Approve) {
+        "job-branch gate requires approving review(s) for the current head before merge"
+    } else if gate
+        .host_checks
+        .iter()
+        // A check that never finished is recorded as not passed.
+        .any(|c| c.checked_sha == head && !c.passed)
+    {
+        "job-branch gate has failing host checks for the current head"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Http {
+        status: 409,
+        detail: problem.into(),
+    })
+}
+
 struct MergeDeps<'a> {
     window: polyclave_store::GateActionWindow,
     store: &'a Store,
@@ -5916,23 +5942,21 @@ pub(crate) async fn merge_or_arm_approved_gate(
         window: begin_gate_approval(store)?,
     };
     let waiting = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
-    if waiting.kind == PrGateKind::JobBranch {
-        return Err(Error::Http {
-            status: 409,
-            detail: if waiting.scm_policy == Some(ScmPolicy::LocalOnly) {
-                "a local job-branch gate is approved by the host daemon, which fast-forwards its base branch".into()
-            } else {
-                "GitHub push for job-branch gates is a later job".into()
-            },
-        });
-    }
+    let job_branch = waiting.kind == PrGateKind::JobBranch;
     if waiting.scm_policy == Some(ScmPolicy::LocalOnly) {
         return Err(Error::Http {
             status: 409,
-            detail:
+            detail: if job_branch {
+                "a local job-branch gate is approved by the host daemon, which fast-forwards its base branch"
+            } else {
                 "a local gate is approved by the host daemon, which fast-forwards its result branch"
-                    .into(),
+            }
+            .into(),
         });
+    }
+    if job_branch && automatic {
+        // Only a person merges a job branch.
+        return Err(Error::Policy);
     }
     let guard = auto_merge_locks().lock(gate_id).await;
     deps.store.ensure_writable().map_err(map_store_err)?;
@@ -5993,6 +6017,9 @@ pub(crate) async fn merge_or_arm_approved_gate(
     }
     if waiting_gate.status != allowed_status || waiting_gate.auto_merge_armed {
         return Err(Error::Policy);
+    }
+    if job_branch {
+        check_job_branch_evidence(&waiting_gate, expected_head_sha)?;
     }
     let pr_state = read_candidate(&deps, &waiting_gate, hub_session_id).await?;
     if designated {

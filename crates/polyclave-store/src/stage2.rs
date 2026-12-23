@@ -2386,10 +2386,17 @@ impl Store {
             if local && (auto || gate.pr_number.is_some()) {
                 return Err(Error::ConflictError);
             }
+            // A hosted job branch is merged only by a person, and only as a PR.
+            if !local
+                && gate.kind == PrGateKind::JobBranch
+                && (auto || gate.pr_number.is_none())
+            {
+                return Err(Error::ConflictError);
+            }
             let mut journal = None;
             let is_local_job_merge = matches!(effect, ApprovalEffect::Merge { .. });
             let (status, action, detail, merged_sha) = match effect {
-                ApprovalEffect::Remote if !local && gate.kind == PrGateKind::PerRun => {
+                ApprovalEffect::Remote if !local => {
                     if gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
                         if auto {
                             return Err(Error::ConflictError);
@@ -2776,12 +2783,14 @@ impl Store {
     /// A crash can leave a hosted PR between the approval write and the
     /// registration of a remote operation. These are not armed gates: a
     /// local Pause must never try to revoke something we did not request.
+    /// A job branch counts only with the receipt of a person's approval.
     pub fn unregistered_pr_approvals(&self) -> Result<Vec<PrGateDto>> {
         self.read(|db| {
             ids(
                 db,
                 "SELECT id FROM pr_gates
-                 WHERE kind='per_run' AND scm_policy IS NOT 'local_only' AND pr_number IS NOT NULL
+                 WHERE (kind='per_run' OR approved_at IS NOT NULL)
+                   AND scm_policy IS NOT 'local_only' AND pr_number IS NOT NULL
                    AND status='approved' AND auto_merge_armed=0 AND remote_intent IS NULL
                  ORDER BY rowid",
             )?
@@ -2816,7 +2825,8 @@ impl Store {
             };
             let changed = db.execute(
                 "UPDATE pr_gates SET status=?1,status_detail=?2,approved_at=NULL
-                 WHERE id=?3 AND kind='per_run' AND scm_policy IS NOT 'local_only'
+                 WHERE id=?3 AND (kind='per_run' OR approved_at IS NOT NULL)
+                   AND scm_policy IS NOT 'local_only'
                    AND status='approved' AND auto_merge_armed=0 AND remote_intent IS NULL
                    AND repo_slug=?4 AND pr_number=?5 AND head_sha=?6
                    AND base_sha=?7 AND base_branch IS ?8 AND approved_at IS ?9 AND updated_at=?10",

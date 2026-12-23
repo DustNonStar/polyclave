@@ -2371,10 +2371,10 @@ async fn local_only_job_branch_gate_merges_main_end_to_end_and_refuses_unsafe_st
 }
 
 #[tokio::test]
-async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
+async fn github_mode_job_branch_gate_approval_merges_through_the_host() {
     let (dir, hub, _rx) = test_hub().await;
     let (repo, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
-        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/gate-gh-refuse");
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/gate-gh-merge");
     let r2 = run2_id.clone();
     hub.store
         .write(move |db| {
@@ -2397,6 +2397,16 @@ async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
             polyclave_proto::ScmPolicy::SingleAccount,
         )
         .unwrap();
+    let scm = Arc::new(MockScmState::default());
+    *scm.base_sha.lock().unwrap() = base_sha.clone();
+    *scm.head_sha.lock().unwrap() = Some(c2_sha.clone());
+    *scm.merge_state_status.lock().unwrap() = Some("CLEAN".into());
+    hub.set_scm(Arc::new(MockScmClient {
+        state: scm.clone(),
+        polled: None,
+    }));
+    let pusher = Arc::new(MockPusher::new());
+    hub.set_pusher(pusher.clone());
     hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
     hub.set_check_runner(Arc::new(
         polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
@@ -2416,7 +2426,7 @@ async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
         .clone()
         .oneshot(authed_post(
             &format!("/api/pr-gates/{run2_id}/run"),
-            json!({ "branch": "lead/gate-gh-refuse", "repo_slug": "org/repo" }),
+            json!({ "branch": "lead/gate-gh-merge", "repo_slug": "org/repo" }),
         ))
         .await
         .unwrap();
@@ -2426,6 +2436,19 @@ async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
     let gate_id = gate_json["id"].as_str().unwrap().to_owned();
     hub.wait_pr_gate(&gate_id).await;
 
+    // Published and waiting: nothing is merged without a person.
+    let waiting = hub.store.pr_gate(&gate_id).unwrap();
+    assert_eq!(
+        waiting.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(waiting.pr_number, Some(42));
+    assert_eq!(
+        *pusher.pushed.lock().unwrap(),
+        [(c2_sha.clone(), "lead/gate-gh-merge".to_owned())]
+    );
+    assert!(scm.merged_nodes.lock().unwrap().is_empty());
+
     let approve_res = app
         .oneshot(authed_post(
             &format!("/api/pr-gates/{gate_id}/approve"),
@@ -2433,18 +2456,22 @@ async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
         ))
         .await
         .unwrap();
-    assert_eq!(approve_res.status(), StatusCode::CONFLICT);
+    assert_eq!(approve_res.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&approve_res.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
+    assert_eq!(body["status"], "merged");
+    assert_eq!(body["merged_sha"], "f".repeat(40));
     assert_eq!(
-        body["message"],
-        "GitHub push for job-branch gates is a later job"
+        *scm.merged_nodes.lock().unwrap(),
+        [("PR_node_42".to_owned(), c2_sha.clone())]
     );
+    assert!(scm.enabled_nodes.lock().unwrap().is_empty());
+    // GitHub merged; the host does not move the local target.
     assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_sha);
     assert_eq!(
         hub.store.pr_gate(&gate_id).unwrap().status,
-        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+        polyclave_proto::PrGateStatus::Merged
     );
 
     hub.close().await;

@@ -166,8 +166,11 @@ pub(crate) async fn check(
     else {
         return Ok(CiCheckOutcome::ReadFailed);
     };
+    // The PR's target decides what is required. A Run of a job may itself be
+    // based on the job branch, which has no protection rules.
+    let base = gate.base_branch.as_deref().unwrap_or(&run.base_branch);
     let Ok(snapshot) = scm
-        .candidate_ci(&gate.repo_slug, &run.base_branch, &gate.head_sha)
+        .candidate_ci(&gate.repo_slug, base, &gate.head_sha)
         .await
     else {
         return Ok(CiCheckOutcome::ReadFailed);

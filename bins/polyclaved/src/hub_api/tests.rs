@@ -3888,7 +3888,7 @@ impl HubModelProvider for MockCouncilProvider {
 
 #[derive(Default)]
 pub(super) struct MockScmState {
-    base_sha: Mutex<String>,
+    pub(super) base_sha: Mutex<String>,
     pub(super) open_error: Mutex<Option<String>>,
     pub(super) protection_error: Mutex<Option<bool>>,
     pub(super) protection_without_reviews: Mutex<bool>,
@@ -10158,6 +10158,7 @@ mod job_branch_tests;
 
 mod device_access;
 mod explicit_kind;
+mod hosted_job_delivery;
 mod local_landing;
 mod maintenance_attention;
 mod mesh_admission;
