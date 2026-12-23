@@ -13,7 +13,8 @@ Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave,
 | C `s1-local-landing` | 2 | A, B |
 | Small fix `s1-sweep-and-sandbox-test` | 2 | C |
 | D `s1-explicit-gate-kind` | 2 | C |
-| E onwards: shared step record for hosted job delivery, then callers one by one | to be planned | D |
+| E `s1-hosted-job-delivery` | 2 | D |
+| F onwards: switch callers one by one (automatic, Hub tool, MCP, page) and remaining stage 1 work | to be planned | E |
 
 Jobs from D on get their own section later. They follow the stage 1 row of the roadmap: smallest durable steps for one delivery, the three authorization scopes, the project check list, old-test rerun, then JobBranch from review to cleanup, local before hosted. PerRun is deleted only when every condition of D50 §10 is proven.
 
@@ -127,6 +128,26 @@ Today callers cannot pass an explicit `kind` (`per_run` or `job_branch`) when op
 - Paths: `bins/polyclaved/src/hub_api/tools.rs`, `bins/polyclaved/src/lead_mcp_tools.rs`, `bins/polyclaved/src/lead_mcp_tests.rs`, `bins/polyclaved/src/hub_api/tests/`.
 
 Out of scope: hosted JobBranch approval/merge execution (Job E), changing any default gate kind, UI/page changes.
+
+## Job E · s1-hosted-job-delivery
+
+Join the host's existing review, privacy scan, native Git push, PR open, CI check, merge, and settlement pieces for hosted (`ScmPolicy != LocalOnly`) `JobBranch` gates so the host can publish and merge GitHub job branches itself after human approval. Local `JobBranch` gates keep their existing behavior unchanged.
+
+**E1 `feat(delivery): publish and open PR for hosted job-branch gates`**
+
+- In `crates/polyclave-hub/src/pr_gate.rs`, extract/reuse the hosted publication path used by `execute_per_run_pr_gate` (`confirm_review_base`, `publication_stopped`, `check_publication_source`, `publication::draft`, `push_verified_sha`, `open_or_find_pr`, `record_pr_opened`, sanitized review publication via `link_published_review`, `request_designated_review`) so `execute_job_branch_gate` runs it when `req.scm_policy != ScmPolicy::LocalOnly` after reviews and host checks pass, before entering `AwaitingHumanApproval`.
+- Preserve idempotency across interruptions/restarts: do not duplicate PRs or already-linked reviews, never force-push or overwrite a moved remote branch, never auto-merge before human approval, and keep `ScmPolicy::LocalOnly` `JobBranch` gates unchanged.
+- Real-path test through `execute_job_branch_gate` (fake `ScmClient` + `GitPusher` + real bare mirror, under `crates/polyclave-hub/src/pr_gate/`): review + host checks pass -> baseline verified -> `lead/<job>` pushed -> PR opened and recorded -> approved reviews published -> `AwaitingHumanApproval`; privacy/draft refusal escalates without pushing; restart/resume after PR open does not duplicate PR or reviews.
+- Paths: `crates/polyclave-hub/src/pr_gate.rs`, `crates/polyclave-hub/src/pr_gate/`, `crates/polyclave-store/src/stage2.rs`, `crates/polyclave-store/src/stage2/`.
+
+**E2 `feat(delivery): allow approving and merging hosted job-branch gates through the host`**
+
+- Lift the 409 block for hosted `JobBranch` gates in `bins/polyclaved/src/hub_api.rs` (`approve_pr_gate_by`) and `crates/polyclave-hub/src/pr_gate.rs` (`merge_or_arm_approved_gate`), while keeping the 409 guard for `LocalOnly` gates inside `merge_or_arm_approved_gate` so local gates stay on `approve_local_pr_gate`.
+- For hosted `JobBranch` approval in `merge_or_arm_approved_gate`, enforce all existing safety gates (exact-SHA match, authorization window, not paused, no scope violations, approved reviews for `expected_sha`, host checks passed when recorded/required, PR open at `expected_sha`, CI checks satisfied) and complete delivery through `checkpoint_hosted` + `settlement::settle` (closing the Ticket once and cleaning up the merged job branch and Run branches).
+- Real-path HTTP test through `POST /api/pr-gates/{gate_id}/approve` in a new file under `bins/polyclaved/src/hub_api/tests/` (keeping `tests.rs` under the 400 KB limit): approving a hosted `JobBranch` gate merges (or arms auto-merge when CI is pending), records `Delivery::Hosted`, settles and closes the Ticket once; stale SHA, missing PR, global pause, or failed checks are refused without merging; restart after GitHub merge replays settlement cleanly without re-merging.
+- Paths: `crates/polyclave-hub/src/pr_gate.rs`, `crates/polyclave-hub/src/pr_gate/`, `crates/polyclave-hub/src/settlement.rs`, `bins/polyclaved/src/hub_api.rs`, `bins/polyclaved/src/hub_api/job_branch_tests.rs`, `bins/polyclaved/src/hub_api/tests.rs`, `bins/polyclaved/src/hub_api/tests/`.
+
+Out of scope: switching default gate kinds, UI/page changes, deleting `PerRun`.
 
 ## Budget, trial limits
 
