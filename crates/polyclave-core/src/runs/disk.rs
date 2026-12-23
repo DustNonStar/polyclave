@@ -341,8 +341,9 @@ impl RunManager {
         }
         let sweep = self.trim_attempt_builds(now, boot, jobs, max, &usage, before_read)?;
         // What was freed may include output written after the walk, so only a
-        // new walk knows the total. If it fails, the earlier one stays.
-        if sweep.bytes > 0 {
+        // new walk knows the total. If it fails, the earlier one stays. A limit
+        // cleared meanwhile needs no total.
+        if sweep.bytes > 0 && self.disk_limit()?.max_bytes.is_some() {
             self.measure_and_store(SystemTime::now())?;
         }
         Ok(sweep)

@@ -276,6 +276,26 @@ fn a_limit_cleared_or_raised_during_the_pass_stops_the_removals() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_limit_cleared_after_the_first_removal_causes_no_second_walk() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let older = f.built("r1", 120);
+    let newer = f.built("r2", 60);
+    let locked = f.state.join("worktrees/r9-a1/locked");
+    f.runs.set_disk_limit(Some(1)).unwrap();
+    // A second walk would fail at this folder, and `pass_with` with it.
+    let sweep = f.pass_with(2, || {
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        f.runs.set_disk_limit(None).unwrap();
+    });
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(sweep.removed, 1, "{sweep:?}");
+    assert!(!older.exists() && newer.exists());
+}
+
 #[test]
 fn a_raised_limit_that_is_still_exceeded_is_followed_until_it_is_met() {
     let f = fixture();
