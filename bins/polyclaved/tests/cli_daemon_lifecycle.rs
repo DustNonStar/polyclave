@@ -435,6 +435,9 @@ fn wait_reports_an_ended_run_over_a_daemon_restart() {
     let repo = scratch.path().join("repo");
     let fake_bin = scratch.path().join("bin");
     std::fs::create_dir_all(&repo).unwrap();
+    // Admission compares the canonical path with the stored text, and the
+    // temporary folder can lie behind a link, as on macOS.
+    let repo = polyclave_os::canonical_real_path(&repo).unwrap();
     std::fs::create_dir_all(&fake_bin).unwrap();
     std::fs::write(repo.join("hello.txt"), "hello\n").unwrap();
     for args in [
@@ -462,7 +465,6 @@ fn wait_reports_an_ended_run_over_a_daemon_restart() {
     .unwrap();
 
     let mut daemon = ready_daemon(&state, &path);
-    // The stored spelling need not be the one the CLI sends.
     let repo_cwd = repo.to_str().unwrap().to_owned();
     let store = polyclave_store::Store::open(state.join("polyclave.sqlite")).unwrap();
     let stored = repo_cwd.clone();
