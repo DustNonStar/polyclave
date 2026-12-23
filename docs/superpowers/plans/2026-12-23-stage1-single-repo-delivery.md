@@ -14,7 +14,8 @@ Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave,
 | Small fix `s1-sweep-and-sandbox-test` | 2 | C |
 | D `s1-explicit-gate-kind` | 2 | C |
 | E `s1-hosted-job-delivery` | 2 | D |
-| F onwards: switch callers one by one (automatic, Hub tool, MCP, page) and remaining stage 1 work | to be planned | E |
+| F `s1-three-tier-scope` | 2 | E |
+| G onwards: project check list (D37), old-test rerun (D28 §7), and caller migration | to be planned | F |
 
 Jobs from D on get their own section later. They follow the stage 1 row of the roadmap: smallest durable steps for one delivery, the three authorization scopes, the project check list, old-test rerun, then JobBranch from review to cleanup, local before hosted. PerRun is deleted only when every condition of D50 §10 is proven.
 
@@ -148,6 +149,27 @@ Join the host's existing review, privacy scan, native Git push, PR open, CI chec
 - Paths: `crates/polyclave-hub/src/pr_gate.rs`, `crates/polyclave-hub/src/pr_gate/`, `crates/polyclave-hub/src/settlement.rs`, `bins/polyclaved/src/hub_api.rs`, `bins/polyclaved/src/hub_api/job_branch_tests.rs`, `bins/polyclaved/src/hub_api/tests.rs`, `bins/polyclaved/src/hub_api/tests/`.
 
 Out of scope: switching default gate kinds, UI/page changes, deleting `PerRun`.
+
+## Job F · s1-three-tier-scope
+
+Implement the first version of D17's three-tier file scope (explicit `allowed_paths`, pre-authorized `expandable_paths`, and `protected` zone) so Tickets can safely expand into pre-approved adjacent modules/tests without cancelling and recreating the Ticket, while protected files can never be unlocked by ordinary expansion. Also fix the non-blocking `resume_gate_id` nit from Job E (`r60eb0361`).
+
+**F1 `feat(scope): add three-tier file scope classification and protected-zone guard`**
+
+- In `crates/polyclave-core/src/scope.rs`, add three-tier scope classification (`ScopeTier`: `Allowed`, `Expandable`, `Protected`, `OutOfScope`) and default protected-zone patterns (credentials/env files, `.github/workflows/**`, `Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`, `migrations/**`) plus custom `protected_paths` and `forbidden_paths`.
+- Protected and forbidden rules always override `expandable_paths` (widening an expandable directory never unlocks a protected or forbidden file); preserve exact directory-boundary, literal-path, and rename-both-ends semantics.
+- Fix the Job E nit in `bins/polyclaved/src/hub_api.rs` (`prepare_pr_gate_run_with_resume`): derive `local` for `pr_gate_deps` from `review_gate.and_then(|g| g.scm_policy).unwrap_or(effective_policy)`.
+- Real-path tests in `crates/polyclave-core/tests/three_tier_scope.rs` (including mirror diff with renames and protected-over-expandable precedence) and a regression test in `bins/polyclaved/src/hub_api/tests/hosted_job_delivery.rs` for the `resume_gate_id` nit.
+- Paths: `crates/polyclave-core/src/scope.rs`, `crates/polyclave-core/tests/`, `bins/polyclaved/src/hub_api.rs`, `bins/polyclaved/src/hub_api/tests/`.
+
+**F2 `feat(tickets): support pre-authorized scope expansion within expandable_paths`**
+
+- Support optional `expandable_paths` and `protected_paths` in Ticket mandates (backwards-compatible when omitted) across `crates/polyclave-store/src/hub.rs`, HTTP ticket creation (`bins/polyclaved/src/hub_api/http.rs`), and lead MCP `create_ticket` (`bins/polyclaved/src/lead_mcp_tools.rs`).
+- Add `POST /api/tickets/{id}/expand-scope` (local auth, active ticket check, control-mode/epoch check) that validates requested paths against `expandable_paths` and the protected-zone guard from F1, atomically appends approved paths to `allowed_paths`, and records an audit trail (`before_paths`, `after_paths`, `reason`, `source`).
+- Real-path HTTP tests in `bins/polyclaved/src/hub_api/tests/three_tier_scope.rs` and MCP schema/forwarding test in `bins/polyclaved/src/lead_mcp_tests.rs`: valid expansion succeeds and unlocks `commit_and_stage`/scope checks; protected path inside an expandable dir is refused; out-of-expandable path is refused; closed/cancelled ticket is refused.
+- Paths: `crates/polyclave-store/src/hub.rs`, `crates/polyclave-store/tests/`, `bins/polyclaved/src/hub_api.rs`, `bins/polyclaved/src/hub_api/http.rs`, `bins/polyclaved/src/hub_api/tests.rs`, `bins/polyclaved/src/hub_api/tests/`, `bins/polyclaved/src/lead_mcp_tools.rs`, `bins/polyclaved/src/lead_mcp_tests.rs`.
+
+Out of scope: stage-level pre-approval of protected actions (later Stage 1/2 job), UI/page changes.
 
 ## Budget, trial limits
 
