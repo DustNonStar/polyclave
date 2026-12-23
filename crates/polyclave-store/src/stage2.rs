@@ -2030,7 +2030,12 @@ impl Store {
             (gate_id.to_owned(), review_id.to_owned(), head.to_owned());
         self.write(move |db| {
             let (status, _, current) = gate_state(db, &gate_id)?;
-            if status != PrGateStatus::Reviewing
+            // A job branch is published after its host checks.
+            let phase = match load_pr_gate(db, &gate_id)?.kind {
+                polyclave_proto::PrGateKind::PerRun => PrGateStatus::Reviewing,
+                polyclave_proto::PrGateKind::JobBranch => PrGateStatus::AwaitingChecks,
+            };
+            if status != phase
                 || current != head
                 || db.execute(
                     "UPDATE pr_reviews SET github_review_id=?1 WHERE id=?2 AND pr_gate_id=?3

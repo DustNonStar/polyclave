@@ -22,6 +22,7 @@ use polyclave_store::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    ops::ControlFlow,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock},
@@ -31,6 +32,7 @@ mod candidate;
 pub mod candidate_push;
 pub(crate) mod ci;
 pub mod delivery_ci;
+mod hosted_publish;
 #[cfg(any(test, target_os = "macos"))]
 mod test_summary;
 use candidate::{CandidateReview, ReviewAnchor};
@@ -3361,8 +3363,9 @@ pub fn admit_pr_gate(
 }
 
 /// Escalates any per-Run PR gate left in `pending`, `reviewing`, or `revise_requested`
-/// when the daemon restarts so it does not stay wedged. Job-branch gates have
-/// pushed nothing and are resumed via [`recover_and_resume_job_branch_gate`].
+/// when the daemon restarts so it does not stay wedged. Job-branch gates are
+/// not escalated: their reviews and publication are resumed via
+/// [`recover_and_resume_job_branch_gate`].
 pub fn recover_stalled_pr_gates(store: &Store) -> Result<usize> {
     let mut recovered = 0usize;
     for gate in store.list_pr_gates().map_err(map_store_err)? {
@@ -3395,7 +3398,7 @@ pub fn recover_stalled_pr_gates(store: &Store) -> Result<usize> {
 pub async fn recover_and_resume_job_branch_gate(
     deps: &PrGateDeps,
     gate: PrGateDto,
-    req: RunPrGateRequest,
+    mut req: RunPrGateRequest,
 ) -> Result<PrGateDto> {
     if gate.kind != PrGateKind::JobBranch
         || !matches!(
@@ -3407,6 +3410,18 @@ pub async fn recover_and_resume_job_branch_gate(
         )
     {
         return Ok(gate);
+    }
+    // Where a gate may publish was fixed at admission. The request may name
+    // another Run of the Ticket, or follow a review policy changed since.
+    match gate.scm_policy {
+        Some(ScmPolicy::LocalOnly) => req.scm_policy = ScmPolicy::LocalOnly,
+        Some(policy) => {
+            req.scm_policy = policy;
+            req.merger_login = gate.merger_login.clone();
+            req.run_id = gate.run_id.clone();
+            req.repo_slug = gate.repo_slug.clone();
+        }
+        None => {}
     }
     enforce_review_policy(&deps.store, &req, Some(&gate))?;
     let selected_reviewers = if gate.status == PrGateStatus::AwaitingChecks {
@@ -3455,7 +3470,7 @@ fn check_publication_source(
     pr: Option<u64>,
 ) -> Result<()> {
     let gate = store.pr_gate(gate_id).map_err(map_store_err)?;
-    if gate.kind != PrGateKind::PerRun
+    if gate.kind != req.kind
         || gate.run_id != req.run_id
         || gate.repo_slug != req.repo_slug
         || gate.branch != req.branch
@@ -3469,29 +3484,11 @@ fn check_publication_source(
     Ok(())
 }
 
-/// Hands a reviewed gate to a person on a path that can lead nowhere else. A
-/// local gate does so in one write; hosted gates keep the visible `approved`
-/// step.
-fn hand_to_human(
-    store: &Store,
-    gate_id: &str,
-    policy: ScmPolicy,
-    head: &str,
-    reason: &str,
-) -> Result<PrGateDto> {
-    if policy == ScmPolicy::LocalOnly {
-        return store
-            .await_human_after_review(gate_id, head, Some(reason))
-            .map_err(map_store_err);
-    }
-    let approved = store
-        .set_pr_gate_status_unless_terminal(gate_id, PrGateStatus::Approved)
-        .map_err(map_store_err)?;
-    if approved.status != PrGateStatus::Approved {
-        return Ok(approved);
-    }
+/// Hands a reviewed gate to a person on a path that can lead nowhere else, in
+/// one write, so an interruption cannot leave the gate between two states.
+fn hand_to_human(store: &Store, gate_id: &str, head: &str, reason: &str) -> Result<PrGateDto> {
     store
-        .await_human_approval_with_detail(gate_id, head, Some(reason))
+        .await_human_after_review(gate_id, head, Some(reason))
         .map_err(map_store_err)
 }
 
@@ -3502,40 +3499,13 @@ async fn execute_per_run_pr_gate(
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
     let local = req.scm_policy == ScmPolicy::LocalOnly;
-    if !local && gate.base_branch.as_deref() != Some(req.base_branch.as_str()) {
-        return escalate(
-            deps,
-            &gate.id,
-            req.hub_session_id.as_deref(),
-            "target_changed",
-            "the requested PR target does not match the Run; nothing was published",
-        );
-    }
-    check_publication_source(&deps.store, &gate.id, &req, &req.head_sha, None)?;
-    // Publish target: only the origin snapshotted at admission, and only when
-    // it names exactly this GitHub repository. Checked before anything is
-    // pushed or a PR is opened.
-    let snapshot = deps
-        .store
-        .run_origin_snapshot(&req.run_id)
-        .map_err(map_store_err)?;
-    let target = match (
-        local,
-        resolve_publish_target(snapshot.as_ref(), &req.repo_slug),
-    ) {
-        (true, _) => None,
-        (false, Ok(target)) => Some(target),
-        (false, Err(rejection)) => {
-            return escalate(
-                deps,
-                &gate.id,
-                req.hub_session_id.as_deref(),
-                "publish_origin",
-                &format!(
-                    "cannot publish to {}: {rejection}; nothing was pushed",
-                    req.repo_slug
-                ),
-            );
+    let target = if local {
+        check_publication_source(&deps.store, &gate.id, &req, &req.head_sha, None)?;
+        None
+    } else {
+        match hosted_publish::resolve_target(deps, &gate, &req)? {
+            ControlFlow::Continue(target) => Some(target),
+            ControlFlow::Break(stopped) => return Ok(stopped),
         }
     };
 
@@ -3559,80 +3529,11 @@ async fn execute_per_run_pr_gate(
     }
 
     if let Some(target) = target.as_ref() {
-        let preflight = match if req.scm_policy == ScmPolicy::DesignatedMerger {
-            deps.scm
-                .preflight_designated_merger(
-                    &req.repo_slug,
-                    &req.base_branch,
-                    designated_login(deps, &req, &gate)?,
-                )
-                .await
-        } else {
-            deps.scm
-                .preflight_repo(&req.repo_slug, &req.base_branch, req.scm_policy)
-                .await
-        } {
-            Ok(report) => report,
-            Err(err) => {
-                let err = map_scm_err(err);
-                let _ = deps
-                    .store
-                    .set_pr_gate_failed(&gate.id, &sanitized_gate_failure(&err));
-                return Err(err);
-            }
-        };
-        if !preflight.passed {
-            let _ = deps
-                .store
-                .set_pr_gate_failed(&gate.id, "PR preflight failed");
-            let summary = if preflight.issues.is_empty() {
-                "PR preflight failed".to_owned()
-            } else {
-                format!("PR preflight failed: {}", preflight.issues.join("; "))
-            };
-            enqueue_hub_notice(
-                &deps.store,
-                req.hub_session_id.as_deref(),
-                &format!("pr_gate:{}:preflight_failed", gate.id),
-                &summary,
-            );
-            return Err(Error::Http {
-                status: 422,
-                detail: summary,
-            });
-        }
-
-        // GitHub computes the PR's diff from the remote base branch, so the branch
-        // the PR merges into must still contain the Run's reviewed baseline. Checked
-        // here, before the scope check and before the first push.
-        if deps
-            .pusher
-            .confirm_review_base(target, &req.mirror_path, &req.base_branch, &req.base_sha)
-            .await
-            .is_err()
+        if let ControlFlow::Break(stopped) =
+            hosted_publish::preflight(deps, &gate, &req, target).await?
         {
-            return escalate(
-            deps,
-            &gate.id,
-            req.hub_session_id.as_deref(),
-            "review_base",
-            &format!(
-                "the remote branch {} of {} no longer contains the reviewed base {}; the PR would show a range no reviewer read, so nothing was pushed and no PR was opened",
-                req.base_branch, req.repo_slug, req.base_sha
-            ),
-        );
+            return Ok(stopped);
         }
-    }
-    if !local
-        && publication::draft(&req.pr_title, &req.pr_body, &req.base_sha, &req.head_sha).is_none()
-    {
-        return escalate(
-            deps,
-            &gate.id,
-            req.hub_session_id.as_deref(),
-            "publication_refused",
-            "PR draft withheld: check source, length and private content; nothing was pushed",
-        );
     }
 
     // 3-layer touched_paths scope check (1 worker bounce, escalate on 2nd violation)
@@ -4144,102 +4045,20 @@ async fn execute_per_run_pr_gate(
             .map_err(map_store_err)?;
     }
 
-    // Push exactly the R1-verified SHA from the authoritative mirror, then
-    // open/find the PR. The pusher confirms the remote tip equals that SHA.
-    // A publish refusal means the destination branch is not this gate's to
-    // overwrite: nothing was pushed, and a human decides rather than the gate
-    // forcing the branch.
-    let pr_number = if let Some(target) = target.as_ref() {
-        // Preflight can precede several independent review rounds.
-        if mode != ReviewMode::Off
-            && deps
-                .pusher
-                .confirm_review_base(target, &req.mirror_path, &req.base_branch, &req.base_sha)
-                .await
-                .is_err()
+    // Push exactly the R1-verified SHA from the authoritative mirror, open or
+    // find the PR, and publish the final round's approvals. Persisted review IDs
+    // distinguish that round from old verdicts, including a rejected round
+    // followed by a review of the same SHA.
+    if let Some(target) = target.as_ref() {
+        gate = match hosted_publish::publish(deps, gate, &req, &current_head, target, approvals)
+            .await?
         {
-            return escalate(
-                deps,
-                &gate.id,
-                req.hub_session_id.as_deref(),
-                "review_base",
-                "The reviewed baseline changed before publication; nothing was pushed",
-            );
-        }
-        if let Some(stopped) = candidate::publication_stopped(deps, &gate)? {
-            return Ok(stopped);
-        }
-        check_publication_source(&deps.store, &gate.id, &req, &current_head, None)?;
-        let Some(pr_body) =
-            publication::draft(&req.pr_title, &req.pr_body, &req.base_sha, &current_head)
-        else {
-            return escalate(
-                deps,
-                &gate.id,
-                req.hub_session_id.as_deref(),
-                "publication_refused",
-                "PR draft withheld: check source, length and private content; nothing was pushed",
-            );
+            ControlFlow::Continue(gate) => gate,
+            ControlFlow::Break(stopped) => return Ok(stopped),
         };
-        match deps
-            .pusher
-            .push_verified_sha(target, &req.mirror_path, &current_head, &req.branch, None)
-            .await
-        {
-            Ok(()) => {}
-            Err(Error::Publish) => {
-                return escalate(
-                    deps,
-                    &gate.id,
-                    req.hub_session_id.as_deref(),
-                    "push_refused",
-                    &format!(
-                        "refusing to publish {current_head} to {} on branch {}: the branch moved or already holds a different commit, so pushing would overwrite work this gate did not create; nothing was pushed and no PR was opened",
-                        req.repo_slug, req.branch
-                    ),
-                );
-            }
-            Err(Error::Policy) => {
-                return escalate(
-                    deps,
-                    &gate.id,
-                    req.hub_session_id.as_deref(),
-                    "push_unpublishable",
-                    &format!(
-                        "refusing to publish {current_head} to {} on branch {}: the SHA is not a commit of the host mirror, or the branch name is not a valid ref; nothing was pushed",
-                        req.repo_slug, req.branch
-                    ),
-                );
-            }
-            Err(err) => return Err(err),
-        }
-
-        if let Some(stopped) = candidate::publication_stopped(deps, &gate)? {
-            return Ok(stopped);
-        }
-        let pr = deps
-            .scm
-            .open_or_find_pr(OpenPrRequest {
-                repo_slug: req.repo_slug.clone(),
-                head_branch: req.branch.clone(),
-                base_branch: req.base_branch.clone(),
-                title: req.pr_title.clone(),
-                body: pr_body,
-            })
-            .await
-            .map_err(map_scm_err)?;
-
-        gate = deps
-            .store
-            .record_pr_opened(&gate.id, pr.number as u32, &pr.html_url)
-            .map_err(map_store_err)?;
-        pr.number
-    } else {
-        0
-    };
+    }
 
     if mode == ReviewMode::Off {
-        request_designated_review(deps, &req, &gate, pr_number).await?;
         // Review disabled: push & open PR, never arm auto-merge, require human approval.
         let awaiting = deps
             .store
@@ -4265,88 +4084,6 @@ async fn execute_per_run_pr_gate(
         return Ok(awaiting);
     }
 
-    if !local {
-        // Persisted review IDs distinguish this final round from old verdicts,
-        // including a rejected round followed by a review of the same SHA.
-        for review in approvals {
-            if let Some(stopped) = candidate::publication_stopped(deps, &gate)? {
-                return Ok(stopped);
-            }
-            let comment = matches!(
-                req.scm_policy,
-                ScmPolicy::SingleAccount | ScmPolicy::DesignatedMerger
-            );
-            let vendor = vendor_slug(review.reviewer_vendor);
-            check_publication_source(&deps.store, &gate.id, &req, &current_head, Some(pr_number))?;
-            let remote_pr = deps
-                .scm
-                .get_pr_state(&req.repo_slug, pr_number)
-                .await
-                .map_err(map_scm_err)?;
-            if remote_pr.merged
-                || !remote_pr.state.eq_ignore_ascii_case("open")
-                || remote_pr.head_sha != current_head
-            {
-                return escalate(
-                    deps,
-                    &gate.id,
-                    req.hub_session_id.as_deref(),
-                    "stale_review_refused",
-                    &format!(
-                        "refusing stale review on PR #{pr_number}: remote PR state is {} (merged={}) at {}, expected open at {current_head}",
-                        remote_pr.state, remote_pr.merged, remote_pr.head_sha
-                    ),
-                );
-            }
-            let mut submit_req = SubmitReviewRequest {
-                scm_policy: req.scm_policy,
-                repo_slug: req.repo_slug.clone(),
-                pr_number,
-                reviewed_sha: current_head.clone(),
-                vendor: vendor.to_owned(),
-                model: review.reviewer_model.clone(),
-                event: if comment {
-                    ReviewEvent::Comment
-                } else {
-                    ReviewEvent::Approve
-                },
-                body: if comment {
-                    format!(
-                        "Polyclave review verdict: approve\n{}\n\n{}",
-                        crate::scm::format_agent_reviewer_marker(
-                            vendor,
-                            &review.reviewer_model,
-                            &current_head
-                        ),
-                        review.comments
-                    )
-                } else {
-                    review.comments
-                },
-            };
-            let Some(sanitized_body) = publication::review_body(&submit_req) else {
-                return escalate(
-                    deps,
-                    &gate.id,
-                    req.hub_session_id.as_deref(),
-                    "publication_refused",
-                    "review withheld: check source, length and private content",
-                );
-            };
-            submit_req.body = sanitized_body;
-            let submitted = deps
-                .scm
-                .submit_review(submit_req)
-                .await
-                .map_err(map_scm_err)?;
-            gate = deps
-                .store
-                .link_published_review(&gate.id, &review.id, &current_head, submitted.id as i64)
-                .map_err(map_store_err)?;
-        }
-    }
-
-    request_designated_review(deps, &req, &gate, pr_number).await?;
     // Heterogeneous reviewers approved this exact SHA. That is not a human
     // decision, so the gate stops here: nothing is armed and GitHub is not asked
     // to merge anything until a person approves this same SHA.
@@ -4456,7 +4193,11 @@ async fn execute_per_run_pr_gate(
     }
     let details = deps
         .scm
-        .list_pr_checks_and_comments(&awaiting.repo_slug, pr_number, &current_head)
+        .list_pr_checks_and_comments(
+            &awaiting.repo_slug,
+            awaiting.pr_number.map(u64::from).ok_or(Error::Policy)?,
+            &current_head,
+        )
         .await
         .map_err(map_scm_err)?;
     auto_merge_checked_gate(
@@ -4755,11 +4496,12 @@ fn verify_and_record_job_branch_fix_round(
 /// Executes a job-branch gate (`lead/<job>` against `main`):
 /// AI review + up to 2 fast-forward fix rounds first, then CI-aligned host
 /// checks in a disposable worktree, stopping at `awaiting_human_approval`.
-/// Never pushes and never opens a PR in B1.
+/// A hosted gate publishes the branch and its PR just before it stops there; a
+/// local gate never pushes. Neither is merged without a person's approval.
 async fn execute_job_branch_gate(
     deps: &PrGateDeps,
     mut gate: PrGateDto,
-    req: RunPrGateRequest,
+    mut req: RunPrGateRequest,
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
     let notice_hub = req
@@ -4793,6 +4535,36 @@ async fn execute_job_branch_gate(
             );
         }
     }
+
+    if resuming_awaiting_checks {
+        if let Err(reason) = candidate::can_resume_checks(&deps.store, &req, &gate) {
+            return escalate_job_branch_with_detail(
+                deps,
+                &gate.id,
+                notice_hub.as_deref(),
+                "review_coverage",
+                reason,
+            );
+        }
+    }
+
+    // A hosted gate refuses early what it could not publish later. Nothing is
+    // pushed until the reviews and host checks of the final head have passed.
+    let target = if req.scm_policy == ScmPolicy::LocalOnly {
+        None
+    } else {
+        req.hub_session_id = notice_hub.clone();
+        let target = match hosted_publish::resolve_target(deps, &gate, &req)? {
+            ControlFlow::Continue(target) => target,
+            ControlFlow::Break(stopped) => return Ok(stopped),
+        };
+        if let ControlFlow::Break(stopped) =
+            hosted_publish::preflight(deps, &gate, &req, &target).await?
+        {
+            return Ok(stopped);
+        }
+        Some(target)
+    };
 
     if gate.status == PrGateStatus::Pending {
         let scope = check_touched_paths(
@@ -5458,17 +5230,6 @@ async fn execute_job_branch_gate(
         }
     }
 
-    if resuming_awaiting_checks {
-        if let Err(reason) = candidate::can_resume_checks(&deps.store, &req, &gate) {
-            return escalate_job_branch_with_detail(
-                deps,
-                &gate.id,
-                notice_hub.as_deref(),
-                "review_coverage",
-                reason,
-            );
-        }
-    }
     // Review passed. Host checks default ON on macOS (sandboxed) and OFF on
     // platforms without a sandbox, unless explicitly disabled for the project.
     let project_repo_cwd: Option<String> = match req.repo_cwd.as_deref().and_then(|p| p.to_str()) {
@@ -5492,10 +5253,21 @@ async fn execute_job_branch_gate(
         None => None,
     };
     if host_checks_setting == Some(false) {
+        gate = match hosted_publish::publish_job_branch(
+            deps,
+            gate,
+            &req,
+            &current_head,
+            target.as_ref(),
+        )
+        .await?
+        {
+            ControlFlow::Continue(gate) => gate,
+            ControlFlow::Break(stopped) => return Ok(stopped),
+        };
         let waiting = hand_to_human(
             &deps.store,
             &gate.id,
-            req.scm_policy,
             &current_head,
             DISABLED_HOST_CHECKS_REASON,
         )?;
@@ -5524,13 +5296,19 @@ async fn execute_job_branch_gate(
     .await
     .unwrap_or(false);
     if !sandbox_available {
-        let waiting = hand_to_human(
-            &deps.store,
-            &gate.id,
-            req.scm_policy,
+        gate = match hosted_publish::publish_job_branch(
+            deps,
+            gate,
+            &req,
             &current_head,
-            NO_SANDBOX_REASON,
-        )?;
+            target.as_ref(),
+        )
+        .await?
+        {
+            ControlFlow::Continue(gate) => gate,
+            ControlFlow::Break(stopped) => return Ok(stopped),
+        };
+        let waiting = hand_to_human(&deps.store, &gate.id, &current_head, NO_SANDBOX_REASON)?;
         if waiting.status != PrGateStatus::AwaitingHumanApproval {
             return Ok(waiting);
         }
@@ -5765,6 +5543,14 @@ async fn execute_job_branch_gate(
         return Ok(awaiting_gate);
     }
 
+    gate =
+        match hosted_publish::publish_job_branch(deps, gate, &req, &current_head, target.as_ref())
+            .await?
+        {
+            ControlFlow::Continue(gate) => gate,
+            ControlFlow::Break(stopped) => return Ok(stopped),
+        };
+
     if applicable_checks == 0 {
         let waiting = deps
             .store
@@ -5774,6 +5560,10 @@ async fn execute_job_branch_gate(
                 Some(NO_MATCHING_CHECKS_REASON),
             )
             .map_err(map_store_err)?;
+        // Another writer settled the hosted gate while it was being published.
+        if target.is_some() && waiting.status != PrGateStatus::AwaitingHumanApproval {
+            return Ok(waiting);
+        }
         enqueue_hub_notice(
             &deps.store,
             notice_hub.as_deref(),
@@ -5790,6 +5580,10 @@ async fn execute_job_branch_gate(
         .store
         .await_human_approval(&gate.id, &current_head)
         .map_err(map_store_err)?;
+    // Another writer settled the hosted gate while it was being published.
+    if target.is_some() && waiting.status != PrGateStatus::AwaitingHumanApproval {
+        return Ok(waiting);
+    }
     enqueue_hub_notice(
         &deps.store,
         notice_hub.as_deref(),
@@ -5810,6 +5604,11 @@ pub(crate) async fn auto_merge_checked_gate(
     details: &crate::scm::PrChecksAndComments,
 ) -> Result<PrGateDto> {
     use polyclave_proto::{TestResultSource, TestStatus};
+    // `awaiting_checks` of a job branch means its own host checks or its
+    // publication. Only that pipeline may move it on, and only to a person.
+    if gate.kind == PrGateKind::JobBranch {
+        return Ok(gate.clone());
+    }
     let policy = store
         .repo_ci_policy(&gate.repo_slug)
         .map_err(map_store_err)?;

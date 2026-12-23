@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tokio::net::TcpListener;
 
+mod hosted_job_branch;
 mod reconciliation;
 mod workflow_checks;
 
@@ -6165,12 +6166,13 @@ async fn job_branch_gate_real_path_reviews_two_commits_runs_checks_and_stops_at_
 }
 
 #[tokio::test]
-async fn job_branch_gate_on_single_account_never_pushes_or_opens_pr() {
+async fn job_branch_gate_on_single_account_publishes_once_and_never_merges() {
     let fix = setup_job_branch_scratch("lead/gh-no-push");
     fix.store
         .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
         .unwrap();
     let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(&fix.c2_sha);
     let pusher = Arc::new(MockPusher {
         pushed: Mutex::new(Vec::new()),
     });
@@ -6202,11 +6204,15 @@ async fn job_branch_gate_on_single_account_never_pushes_or_opens_pr() {
     let gate = run_pr_gate(&deps, req).await.unwrap();
 
     assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
-    assert_eq!(gate.pr_number, None);
-    assert!(pusher.pushed.lock().unwrap().is_empty(), "must never push");
+    assert_eq!(gate.pr_number, Some(42));
+    assert_eq!(
+        *pusher.pushed.lock().unwrap(),
+        [(fix.c2_sha.clone(), "lead/gh-no-push".to_owned())]
+    );
+    assert_eq!(scm.state.reviews.lock().unwrap().len(), 1);
     assert!(
         scm.ops().is_empty(),
-        "must never touch GitHub: {:?}",
+        "must never arm or merge: {:?}",
         scm.ops()
     );
 }
@@ -6515,6 +6521,7 @@ async fn job_branch_gate_requires_reviewer_and_refuses_github_approval() {
         .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
         .unwrap();
     let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(&fix.c2_sha);
     let deps = PrGateDeps {
         store: fix.store.clone(),
         scm: scm.clone(),
