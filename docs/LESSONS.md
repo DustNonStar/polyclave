@@ -495,3 +495,44 @@ A unit that only a person can stop turns one hung step into an hour of nobody wo
 - **根因：** 任务级审查聚焦单分支 diff，容易放过跨任务集成遗漏；主控长期在单会话推进时易对自建演练产生确认偏误。
 - **流程改进：** 将“异构独立阶段审查（Astra）+ 阶段复盘”固化为每个小阶段的固定收尾动作；继续客观记录各模型消耗、耗时、返工与独有发现，样本量充足前不以少量数据更改默认模型路由。
 - **反哺 Polyclave 设计：** 对应 D28 §8 三级审查体系（任务 Reviewer → 小阶段单席旗舰审查 → 重大里程碑 Manager 联审）与 D15 阶段复盘的协作闭环。
+
+---
+
+## 2026-12-23 · Stage 2（自主阶段推进）复盘与三轮独立阶段审查
+
+> 覆盖 Stage 2 全程（S2-A 至 S2-I 初始波次 + R1 至 R6 返工波次，共 44 次 Run：20 Worker、21 有效 Review、3 次 Codex `review_only` 基础设施失败；主线 `4b787ee2..aefeb0e9`）以及三轮独立阶段审查（盲审 `r72321411`、增量复审 `r37a8e3d3`、定向终审 `r249d3ef2`）。
+
+### 64. 暴露无状态 HTTP 路由不等于接入生产调用链：强制使用 Engine Ready / Integrated / Verified 三态验收
+- **发生了什么：** Stage 2 初始波次（S2-A 至 S2-I，`9e94f0e9`）全部 1873 项 Rust 测试、55 项浏览器测试和双平台 CI 全绿，但在独立盲审 `r72321411` 中被判 `REQUEST CHANGES`（4 项 P1：F1–F4）：`/api/stage2/*` 路由大多只接受请求体里的快照或内存对象，没有接入真实 `RunManager` 派发事务、真实 Hub/Worker/Reviewer 记忆装配、真实 SQLite `review_only` 回执校验或真实 Run 镜像写入；甚至在 R4 写完 `Store::authorize_stage` 等全部落库逻辑后，增量复审 `r37a8e3d3` 仍抓出 P1 阻塞 **B1**——没有任何生产 HTTP 路由可以创建、暂停、触发终点或撤销阶段授权。
+- **根因：** 底层引擎和独立 HTTP 测试自洽，容易制造“功能已完成”的错觉；缺少对“真实事件触发 → 实际生产调用方 → 可观察结果变化 → 断开接线后必败的回归测试”的硬验收要求。
+- **流程改进：** 从 Stage 2 返工起严格区分 **Engine Ready（引擎就绪） / Integrated（生产调用链已接入） / Verified（重建运行态实证通过）** 三态；每张功能工单必须在验收标准中写明触发事件、生产调用方、可观察结果及断线必败测试，测试严禁手工补齐生产代码缺失的关键步骤。
+- **反哺 Polyclave 设计：** 纳入 D28 §8 阶段审查必查项与 D52 证据分类；禁止把仅过单元测试或无状态路由测试的模块标记为 `Verified`。
+
+### 65. 基础设施故障严禁进入模型输出 correction 循环，Codex `review_only=true` 沙箱连接异常需独立分类恢复
+- **发生了什么：** Stage 2 期间三次派发 `codex / gpt-6.3-astra / medium`（`review_only=true`，Run `rd1545827`、`r0ae1b474`、`r2311fb75`）均在 ~60 秒内因 `failed to refresh available models: Connection failed: error sending request` 失败，宿主随即将基础设施连接错误误送入模型输出格式 correction 循环，累计产生 6 次无效 correction（共 9 次失败执行）。
+- **根因：** 宿主当前未区分“沙箱/网络/供应商连接类基础设施故障”与“模型已产出文本但缺必需章节/VERDICT 的格式错误”，统一触发 2 轮 correction 重试。
+- **流程改进：** 在不降低沙箱隔离等级的前提下，遇到已知供应商 `review_only` 连接故障立即按既定异构授权切换审查模型并记入技术债台账，不反复空跑浪费预算与时间。
+- **反哺 Polyclave 设计：** 确定性改进建议——在 Run 调度与重试层新增失败分类器（Infra/Transport vs OutputFormat vs PolicyRefusal），基础设施连接错误禁止进入输出 correction 循环，直接走退避、故障计数或切换策略；同时单独排查 Codex `review_only=true` 沙箱连接异常根因。
+
+### 66. 并行合流后的共享夹具碰撞与临时 `gate-target-*` 磁盘配额耗尽均需确定性防护
+- **发生了什么：** R2 与 R3 各自单分支全绿，但合并到 `lead/s2-rework-r2-to-r5`（`1e4ac95c`）后，`live_worker_mcp_memory_brief_keeps_an_early_constraint` 发生 `ConflictError`，原因是 R2 在共享 `Fixture::new()` 中预插入了 `worker-1` 与自增 `attempts.id=1`，与 R3 硬编码的 `worker-1` / `id=1` 冲突；随后在复跑 `f3a43bce` 宿主隔离门禁（`task-1940`）时，12 项与改动无关的测试因 `/tmp/polyclave-hc/gate-target-*` 累积了十余个 8–28 GB 编译目录导致可用磁盘跌破 20 GB 派发保护线（19.94 GB）而失败，清理旧门禁目录释放 79 GB 后全量 1933 项测试一次通过。
+- **根因：** 测试夹具硬编码自增主键与共享会话 ID 缺乏隔离；`scripts/lead/gate.sh` 虽在末尾注释提醒合并后清理 `$HC/gate-*`，但未自动检查剩余空间或自动回收旧已合并目录。
+- **流程改进：** 测试夹具严禁硬编码 SQLite 自增 ID，应使用 `last_insert_rowid()` 与独立会话 ID；每次分支合并后立即清理对应的 `/tmp/polyclave-hc/gate-*` 与 `gate-target-*` 目录；宿主门禁运行前先核对可用磁盘空间。
+- **反哺 Polyclave 设计：** 确定性检查建议——在 `scripts/lead/gate.sh` 入口增加 ≥30 GB 可用空间预检与一键清理已合并门禁目录的开关。
+
+### 67. 外部主控直合工单必须与宿主交付账本保持口径一致，保留原始审计记录
+- **发生了什么：** Stage 2 初始波次 S2-B 至 S2-H 由外部主控合并合流后，其对应工单因缺少宿主侧 `JobBranch` 交付记录无法通过 `close_ticket(status="done")`（HTTP 409 `this ticket still has unresolved runs or deliveries`），部分历史工单曾被标为 `cancelled`，造成工单表状态与实际已合入 `main` 的代码交付不一致。
+- **根因：** 外部主控过渡期同时存在“外部直合”与“宿主 `JobBranch` 交付”两条路径，而 `close_ticket(status="done")` 严格要求宿主级交付证明。
+- **流程改进：** 绝不为了清工单列表而将已合入 `main` 的工单随意标为 `cancelled`；保留数据库原始审计记录不手工篡改 SQLite，在 `HANDOFF.md` 与阶段报告中以 Git 提交 SHA、独立审查 ID 和精确头 CI 编号为准核算真实交付，并显式标注哪些工单经由外部主控合并、哪些经由宿主 `JobBranch` 交付（F15 当前 `0/5` 保持 `EvidenceGap`）。
+- **反哺 Polyclave 设计：** 后续在宿主侧支持带已核验祖先证明的外部合并结算，避免真实已合入工单只能停留在 `active` 或误标 `cancelled`。
+
+### 68. Stage 2 模型协作实测观察（44 Runs，有限样本，不下能力定论）
+- **发生了什么：** Stage 2 自 `t52906164`（`2026-12-23T11:27:36Z`）起累计 44 次 Run（token/费用字段当前实时 SQLite 未持久化，记为 `unknown`）：
+  - `claude / claude-opus-5-6 / medium`（Worker）：20 次 Run（18 成功，2 失败/权限范围或环境问题，0 次格式 correction），高质量完成 S2-A..I 与 R1–R6 全部多 crate 实现与端到端测试；
+  - `claude / claude-opus-5-6 / medium`（阶段审查 `review_only=true`，获批单次/异构替代）：3 次 Run（`r72321411`、`r37a8e3d3`、`r249d3ef2`，3 成功），精准识别了全部 4 项 P1 接线缺口（F1–F4）、增量复审唯一剩余阻塞 B1 及实证复现 P2-1 过时组合请求误升级漏洞；
+  - `agy / gemini-4-neon-medium / medium`（任务审查 `review_only=true`）：18 次 Run（18 成功，0 失败），稳定拦截 R5 隐私历史问题、校验 R1–R6 改动安全性与测试无弱化；
+  - `codex / gpt-6.3-astra / medium`（阶段审查 `review_only=true`）：3 次 Run（0 成功，3 次同因沙箱连接异常，6 次无效 correction），未能完成本阶段实测样本采集；
+  - 外部主控（`AGY Neon`）：在 S2-A..I 阶段曾把“无状态 `/api/stage2/*` 路由 + 引擎单测”误判为集成完成，经三轮独立阶段审查彻底纠偏后，在 R1–R6 严格按三态验收与合并清单收口。
+- **根因：** 任务级审查受限于单票视角，跨票真实验收与生产调用链审计依赖独立的阶段级审查；同时当前实时库尚缺 Run 级 token/额度落账，无法做精确成本对比。
+- **流程改进：** Stage 2 R5 已落地通用 + Claude 原生 Run 用量与订阅额度解析结构（`run_telemetry.rs`，当前为 `Engine Ready`）；将 Claude Code 交互式 CLI 与 `sdk-cli`（`claude -p`）的额度效率对照列入 Stage 3 实证实验候选，并坚持在样本充分前不做过早的模型定论。
+- **反哺 Polyclave 设计：** 强化 D28 §8 阶段审查对“生产入口可达性”的硬核查，并在 Stage 3 将 `run_telemetry.rs` 接入真实 Run 生命周期落账。
