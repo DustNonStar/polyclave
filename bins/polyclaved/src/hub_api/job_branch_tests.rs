@@ -2221,6 +2221,53 @@ fn settlement_counts(hub: &Hub) -> (String, i64, i64, i64) {
 }
 
 #[tokio::test]
+async fn reviewed_local_job_gate_reaches_the_human_in_one_write() {
+    // Host checks are off in this fixture, so review leads only to the human.
+    let (dir, hub, _rx) = test_hub().await;
+    settlement_sql(
+        &hub,
+        "CREATE TRIGGER no_approved BEFORE UPDATE OF status ON pr_gates
+         WHEN NEW.status='approved' BEGIN SELECT RAISE(ABORT, 'approved'); END;",
+    );
+    // The fixture asserts that the gate waits for the human.
+    settlement_fixture(dir.path(), &hub).await;
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn startup_announces_an_interrupted_job_hand_over_once() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, id, head) = settlement_fixture(dir.path(), &hub).await;
+    // An earlier version stopped before the notice too.
+    settlement_sql(&hub, "DELETE FROM hub_input_requests; DELETE FROM messages");
+    hub.store
+        .set_pr_gate_status(&id, polyclave_proto::PrGateStatus::Approved)
+        .unwrap();
+    let main = git_cmd(&repo, &["rev-parse", "main"]);
+    hub.recover_job_branch_gates().await;
+    hub.recover_job_branch_gates().await;
+    let gate = hub.store.pr_gate(&id).unwrap();
+    assert_eq!(
+        gate.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "main"]), main);
+    let notices = hub.store.hub_messages("hub").unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|m| m.text.contains("awaiting human approval"))
+            .count(),
+        1
+    );
+    hub.approve_pr_gate(&id, &head, Some("hub".into()))
+        .await
+        .unwrap();
+    assert_eq!(git_cmd(&repo, &["rev-parse", "main"]), head);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn settlement_recovers_committed_git_without_remerging_and_holds_drift() {
     let (dir, hub, _rx) = test_hub().await;
     let (repo, id, head) = settlement_fixture(dir.path(), &hub).await;

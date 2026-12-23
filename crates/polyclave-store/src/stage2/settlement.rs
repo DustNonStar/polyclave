@@ -171,8 +171,8 @@ impl Store {
         })
     }
 
-    /// Atomic checkpoint for a confirmed hosted merge or local *publication*.
-    /// Job branches have their own pre-Git intent and merged_sha writer.
+    /// Atomic checkpoint for a confirmed hosted merge. Local delivery has its
+    /// own writers, which also record the approval receipt.
     pub fn checkpoint_delivery(
         &self,
         gate: &PrGateDto,
@@ -202,21 +202,6 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             match &progress.delivery {
-                Delivery::LocalResult { .. } => {
-                    if current.status != PrGateStatus::AwaitingHumanApproval {
-                        return Err(Error::ConflictError);
-                    }
-                    db.execute(
-                        "UPDATE pr_gates SET status='merged', status_detail=NULL, auto_merge_armed=0,
-                                result_published_sha=?3, settlement_json=?2 WHERE id=?1",
-                        params![
-                            snapshot.id,
-                            serde_json::to_string(&progress)?,
-                            current.head_sha
-                        ],
-                    )?;
-                    Ok((publish_pr_gate(db, &snapshot.id)?, None))
-                }
                 Delivery::Hosted { .. } => {
                     if current.merged_sha.is_some() {
                         return Err(Error::ConflictError);
@@ -260,41 +245,10 @@ impl Store {
                     }
                     Ok((publish_pr_gate(db, &snapshot.id)?, anomaly))
                 }
-                Delivery::LocalJob { .. } => Err(Error::ConflictError),
+                Delivery::LocalJob { .. } | Delivery::LocalResult { .. } => {
+                    Err(Error::ConflictError)
+                }
             }
-        })
-    }
-
-    /// Attach a settlement journal to an already-recorded `Merged` gate without
-    /// overwriting `merged_sha`, `result_published_sha`, `status_detail`, or
-    /// `approval_history_json`. Refuses gates held by `merger_anomaly`.
-    pub fn attach_settlement(
-        &self,
-        gate: &PrGateDto,
-        progress: GateSettlement,
-    ) -> Result<PrGateDto> {
-        let snapshot = gate.clone();
-        self.write(move |db| {
-            let current = load_pr_gate(db, &snapshot.id)?;
-            progress.check(db, &current)?;
-            let anomaly: Option<String> = db.query_row(
-                "SELECT merger_anomaly FROM pr_gates WHERE id=?1",
-                [&snapshot.id],
-                |r| r.get(0),
-            )?;
-            if current.status != PrGateStatus::Merged
-                || anomaly.is_some()
-                || matches!(progress.delivery, Delivery::LocalJob { .. })
-                || progress.next != SettlementStep::Ticket
-                || journal(db, &snapshot.id)?.is_some()
-            {
-                return Err(Error::ConflictError);
-            }
-            db.execute(
-                "UPDATE pr_gates SET settlement_json=?2 WHERE id=?1",
-                params![snapshot.id, serde_json::to_string(&progress)?],
-            )?;
-            publish_pr_gate(db, &snapshot.id)
         })
     }
 

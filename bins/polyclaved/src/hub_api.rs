@@ -3439,19 +3439,15 @@ impl Hub {
                         })
                 })
                 .await?;
-                let published = self
+                let progress =
+                    polyclave_store::GateSettlement::new(&gate, delivery, hub_session_id);
+                let merged = self
                     .store
-                    .record_local_result_published_by(gate_id, expected_sha, actor)
+                    .record_local_result_published_by(gate_id, expected_sha, actor, progress)
                     .map_err(|err| match err {
                         polyclave_store::Error::ConflictError => Error::Policy,
                         _ => Error::Store,
                     })?;
-                let progress =
-                    polyclave_store::GateSettlement::new(&published, delivery, hub_session_id);
-                let merged = self
-                    .store
-                    .attach_settlement(&published, progress)
-                    .map_err(|_| Error::Store)?;
                 polyclave_hub::settlement::reconcile_local(
                     &self.store,
                     self.runs.git.clone(),
@@ -4001,6 +3997,30 @@ impl Hub {
                 }
                 continue;
             }
+            // An earlier version wrote `approved` just before handing a local
+            // gate to a person. No local approval leaves that status and every
+            // approval receipt sets `approved_at`, so this is that stop. The
+            // gate only returns to the human decision; nothing is delivered.
+            if gate.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly)
+                && gate.status == polyclave_proto::PrGateStatus::Approved
+                && gate.approved_at.is_none()
+                && gate.merged_sha.is_none()
+                && gate.pr_number.is_none()
+                && !gate.auto_merge_armed
+                // The reviewers must still have approved this exact commit.
+                && {
+                    let mut reviews = gate
+                        .reviews
+                        .iter()
+                        .filter(|r| r.reviewed_sha == gate.head_sha)
+                        .peekable();
+                    reviews.peek().is_some()
+                        && reviews.all(|r| r.verdict == polyclave_proto::ReviewVerdict::Approve)
+                }
+            {
+                self.recover_interrupted_hand_over(&gate);
+                continue;
+            }
             if gate.kind != polyclave_proto::PrGateKind::JobBranch
                 || !matches!(
                     gate.status,
@@ -4024,6 +4044,28 @@ impl Hub {
             self.recover_job_branch_gate_locked(&gate).await;
             drop(guard);
             self.lifecycle.release_gate_lock(&key, &lock);
+        }
+    }
+
+    fn recover_interrupted_hand_over(&self, gate: &PrGateDto) {
+        const DETAIL: &str = "review finished before an interruption; awaiting human approval";
+        // Exact-head compare-and-set: a concurrent change wins.
+        if let Err(err) =
+            self.store
+                .await_human_approval_with_detail(&gate.id, &gate.head_sha, Some(DETAIL))
+        {
+            eprintln!("PR gate recovery deferred for {}: {err}", gate.id);
+            return;
+        }
+        // Only the job-branch pipeline announces this hand-over to the Hub.
+        if gate.kind == polyclave_proto::PrGateKind::JobBranch {
+            if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
+                let _ = self.store.hub_enqueue_external(
+                    &hub_id,
+                    &format!("pr_gate:{}:awaiting_human", gate.id),
+                    &format!("PR gate {} {DETAIL}", gate.id),
+                );
+            }
         }
     }
 

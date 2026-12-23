@@ -335,8 +335,12 @@ impl ApprovalActor {
 
 enum ApprovalEffect {
     Remote,
-    Publish,
-    Merge { sha: String, detail: String },
+    /// Carries the settlement journal, so that it is written with the receipt.
+    Publish(Box<GateSettlement>),
+    Merge {
+        sha: String,
+        detail: String,
+    },
 }
 
 pub fn host_check_sandbox_available() -> bool {
@@ -2106,6 +2110,35 @@ impl Store {
         })
     }
 
+    /// The review pipeline's single hand-over to a person, for a path that can
+    /// lead nowhere else. Unlike a stop between `approved` and
+    /// [`Store::await_human_approval`], a stop around this write leaves either
+    /// the review state or the waiting gate. A terminal gate is returned
+    /// unchanged.
+    pub fn await_human_after_review(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        detail: Option<&str>,
+    ) -> Result<PrGateDto> {
+        let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
+        let detail = detail.map(str::to_owned);
+        self.write(move |db| {
+            let (status, armed, head) = gate_state(db, &gate_id)?;
+            if terminal_gate(status) {
+                return load_pr_gate(db, &gate_id);
+            }
+            if armed || head != expected {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "UPDATE pr_gates SET status='awaiting_human_approval',status_detail=?2 WHERE id=?1",
+                params![gate_id, detail],
+            )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
     /// Compatibility entry for trusted callers without an authenticated request.
     /// It must never attest to an identified human.
     pub fn approve_pr_gate(&self, gate_id: &str, expected_head_sha: &str) -> Result<PrGateDto> {
@@ -2172,17 +2205,21 @@ impl Store {
         )
     }
 
+    /// The approval receipt, the terminal status and the settlement journal are
+    /// one write. A stop can therefore not leave a published result that
+    /// nothing knows how to settle.
     pub fn record_local_result_published_by(
         &self,
         gate_id: &str,
         expected_head_sha: &str,
         actor: ApprovalActor,
+        progress: GateSettlement,
     ) -> Result<PrGateDto> {
         self.record_gate_approval(
             gate_id,
             expected_head_sha,
             actor,
-            ApprovalEffect::Publish,
+            ApprovalEffect::Publish(Box::new(progress)),
             None,
         )
     }
@@ -2236,55 +2273,6 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             Ok((publish_pr_gate(db, &gate.id)?, anomaly))
-        })
-    }
-
-    /// PerRun local delivery ends at the result ref. Keep the terminal gate
-    /// status for compatibility, but never attest a merge into the target.
-    pub fn record_local_result_publication(
-        &self,
-        gate_id: &str,
-        expected_head: &str,
-    ) -> Result<PrGateDto> {
-        let (id, head) = (gate_id.to_owned(), expected_head.to_owned());
-        self.write(move |db| {
-            let changed = db.execute(
-                "UPDATE pr_gates SET status='merged',approved_at=?3,
-                    status_detail='Published polyclave/' || run_id || ' at ' || head_sha || '; not integrated into the target branch'
-                 WHERE id=?1 AND head_sha=?2 AND status='awaiting_human_approval'
-                    AND kind='per_run' AND scm_policy='local_only' AND pr_number IS NULL
-                    AND merged_sha IS NULL AND auto_merge_armed=0",
-                params![id, head, now(db)?],
-            )?;
-            if changed != 1 {
-                return Err(Error::ConflictError);
-            }
-            publish_pr_gate(db, &id)
-        })
-    }
-
-    /// Called only after the host successfully publishes the explicitly approved
-    /// local result branch. The legacy terminal status is shared with a merge,
-    /// but the proof is separate: this did not move the integration target.
-    pub fn record_local_result_published(
-        &self,
-        gate_id: &str,
-        expected_head_sha: &str,
-    ) -> Result<PrGateDto> {
-        let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
-        self.write(move |db| {
-            let changed = db.execute(
-                "UPDATE pr_gates SET status='merged', approved_at=?3, result_published_sha=?2,
-                    status_detail='Published polyclave/' || run_id || ' at ' || ?2 || '; not integrated'
-                 WHERE id=?1 AND head_sha=?2 AND kind='per_run' AND scm_policy='local_only'
-                   AND status='awaiting_human_approval' AND auto_merge_armed=0
-                   AND remote_intent IS NULL AND pr_number IS NULL AND merged_sha IS NULL",
-                params![gate_id, expected, now(db)?],
-            )?;
-            if changed != 1 {
-                return Err(Error::ConflictError);
-            }
-            publish_pr_gate(db, &gate_id)
         })
     }
 
@@ -2357,6 +2345,10 @@ impl Store {
             if local && (auto || gate.pr_number.is_some()) {
                 return Err(Error::ConflictError);
             }
+            let journal = match &effect {
+                ApprovalEffect::Publish(progress) => Some((**progress).clone()),
+                _ => None,
+            };
             let is_local_job_merge = matches!(effect, ApprovalEffect::Merge { .. });
             let (status, action, detail, merged_sha) = match effect {
                 ApprovalEffect::Remote if !local && gate.kind == PrGateKind::PerRun => {
@@ -2369,7 +2361,7 @@ impl Store {
                         (PrGateStatus::Approved, "approve", None, None)
                     }
                 }
-                ApprovalEffect::Publish if local && gate.kind == PrGateKind::PerRun => (
+                ApprovalEffect::Publish(_) if local && gate.kind == PrGateKind::PerRun => (
                     PrGateStatus::Merged,
                     "result_published",
                     Some(format!("Published polyclave/{} at {expected}; not integrated", gate.run_id)),
@@ -2409,6 +2401,16 @@ impl Store {
                     (format!("device:{device}"), "paired_device", Some(kind))
                 }
             };
+            if let Some(row) = &journal {
+                row.check(db, &gate)?;
+                if !matches!(row.delivery, Delivery::LocalResult { .. })
+                    || row.next != SettlementStep::Ticket
+                    || settlement::journal(db, &id)?.is_some()
+                {
+                    return Err(Error::ConflictError);
+                }
+            }
+            let journal = journal.map(|row| serde_json::to_string(&row)).transpose()?;
             // Older per-run gates carry the target only on the originating Run.
             let target = match gate.base_branch {
                 Some(branch) => Some(branch),
@@ -2428,10 +2430,11 @@ impl Store {
                 "UPDATE pr_gates SET status=?2, status_detail=?3, approved_at=?4,
                      merged_sha=?5, result_published_sha=COALESCE(?8, result_published_sha),
                      approval_history_json=json_insert(
-                         COALESCE(approval_history_json,'[]'),'$[#]',json(?6))
+                         COALESCE(approval_history_json,'[]'),'$[#]',json(?6)),
+                     settlement_json=COALESCE(?9, settlement_json)
                  WHERE id=?1 AND (approval_history_json IS NULL OR json_type(approval_history_json)='array')
                    AND (?7=0 OR remote_intent IS NULL)",
-                params![id, enum_value(status)?, detail, at, merged_sha, serde_json::to_string(&receipt)?, local, result_published_sha],
+                params![id, enum_value(status)?, detail, at, merged_sha, serde_json::to_string(&receipt)?, local, result_published_sha, journal],
             )?;
             if changed != 1 {
                 return Err(Error::ConflictError);

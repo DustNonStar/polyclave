@@ -3469,6 +3469,32 @@ fn check_publication_source(
     Ok(())
 }
 
+/// Hands a reviewed gate to a person on a path that can lead nowhere else. A
+/// local gate does so in one write; hosted gates keep the visible `approved`
+/// step.
+fn hand_to_human(
+    store: &Store,
+    gate_id: &str,
+    policy: ScmPolicy,
+    head: &str,
+    reason: &str,
+) -> Result<PrGateDto> {
+    if policy == ScmPolicy::LocalOnly {
+        return store
+            .await_human_after_review(gate_id, head, Some(reason))
+            .map_err(map_store_err);
+    }
+    let approved = store
+        .set_pr_gate_status_unless_terminal(gate_id, PrGateStatus::Approved)
+        .map_err(map_store_err)?;
+    if approved.status != PrGateStatus::Approved {
+        return Ok(approved);
+    }
+    store
+        .await_human_approval_with_detail(gate_id, head, Some(reason))
+        .map_err(map_store_err)
+}
+
 async fn execute_per_run_pr_gate(
     deps: &PrGateDeps,
     mut gate: PrGateDto,
@@ -4324,6 +4350,12 @@ async fn execute_per_run_pr_gate(
     // Heterogeneous reviewers approved this exact SHA. That is not a human
     // decision, so the gate stops here: nothing is armed and GitHub is not asked
     // to merge anything until a person approves this same SHA.
+    if local {
+        return deps
+            .store
+            .await_human_after_review(&gate.id, &current_head, None)
+            .map_err(map_store_err);
+    }
     gate = deps
         .store
         .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Approved)
@@ -4331,7 +4363,7 @@ async fn execute_per_run_pr_gate(
     if gate.status != PrGateStatus::Approved {
         return Ok(gate);
     }
-    if !local && deps.store.pause_state().map_err(map_store_err)?.paused {
+    if deps.store.pause_state().map_err(map_store_err)?.paused {
         return deps
             .store
             .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Paused)
@@ -4345,12 +4377,7 @@ async fn execute_per_run_pr_gate(
         .as_ref()
         .and_then(|s| s.merge_mode)
         .unwrap_or(polyclave_proto::MergeMode::Human);
-    if mode == polyclave_proto::MergeMode::Human
-        || matches!(
-            req.scm_policy,
-            ScmPolicy::LocalOnly | ScmPolicy::DesignatedMerger
-        )
-    {
+    if mode == polyclave_proto::MergeMode::Human || req.scm_policy == ScmPolicy::DesignatedMerger {
         return deps
             .store
             .await_human_approval(&gate.id, &current_head)
@@ -5465,21 +5492,16 @@ async fn execute_job_branch_gate(
         None => None,
     };
     if host_checks_setting == Some(false) {
-        gate = deps
-            .store
-            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Approved)
-            .map_err(map_store_err)?;
-        if gate.status != PrGateStatus::Approved {
-            return Ok(gate);
+        let waiting = hand_to_human(
+            &deps.store,
+            &gate.id,
+            req.scm_policy,
+            &current_head,
+            DISABLED_HOST_CHECKS_REASON,
+        )?;
+        if waiting.status != PrGateStatus::AwaitingHumanApproval {
+            return Ok(waiting);
         }
-        let waiting = deps
-            .store
-            .await_human_approval_with_detail(
-                &gate.id,
-                &current_head,
-                Some(DISABLED_HOST_CHECKS_REASON),
-            )
-            .map_err(map_store_err)?;
         enqueue_hub_notice(
             &deps.store,
             notice_hub.as_deref(),
@@ -5502,17 +5524,16 @@ async fn execute_job_branch_gate(
     .await
     .unwrap_or(false);
     if !sandbox_available {
-        gate = deps
-            .store
-            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Approved)
-            .map_err(map_store_err)?;
-        if gate.status != PrGateStatus::Approved {
-            return Ok(gate);
+        let waiting = hand_to_human(
+            &deps.store,
+            &gate.id,
+            req.scm_policy,
+            &current_head,
+            NO_SANDBOX_REASON,
+        )?;
+        if waiting.status != PrGateStatus::AwaitingHumanApproval {
+            return Ok(waiting);
         }
-        let waiting = deps
-            .store
-            .await_human_approval_with_detail(&gate.id, &current_head, Some(NO_SANDBOX_REASON))
-            .map_err(map_store_err)?;
         enqueue_hub_notice(
             &deps.store,
             notice_hub.as_deref(),
