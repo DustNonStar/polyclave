@@ -25,6 +25,7 @@ Planned Tasks N = 12. Worker 24, review 19, infrastructure faults 3, tidying 0 i
 | G `s0-disk-limit` | 1 | F |
 | H `s0-ci-split` | 1 | G |
 | I `s0-ci-chrome-updater` | 1 | H |
+| J `s0-trial` | 1 | I, restart of the daemon |
 
 Inventory of versions, open tickets and unfinished actions is read-only lead work without a Run.
 
@@ -136,6 +137,16 @@ After job H, one Run, commit `ci: remove the Chrome updater before the macOS bro
 - `ci_aligned_host_checks_match_github_workflows` reads every `run:` line. Accept exactly this preparation line there and nothing similar, with a mutation that proves it.
 
 Paths: `.github/workflows/check.yml`, `crates/polyclave-hub/src/pr_gate/tests/workflow_checks.rs`.
+
+## Job J · trial of the new build with one real Run
+
+Approved by the user on 2026-12-23 UTC, after the restart of the daemon. One Run, commit `fix(storage): skip the second walk once the limit is gone`.
+
+- Purpose: see on a real vendor Run that the build output lands in the Attempt's own host folder and is registered, and that the worktree gets no `target/`. The lead checks this from outside.
+- The task itself is the open nit of re2a82086: `enforce_disk_limit` walks a second time although the limit was cleared during the trim, and a failure of that walk is recorded although no limit is active. Read the limit again before the second walk and skip it if there is none.
+- Test: a limit cleared after the first removal causes no second walk. Red without the fix.
+
+Paths: `crates/polyclave-core/src/runs/disk.rs`, `crates/polyclave-core/src/runs/tests/disk.rs`.
 
 ## Historical caches
 
