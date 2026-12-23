@@ -19,7 +19,8 @@ Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave,
 | H `s1-old-test-rerun` (parallel track 2) | 1 | F |
 | I `s1-stage-branch-and-receipt` (parallel track 3) | 1 | F |
 | J `s1-ui-gate-kind` (parallel track 4) | 1 | F |
-| K onwards: wire H/I into `pr_gate`, remaining caller migration, D50 §10 drill | to be planned | G, H, I, J |
+| K `s1-local-cleanup-and-integration` | 2 | G, H, I, J |
+| L `s1-delivery-drill` | 1 | K |
 
 Jobs from D on get their own section later. They follow the stage 1 row of the roadmap: smallest durable steps for one delivery, the three authorization scopes, the project check list, old-test rerun, then JobBranch from review to cleanup, local before hosted. PerRun is deleted only when every condition of D50 §10 is proven.
 
@@ -239,6 +240,30 @@ Expose explicit PR gate `kind` (`per_run` | `job_branch`) in the Polyclave UI (s
   - Keep zero external requests and zero overflow at 375x812 and 1440px.
 - Real-path browser test in `apps/polyclave-app/ui/tests/pr-gate-kind.mjs` (registered in the UI test runner if needed): verifies `job_branch` and `per_run` badges render cleanly at 1440px and 375px without overflow, and verifies explicit `kind` is sent in the `POST /api/pr-gates/{id}/run` request body.
 - Paths: `apps/polyclave-app/ui/src/`, `apps/polyclave-app/ui/tests/`.
+
+## Job K · s1-local-cleanup-and-integration
+
+Close the remaining Stage 1 delivery loop gaps uncovered by the Job L drill and wire D28 old-test rerun into `pr_gate`.
+
+**K1 `fix(delivery): delete merged local lead/<job> branch safely during settlement`**
+
+- In `crates/polyclave-hub/src/branch_cleanup.rs`, `crates/polyclave-hub/src/settlement.rs`, `crates/polyclave-core/src/mirror.rs`, and `bins/polyclaved/src/hub_api/job_branch_tests.rs`:
+  - Allow `cleanup_after_merge_observation` to delete the merged local `lead/<job>` branch (only when it still points at the verified `merged_sha` and is not checked out) after `LandingProof::Local` merges as well as `LandingProof::HostedPr`.
+  - Fix the crash-recovery bug uncovered by Job L: when settlement resumes at the `Cleanup` step (after `lead/<job>` was already deleted, e.g. if storing the cleanup receipt failed after branch deletion), `verify_local_job_delivery` must accept an absent `lead/<job>` branch once `main` is verified at the approved `merged_sha` (keeping strict refusal if `lead/<job>` exists at a different commit or `main` is not at `merged_sha`).
+  - Update `interrupted_local_merge_requires_fresh_matching_approval` in `bins/polyclaved/src/hub_api/job_branch_tests.rs` (naming it and the contract reason in the commit body!) to assert `lead/restart` is cleanly deleted after successful approval & settlement, and add a crash-recovery test proving `settlement_resumes_only_unfinished_steps_after_merge` succeeds cleanly when `lead/<job>` is already absent at `Cleanup` resume.
+- Paths: `crates/polyclave-hub/src/branch_cleanup.rs`, `crates/polyclave-hub/src/settlement.rs`, `crates/polyclave-core/src/mirror.rs`, `bins/polyclaved/src/hub_api/job_branch_tests.rs`.
+
+**K2 `feat(gate): wire D28 old-test rerun into job-branch host checks and polish H nits`**
+
+- In `crates/polyclave-core/src/old_test_rerun.rs`: fix the 2 non-blocking nits from Job H review `r4aa79f58` (`read_tail` maps `io::ErrorKind::NotFound` to `Ok(String::new())` on pre-spawn `Duration::ZERO` timeout; `Scratch::drop` uses `polyclave_os::remove_tree` for Windows read-only loose objects).
+- In `crates/polyclave-hub/src/pr_gate.rs` and `crates/polyclave-hub/src/pr_gate/tests/project_checks.rs` (or a new file `crates/polyclave-hub/src/pr_gate/tests/old_test_rerun.rs` wired with 1 line in `pr_gate/tests.rs`):
+  - During `execute_job_branch_gate` (when host checks run), run `detect_old_test_changes` on `base_sha..head_sha`; if modified standalone test files exist alongside product changes, run `run_old_tests_against_candidate` using the matched test command(s) and attach the summary (`overlaid_files`, `manual_review_files`, `status`, `commit_rationale`) to the review/gate evidence so Reviewers see any baseline-test regression or inline-test manual-review items (never silently claiming inline tests are mechanically covered, never blocking on `NotNeeded`).
+  - Real-path test in `crates/polyclave-hub/src/pr_gate/tests/old_test_rerun.rs` proving `execute_job_branch_gate` surfaces a baseline-test regression (`Failed`) and inline-test `manual_review_files` without mutating the repo.
+- Paths: `crates/polyclave-core/src/old_test_rerun.rs`, `crates/polyclave-hub/src/pr_gate.rs`, `crates/polyclave-hub/src/pr_gate/tests.rs`, `crates/polyclave-hub/src/pr_gate/tests/`.
+
+## Job L · s1-delivery-drill
+
+Real-daemon Stage 1 exit-criteria integration drill in `bins/polyclaved/tests/stage1_delivery_drill.rs` (5 consecutive local `JobBranch` deliveries without manual merge or leftover `lead/<job>` branches + revocation/epoch conflict, duplicate `request_id` idempotency, target-moved & stale-SHA approval refusal, and daemon restart recovery without duplicate settlement). Rebased onto Job K so all 6 tests pass green on host and native CI.
 
 ## Budget, trial limits
 

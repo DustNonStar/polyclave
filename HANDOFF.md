@@ -126,31 +126,32 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-23 UTC)
 
-**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, Job D (`s1-explicit-gate-kind`), Job E (`s1-hosted-job-delivery`), Job F (`s1-three-tier-scope`), Job H (`s1-old-test-rerun`), Job J (`s1-ui-gate-kind`), and Job I (`s1-stage-branch-and-receipt`) are merged. Remaining from the parallel batch: Job G (`s1-project-check-list`, reviewed and rebasing onto `main` now) and Job L (`s1-delivery-drill`, waiting for Job K local `lead/<job>` cleanup fix). Local Run concurrency cap will be restored from 5 to 3 as soon as Job G merges. [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
+**Active.** Stage 1 is active under external lead AGY Neon (`external_hub`, epoch 4). Jobs A, B, C, `s1-sweep-and-sandbox-test`, Job D (`s1-explicit-gate-kind`), Job E (`s1-hosted-job-delivery`), Job F (`s1-three-tier-scope`), Job H (`s1-old-test-rerun`), Job J (`s1-ui-gate-kind`), Job I (`s1-stage-branch-and-receipt`), and Job G (`s1-project-check-list`) are all merged. Local Run concurrency cap has been restored from 5 back to 3 per user instruction. Next: Stage 1 final integration Job K (`s1-local-cleanup-and-integration` — fix local `lead/<job>` cleanup + crash-safe settlement discovered by Job L drill, wire D28 old-test rerun into `pr_gate` and fix H's 2 minor nits), followed by landing Job L (`s1-delivery-drill`) so all 6 real-daemon delivery drill tests pass green. [NEXT.md](NEXT.md) holds the authorization and models; [lead handover](docs/handoff/lead-handover-2026-12-23.md) holds the merge checklist and open points.
 
 | Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 27 | 40 |
-| Review | 20 | 25 |
+| Worker | 28 | 40 |
+| Review | 21 | 25 |
 | Infrastructure faults | 0 | 4 |
-| All | 47 | 69 |
+| All | 49 | 69 |
 
-Active branches: `lead/s1-project-check-list-r2`, `lead/s1-delivery-drill`. The daemon and installed command run build `9dd975c7` (`local.polyclave.stage1.9dd975c7`, port 4310). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
+Active branch: `lead/s1-delivery-drill` (staged at `6e435f59`, awaiting Job K local cleanup fix). The daemon and installed command run build `9dd975c7` (`local.polyclave.stage1.9dd975c7`, port 4310). The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
 
 ## Recent jobs
 
-## Stage 1 job I · s1-stage-branch-and-receipt
+## Stage 1 job G · s1-project-check-list
 
-- b5ed179b feat(delivery): add D08 stage-branch combination verifier and structured failure receipt
-- beb0bf9c fix(delivery): allow clippy permissions_set_readonly_false in windows-only cleanup
+- 2bb8cfd5 feat(store): persist per-project verification check lists and onboarding suggestions
+- 4bc456a7 feat(gate): enforce registered project check lists in host checks and HTTP API
+- 3dc23731 fix(tests): gate unix-only workdir_problem import in project_checks tests
 
-Implemented D08's stage-branch vs per-ticket delivery target verification (`DeliveryTarget::PerTicketMain` and `DeliveryTarget::StageBranch`, `verify_stage_combination`) in `crates/polyclave-hub/src/stage_delivery.rs` and structured failure receipts (`FailureCategory`, `ProtectedActionTier`, `StructuredFailureReceipt`) in `crates/polyclave-proto/src/delivery_receipt.rs` without touching `generated/proto.ts`. Verifies exact target refs via `git show-ref --verify --hash`, integrates candidate ranges in a private scratch repository with `alternates` (zero mutation to real repo refs), detects merge conflicts and moved targets cleanly with `StructuredFailureReceipt`, enforces `requires_full_gate_on_combined_sha`, and cleans up Windows read-only loose git objects safely.
+Implemented D37's per-project verification check lists (`verification_policy`): persisted in `project_settings.verification_checks_json` keyed by normalized `repo_cwd` (distinguishing unconfigured `None` -> fallback to `ci_aligned_host_checks()` from explicitly configured `Some(empty)` -> block auto-merge), strictly read-only manifest-based `suggest_project_checks` (always `confirmed: false`, zero subprocesses), `pr_gate` enforcement running only confirmed matching host checks in the isolated worktree without letting candidate edits weaken the list, and owner-authenticated HTTP endpoints `GET/PUT /api/projects/checks` and `GET /api/projects/checks/suggest`.
 
 ### Merge checklist — AGY Neon, 2026-12-23 UTC
 
-MERGED (fast-forward to `beb0bf9c`, conflict-free cherry-pick of `eb24da49` + `40654f05` onto `cae0ed96`). Ticket `ta788ce26`, settled and closed.
-- Workers: I1 `r9045e0d3` (`claude-opus-5-6` medium, 8 min), privacy/nit fix `r6f75bc7d` (`codex / gpt-6.3-astra` medium, 8 min — switched non-example placeholder committer email -> `hub@example.invalid`, `git show-ref --verify --hash`, Windows cleanup), Windows clippy fix `rc978d099` (`codex / gpt-6.3-astra` medium, 3 min — `#[allow(clippy::permissions_set_readonly_false)]` on `#[cfg(windows)]` helper).
-- Independent reviews (`agy / gemini-4-neon-medium` medium, `review_only=true`): Round 1 `r7c9b5174` (`APPROVE WITH NITS`), Round 2 `r21c1ffbb` (`REQUEST CHANGES` solely on pre-squash `395f5911` failing cumulative `privacy-scan.sh`), Round 3 `rc80eeef4` (`APPROVE` on clean squash `eb24da49`), Round 4 `r5a0d3ea7` (**`VERDICT: APPROVE`** on `40654f05`, 0 blockers, 0 follow-ups). Confirmed zero existing tests weakened and all files under 400 KB.
-- Host gate on `beb0bf9c`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1673 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 55 browser checks passed).
-- Native CI on `beb0bf9c`: `check` [51294611244](https://github.com/DustNonStar/polyclave/actions/runs/51294611244) green in all 8 jobs, `privacy-scan` [51294611236](https://github.com/DustNonStar/polyclave/actions/runs/51294611236) green.
-- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `cae0ed96`.
+MERGED (fast-forward to `3dc23731`, conflict-free cherry-pick of `43f19db0` + `6d1dd76d` + `5e58e15e` onto `64bfbaee`). Ticket `td0fdcecb`, settled and closed.
+- Workers: G1 `r90cb5894` (`claude-opus-5-6` medium, 6 min), G2 `r01dbc765` (`claude-opus-5-6` medium, 23 min), Windows clippy import fix `rddce79ac` (`codex / gpt-6.3-astra` medium, 3 min; prior `ra50c95ba` failed due to non-allowlisted Codex trailer and was resolved as `fail`).
+- Independent reviews (`agy / gemini-4-neon-medium` medium, `review_only=true`): Round 1 `r6052be31` (`APPROVE`, 0 blockers), Round 2 `re461c09e` (**`VERDICT: APPROVE`** on `5e58e15e`, 0 blockers, 0 follow-ups). Confirmed zero existing tests weakened and all files under 400 KB (`hub_api/tests.rs` 397,035 B, `pr_gate/tests.rs` 396,211 B).
+- Host gate on `3dc23731`: exit 0 (`FMT_OK`, `CLIPPY_OK`, 1703 Rust tests passed / 0 failed, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, 55 browser checks passed).
+- Native CI on `3dc23731`: `check` [51298750468](https://github.com/DustNonStar/polyclave/actions/runs/51298750468) green in all 8 jobs, `privacy-scan` [51298750548](https://github.com/DustNonStar/polyclave/actions/runs/51298750548) green.
+- Only allowed paths changed; `scripts/privacy-scan.sh` clean; `main` unchanged at `64bfbaee`.
