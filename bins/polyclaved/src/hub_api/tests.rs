@@ -9476,6 +9476,7 @@ async fn revoking_paired_device_closes_open_sse_stream_immediately() {
 async fn hub_close_cancels_active_workers_and_waits_for_settlement() {
     use std::io::Read as _;
 
+    let barrier = worker_barrier::WorkerBarrier::bind().await;
     let (_dir, hub, repo, server) = worker_hub().await;
     let source = hub
         .store
@@ -9512,8 +9513,7 @@ async fn hub_close_cancels_active_workers_and_waits_for_settlement() {
         })
         .unwrap();
 
-    let barrier = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let address = barrier.local_addr().unwrap();
+    let address = barrier.address();
     let worker_handle = hub
         .runner
         .schedule(
@@ -9524,13 +9524,7 @@ async fn hub_close_cancels_active_workers_and_waits_for_settlement() {
         .unwrap();
     hub.track(run.id.clone(), worker_handle);
 
-    let (mut pending, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || barrier.accept().unwrap()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let mut pending = barrier.accept(Duration::from_secs(10)).await.unwrap();
     pending
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -10162,6 +10156,7 @@ mod device_access;
 mod local_landing;
 mod maintenance_attention;
 mod mesh_admission;
+mod worker_barrier;
 
 #[tokio::test]
 async fn gate_mode_cannot_be_downgraded_by_http_or_hub_tool() {
