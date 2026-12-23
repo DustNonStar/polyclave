@@ -10,9 +10,10 @@ Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave,
 |---|---:|---|
 | A `s1-lead-wait` | 2 | none |
 | B PerRun inventory, read-only, by the lead | 0 | none |
-| C onwards: durable delivery steps, then callers one by one | to be planned | A, B |
+| C `s1-local-landing` | 2 | A, B |
+| D onwards: explicit kind, shared step record for hosted delivery, then callers one by one | to be planned | C |
 
-Jobs from C on get their own section after B. They follow the stage 1 row of the roadmap: smallest durable steps for one delivery, the three authorization scopes, the project check list, old-test rerun, then JobBranch from review to cleanup, local before hosted. PerRun is deleted only when every condition of D50 §10 is proven.
+Jobs from D on get their own section later. They follow the stage 1 row of the roadmap: smallest durable steps for one delivery, the three authorization scopes, the project check list, old-test rerun, then JobBranch from review to cleanup, local before hosted. PerRun is deleted only when every condition of D50 §10 is proven.
 
 ## Trial: how to wake an open Claude Code session
 
@@ -34,7 +35,7 @@ Today `wait_runs` needs the Run ids in advance, and events during an absence are
 
 - `GET /api/controller/wait?repo_cwd=&epoch=&timeout=` (1..300 s) and `POST /api/controller/ack` with `repo_cwd`, `epoch`, `cursor`, behind the existing local authentication.
 - One stored position per project, the last journal sequence that the lead confirmed. Reading never moves it. An ack only moves it forward, never past the journal head, and only for the current epoch in `external_hub` mode. A repeated ack is harmless.
-- Items come from the present state of what changed after the position, one per object, only for this project: a Run that ended and is not resolved and whose Ticket is active, a gate that needs attention, a Ticket that waits for the user. Use the shared attention rules in `polyclave-proto`. Something already handled is not reported.
+- Items come from the present state of what changed after the position, one per object, only for this project: a Run that ended and is not resolved and whose Ticket is not done or cancelled, a gate that needs attention, a Ticket that waits for the user. Use the shared attention rules in `polyclave-proto`. Something already handled is not reported.
 - One wake per Ticket: a `done` Run is held back while another Run of its Ticket is pending or running. Anything that needs attention answers at once. An answer contains everything known, held items too.
 - The answer has the cursor to acknowledge and per item sequence, topic, id, status, Ticket id. No instructions, reports, titles, paths or secrets.
 - No stored position yet, or a trimmed journal: answer at once with the open items of the project, at most 50 plus the total, and say `resync`.
@@ -51,6 +52,35 @@ Today `wait_runs` needs the Run ids in advance, and events during an absence are
 Paths A1: `crates/polyclave-store/`, `crates/polyclave-proto/src/attention.rs`, `bins/polyclaved/src/`. Paths A2: also `bins/polyclaved/tests/` and `scripts/lead/README.md`.
 
 Out of scope: starting or resuming vendor clients, the internal Hub wake, notification channels, CI events, any page change.
+
+## B · PerRun inventory, done by the lead on 2026-12-23 UTC
+
+Read on af600068, no code run. The kind is never given by a caller. A gate is a job gate only if the branch or the base of the Run starts with `lead/`, everything else becomes PerRun. The ledger of the owner holds three gates, all PerRun and `local_only`: two wait for a human, one is escalated.
+
+- Local projects: job gates can already review, check, merge, settle and clean up. Only PerRun can gate a Run without a lead branch, publish a result without moving the base, and run without a review. An approval of a PerRun gate publishes a branch, an approval of a job gate moves the base branch. Changing the default changes what an approval does, so it needs a decision of the user first.
+- Hosted projects: only PerRun gates push, open a pull request, approve and merge. An approval of a hosted job gate answers 409. Moving the default first would strand hosted projects.
+- Confirmed gaps in local delivery, all from an interruption between two writes: (1) a published result is recorded as `merged` before its settlement journal exists, after a crash in between the Ticket is not closed, no notice is sent and a new approval returns early. (2) A job merge that moved the job branch but not the base can never be repeated, because the retry sees another old job tip than the stored intent. (3) A gate left in `approved` is not picked up again and raises no attention.
+
+Order from here: C closes these gaps, D makes the kind explicit and recorded at admission, then the shared step record for hosted job delivery, then the callers in the order automatic, Hub tool, MCP, page.
+
+## Job C · s1-local-landing
+
+**C1 `fix(delivery): record a local publication and its settlement in one step`**
+
+- After the result branch moved, write `merged`, `result_published_sha`, the approval record and the settlement journal in one transaction. Reuse the atomic checkpoint for local results that exists and is unused, or remove it. Do not keep two ways.
+- An old gate that is `merged` with a published result and no journal stays readable and is never settled by itself.
+- A gate in `approved` that waits for the human decision reaches `awaiting_human_approval` in one write, or is picked up at startup, for both kinds and only if `local_only`. The approval of the reviewers for that exact commit must still be there. It never merges anything.
+- Test: a stop after the branch moved and before the record. A new approval completes it, the Ticket closes once and the notice comes once.
+
+**C2 `fix(delivery): let a repeated approval finish an interrupted local merge`**
+
+- If the stored intent matches the gate, the job branch is at its old tip or at the approved head and the base is at its expected commit, a new approval by the same approver for the same head goes on from there. All checks run again: authorization window, ownership of commits, review, host checks, clean checkouts.
+- Any other state of the branches is refused and changes nothing. Startup never finishes a partial merge, it raises one notice that says what is missing.
+- Test through the approval route: stop after the job branch moved, restart, approve again, both branches are at the head, the Ticket closes once. With a base that moved in between it is refused.
+
+Out of scope: hosted delivery, a change of the default kind, new page elements.
+
+Tests that store or compare paths also run once with the temporary folder behind a link, as on macOS and in CI.
 
 ## Budget, trial limits
 

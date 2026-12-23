@@ -129,12 +129,13 @@ Stage 0 is finished and accepted. The user started stage 1 on 2026-12-22 (local 
 
 | Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 1 | 20 |
-| Review | 0 | 15 |
+| Worker | 4 | 20 |
+| Review | 2 | 15 |
 | Infrastructure faults | 0 | 4 |
-| All | 1 | 36 |
+| All | 6 | 36 |
 
-- The running daemon is the stage 0 build 4ff36ab5, restarted on 2026-12-23 01:26 UTC. baff1233 is in `main` only. The launchd job is temporary, a reboot ends it.
+- Job A `s1-lead-wait`, ticket t102b63a1: merged, see below. Job B, the PerRun inventory, is done, see the work list. Job C `s1-local-landing` is next.
+- The running daemon is the stage 0 build 4ff36ab5, restarted on 2026-12-23 01:26 UTC. baff1233 and job A are in `main` only. A restart needs the approval of the user. The launchd job is temporary, a reboot ends it.
 - To check from 2026-12-23 01:29 UTC plus 24 hours: the sweep removes the build folder of ree9a4450 (1.1 GiB) and records the bytes.
 - Tickets t771ac49e and tedcc7a1f stay open although their work is merged, see the stage 0 archive.
 - Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
@@ -142,14 +143,20 @@ Stage 0 is finished and accepted. The user started stage 1 on 2026-12-22 (local 
 
 ## Recent jobs
 
-## Stage 0 job J · s0-trial
+## Stage 1 job A · s1-lead-wait
 
-- baff1233 fix(storage): skip the second walk once the limit is gone
+- b69ac6dc feat(daemon): tell the external lead what needs it next
+- 7294aeda fix(daemon): do not bring confirmed Runs up again on a dispatch
+- f71ade9a feat(cli): add polyclaved wait
+- 92535afe fix(daemon): keep the lead wait working on odd project paths
+- 14d9456b test(cli): store the real project path in the wait test (by the lead)
 
-One real Claude Worker Run on the restarted daemon. Seen from outside: the host gave the Run its own build folder under `attempt-build` with `CARGO_TARGET_DIR` set to it, 1.1 GiB of build output landed there, and the worktree has no `target/`. The RunPod variable of the login session does not reach the Worker. The automatic removal, 24 hours after the end of the Attempt (2026-12-23 01:29 UTC), is not seen yet.
+The host stores per project how far the external lead has confirmed the journal. `polyclaved wait` ends when a Run, a gate or a Ticket needs the lead. The end of a background command starts a new turn in an open Claude Code session, so the lead is woken without model use while it waits. The host starts and resumes no vendor client.
 
-The fix: after a trim, `enforce_disk_limit` reads the limit again and skips the second walk if the user has cleared it.
+Trial with a read-only prototype of the same rules in the desktop session of the lead: five waits, five wakes, each for the right Run, the first one about two seconds after the end of the Run. The new command itself is not in use yet, it needs a rebuild and restart of the daemon.
 
 ### Merge review verdict — Claude, 2026-12-23 UTC
 
-APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: ree9a4450. Independent review AGY Gemini Helium high: r7b38b8b6 APPROVE WITH NITS on baff1233, two low nits that follow behavior from before this job and stay open: an error right after removals loses the counts of that pass, and a limit cleared and set again within the last moments of a pass is measured at the next dispatch or hour. Host gate on baff1233: format, Clippy, 1547 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. The Worker reports the new test red without the fix. Exact head baff1233 passed all eight jobs in [51218812429](https://github.com/DustNonStar/polyclave/actions/runs/51218812429), 498 s for the whole run, and [privacy 51218812339](https://github.com/DustNonStar/polyclave/actions/runs/51218812339). Merged by fast-forward.
+APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r4086e748, r5bc8e344, rework r2cc1ae79. The lead found that every dispatch brought confirmed Runs of the Ticket up again. Independent review AGY Gemini Helium high: r729483c2 APPROVE WITH NITS on f71ade9a, then rc048b815 APPROVE on 14d9456b, no findings. The host gate and CI on f71ade9a failed three new tests, because their setup stored a temporary path that is a link on the host and a real path in the Worker sandbox. No product fault. Host gate on 14d9456b: format, Clippy, 1574 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. Exact head 14d9456b passed all eight jobs in [51228946055](https://github.com/DustNonStar/polyclave/actions/runs/51228946055) and [privacy 51228946075](https://github.com/DustNonStar/polyclave/actions/runs/51228946075). Merged by fast-forward.
+
+Open nits: a wait can end up to ten seconds after its time limit if the daemon hangs, a permanently wrong token ends as "not reachable" after two minutes, and the port lookup needs the local token file. A first answer lists at most 50 items plus the total.
