@@ -479,6 +479,7 @@ impl Drop for Scratch {
 // Git writes read-only loose objects. Only visit the scratch object store,
 // never the source repository named in info/alternates.
 #[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
 fn clear_readonly_objects(dir: &Path) {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
