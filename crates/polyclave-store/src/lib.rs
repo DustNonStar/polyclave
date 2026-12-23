@@ -7,6 +7,7 @@ mod lead_wait;
 pub mod maintenance;
 mod memory;
 pub mod mesh_limits;
+mod project_checks;
 mod project_delete;
 mod publish;
 pub mod remote_dispatch;
@@ -20,6 +21,10 @@ pub use hub::{
     StopUnknownProcess, ThreadDelta, TicketBasis, TicketIntent, HOST_OBSERVATION_KIND,
 };
 pub use lead_wait::{LeadAck, LeadAnswer, LeadCheck, LeadItem, LeadSeen};
+pub use project_checks::{
+    suggest_project_checks, ProjectCheckEntry, ProjectCheckExecutor, ProjectCheckPolicy,
+    PROJECT_CHECK_PLATFORMS,
+};
 pub use project_delete::{DeletedProject, LiveWork};
 pub use publish::{insert_run_origin_snapshot, OriginSnapshot};
 pub use repo_scm::{CiMode, RepoCiPolicy};

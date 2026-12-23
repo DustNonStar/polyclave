@@ -180,6 +180,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
            report_json TEXT NOT NULL
          );",
     )?;
+    crate::project_checks::upgrade(db)?;
     let has_check_status: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gate_checks') WHERE name='status')",
         [],
@@ -1784,7 +1785,7 @@ impl Store {
             let enabled: Option<i64> = db
                 .query_row(
                     "SELECT job_branch_host_checks_enabled FROM project_settings
-                     WHERE repo_cwd=?1 OR repo_cwd=?2
+                     WHERE (repo_cwd=?1 OR repo_cwd=?2) AND host_checks_unset=0
                      ORDER BY CASE WHEN repo_cwd=?1 THEN 0 ELSE 1 END LIMIT 1",
                     params![canonical, raw],
                     |r| r.get(0),
@@ -1822,13 +1823,22 @@ impl Store {
             .unwrap_or_else(|| raw.clone());
         self.write(move |db| {
             if canonical != raw {
-                db.execute("DELETE FROM project_settings WHERE repo_cwd=?1", [&raw])?;
+                // The alias row may also hold the project's check list.
+                db.execute(
+                    "DELETE FROM project_settings WHERE repo_cwd=?1 AND verification_checks_json IS NULL",
+                    [&raw],
+                )?;
+                db.execute(
+                    "UPDATE project_settings SET host_checks_unset=1 WHERE repo_cwd=?1",
+                    [&raw],
+                )?;
             }
             db.execute(
                 "INSERT INTO project_settings(repo_cwd, job_branch_host_checks_enabled, updated_at)
                  VALUES(?1, ?2, ?3)
                  ON CONFLICT(repo_cwd) DO UPDATE SET
                    job_branch_host_checks_enabled=excluded.job_branch_host_checks_enabled,
+                   host_checks_unset=0,
                    updated_at=excluded.updated_at",
                 params![canonical, i64::from(enabled), now(db)?],
             )?;
