@@ -451,3 +451,47 @@ A unit that only a person can stop turns one hung step into an hour of nobody wo
 **Incident (2026-12-19, Gemini Helium in `a-recovery` and `a-config-notify`).** The model was described as suited to parallel small tasks, raising doubt about cross-crate changes. Over six Worker Runs it produced correct changes across store, core, hub and daemon with no design error; its misses were peripheral (a deletion registry, a CLI model-offer check, a Windows-only `cfg`), the same kind an earlier model made, and the host gate and independent review caught all of them before merge.
 
 **Rule.** Judge a new model by a full job run behind the unchanged host gate and independent review, not by its description. Record which class each miss belongs to; misses in peripheral sync are handled by work-list lines and gates, while design errors argue for another model.
+
+
+---
+
+## 2026-12-23 · Stage 1（单仓自主交付）复盘与 Astra 独立阶段审查
+
+> 覆盖 Stage 1 全程（Claude 主控 Jobs A–C 与 Neon 主控 Jobs D–L，共 30 次 Worker Run、23 次 Review Run，0 次基础设施故障）以及 Astra 独立阶段审查发现。
+
+### 59. 分支单测全绿不等于阶段集成完整：必须核查生产调用链与消费方
+- **发生了什么：** Stage 1 将 Job G/H/I/J 按无文件重叠并行拆出，各自单测、任务审查、宿主门禁和双平台 CI 全部通过。但 Astra 独立阶段审查发现：Job I（`beb0bf9c`）实现的 `verify_stage_combination()` 和 `requires_full_gate_on_combined_sha` 仅有 `crates/polyclave-hub/tests/stage_delivery.rs` 测试调用，在 `pr_gate` 与 `polyclaved` 中没有生产调用方，结构化失败回执也未接入主交付路径。
+- **根因：** 按“零文件重叠”拆并行 Job 时，为避免碰中心文件（`pr_gate.rs`、`hub_api.rs`），把底层模块与接入拆成了两段；收尾 Job K 只接了 Job H（旧测试复跑）和本地分支清理，漏接了 Job I 的组合验证器与失败回执。
+- **流程改进：** 每个小阶段结束前必须执行 D28 §8 独立阶段审查，强制核对所有新公开函数与关键标记的生产调用方；未接入生产入口的模块不得标为阶段已交付，必须作为未结集成义务显式带入下一阶段。
+- **反哺 Polyclave 设计：** D28 §8 阶段审查清单明确要求回答“从产品入口可否到达新能力，返回值和失败回执由谁消费”，并由 D15 阶段复盘沉淀为后续阶段核查项。
+
+### 60. 注入账本结果的真进程演练证明宿主管道，不等于真实端到端交付
+- **发生了什么：** Job L（`ab058924`，`bins/polyclaved/tests/stage1_delivery_drill.rs`）启动了真实 `polyclaved`、真实 SQLite 与本地 Git 仓库，跑通 5 张连续本地 `JobBranch` 工单自动合并与清理（并成功抓出了 `branch_cleanup.rs` + `settlement.rs` 的真实生产缺口，由 Job K 修复）。但该演练直接向 SQLite 写入了 Worker 结果与 Reviewer 结论，且当前生产库 `polyclave.sqlite` 中尚无 `job_branch` 门禁记录（仅 3 条历史 `per_run` 夹具记录）。
+- **根因：** 演练追求确定性与离线可跑，用账本预置替代了真实 Worker/Reviewer 回合，但在阶段汇总时容易被误当作“连续 5 张真实开发工单已验证”。
+- **流程改进：** 在 `HANDOFF.md` 与阶段报告中严格区分“隔离演练证据”与“真实工单交付证据”；未在真实生产工单上跑通的出口条件保持“待验”，用后续实际开发工单自然验证，不造无价值的假功能凑数。
+- **反哺 Polyclave 设计：** D52 证据记录强制区分真实、夹具、部分覆盖与未验证；D15 明确规定夹具演练不能生成“真实交付通过”的记忆事实。
+
+### 61. 隐私扫描逐提交检查历史：占位邮箱与 trailer 必须在首次提交前合规
+- **发生了什么：** Stage 1 中重复触发两次隐私扫描拦截（沿续第 35 条）：Job I 首个提交 `395f5911` 使用了不在白名单内的占位邮箱，后续提交 `869ee098` 修复了最终工作树，但 `push_branch` 与审查 `r21c1ffbb` 仍因累计历史包含 `395f5911` 而拒绝，最终在未推送前提下压缩重建历史才通过；Job G 的 Windows 修复 `ra50c95ba` 使用了非白名单 Codex trailer 邮箱，被 Worker 自检拦下后作废重派 `rddce79ac`。
+- **根因：** `scripts/privacy_scan.py` 扫描 `base..HEAD` 的每一条 commit；当前 `commit_and_stage` 在接受 Worker 提交前未执行同一套扫描。
+- **流程改进：** 所有派单指令固定提醒“测试夹具仅用 `@example.invalid` / `@example.com`，trailer 严格使用白名单地址”；未推送分支若早期提交触发隐私扫描，在首次推送前干净重建提交（严禁改写已推送历史）。
+- **反哺 Polyclave 设计：** 确定性检查建议——在 `commit_and_stage` 落盘前运行同源 `privacy_scan`，在 Worker 侧即时拦截邮箱/路径/大文件违规，避免浪费后续推送与复审轮次。
+
+### 62. 重复发生的旧教训复核：影响扫描、Windows 条件编译与运行版本同步
+- **发生了什么：** Stage 1 中有 3 类已有记录的经验再次出现：
+  1. **权限与测试影响扫描遗漏（第 30、44 条）**：Job E（`ra14a00ca` 缺 `stage2.rs`/`hub.rs`/`branch_cleanup.rs`）与 Job K1（`rb0edd771` 撞上 2 个断言旧本地保留契约的既有测试）均因派单前未 `git grep` 全部调用方和旧契约测试而多花一次开票/衔接；
+  2. **macOS 盲区下的 Windows Clippy 失败（第 54 条）**：Job G（`6d1dd76d` 未门控的 `#[cfg(unix)]` 导入）和 Job I（`eb24da49` `#[cfg(windows)]` 内未标注 `#[allow(clippy::permissions_set_readonly_false)]`）均在 macOS 全绿后于 Windows CI 报 1 行错；反观 Job H（`re943b343`）在沙箱交叉跑了 `--target x86_64-pc-windows-msvc` 的 clippy，Windows CI 一次通过；
+  3. **运行中的守护进程落后于 `main`（第 43 条）**：Jobs F–L 合入期间，本机 `polyclaved` 仍停在 Job E 构建 `9dd975c7`，新接口未及时在实时守护进程上启用。
+- **根因：** 已有经验仍靠人工记忆执行，未固化到派单前检查清单或程序化检查中；并行开 4–5 路无重叠任务时虽缩短编码耗时，但每次合并后的变基与多轮 CI 成本叠加，且并发提至 5 加快触及 Claude 5 小时额度窗口。
+- **流程改进：** 派单前强制对改动符号/契约做 `git grep` 影响扫描；涉及 `#[cfg(unix)]`/`#[cfg(windows)]` 的改动要求 Worker 核对所有条件导入与跨平台 lint；默认保持 2–3 并发；阶段收尾固定执行“独立阶段审查（D28 §8）→ 阶段经验复盘（D15）→ 重建/验证运行版本（第 43 条）→ 阶段报告”。
+- **反哺 Polyclave 设计：** 确定性检查建议——派活预检结合路径存在性警告与受影响测试扫描；`polyclaved status` 与 MCP 握手暴露构建 SHA 漂移提示。
+
+### 63. Stage 1 模型协作实测观察（有限样本，不下能力定论）
+- **发生了什么：** Stage 1 累计 30 次 Worker Run、23 次 Review Run（0 基础设施故障）：
+  - `claude-opus-5-6` medium 承担了主要多 crate 功能实现（D/E/F/G/H/I1/J/K/L），0 次因设计错误返工，且在 Job E、K1、L 遇到越权或旧契约冲突时均诚实停工、未弱化任何断言；
+  - `gpt-6.3-astra` medium 承担了 C2 及多轮精准修复（Job I 邮箱/精确 ref/Windows 清理、Job G Windows 导入），响应快、改动收敛（仅 `ra50c95ba` 出现 1 次非白名单 trailer 邮箱失误）；在独立阶段审查中独立查出 Job I 未接入生产调用链与 Job L 夹具边界 2 项真实集成缺口；
+  - `agy / gemini-4-neon-medium` medium 承担独立任务审查，多次抓出真实缺陷（C1 三项阻塞、Job I `for-each-ref` 前缀误匹配与累计历史隐私问题），0 误报阻塞；
+  - 外部主控（`AGY Neon`）严格执行逐项合并清单，但在并行拆单后忽略了 Job I 接入收尾，并一度把注入账本的 Job L 演练视为阶段出口已闭环，直到 Astra 独立阶段审查纠偏。
+- **根因：** 任务级审查聚焦单分支 diff，容易放过跨任务集成遗漏；主控长期在单会话推进时易对自建演练产生确认偏误。
+- **流程改进：** 将“异构独立阶段审查（Astra）+ 阶段复盘”固化为每个小阶段的固定收尾动作；继续客观记录各模型消耗、耗时、返工与独有发现，样本量充足前不以少量数据更改默认模型路由。
+- **反哺 Polyclave 设计：** 对应 D28 §8 三级审查体系（任务 Reviewer → 小阶段单席旗舰审查 → 重大里程碑 Manager 联审）与 D15 阶段复盘的协作闭环。
