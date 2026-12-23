@@ -12,6 +12,7 @@ pub mod provider;
 pub mod publish_origin;
 pub mod repo_tools;
 pub mod routing;
+pub mod run_telemetry;
 pub mod scm;
 pub mod scm_observer;
 pub mod settlement;

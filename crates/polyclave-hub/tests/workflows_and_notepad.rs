@@ -527,3 +527,62 @@ fn a_waiting_event_that_turns_urgent_is_delivered_once_and_at_once() {
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].event_ids, ["a2"]);
 }
+
+const HOUR_MS: u64 = 3_600_000;
+
+#[test]
+fn an_idle_thread_is_archived_only_when_the_next_event_arrives() {
+    let pad = notepad();
+    let before = pad.clone();
+    let policy = IdleArchivePolicy::default();
+    assert_eq!(policy.idle_archive_threshold_secs, 6 * 3600);
+    let last = 1_000_000;
+    let check = |now| pad.check_lazy_idle_archive(now, last, &policy);
+    assert_eq!(check(last), None);
+    assert_eq!(check(last + 6 * HOUR_MS - 1), None);
+    assert_eq!(
+        check(last + 6 * HOUR_MS),
+        Some(IdleArchive {
+            idle_secs: 6 * 3600,
+            notepad_revision: pad.revision(),
+        })
+    );
+    // A clock that went backwards or an unknown last activity proves nothing.
+    assert_eq!(check(last - 1), None);
+    assert_eq!(pad.check_lazy_idle_archive(9 * HOUR_MS, 0, &policy), None);
+    // The check decides and changes nothing, so recovery has every note.
+    assert_eq!(pad, before);
+}
+
+#[test]
+fn the_idle_threshold_is_configurable_and_zero_turns_it_off() {
+    let pad = notepad();
+    let policy = |secs| IdleArchivePolicy {
+        idle_archive_threshold_secs: secs,
+    };
+    assert!(pad
+        .check_lazy_idle_archive(61_000, 1_000, &policy(60))
+        .is_some());
+    assert!(pad
+        .check_lazy_idle_archive(61_000, 1_000, &policy(61))
+        .is_none());
+    assert!(pad
+        .check_lazy_idle_archive(u64::MAX, 1, &policy(0))
+        .is_none());
+    let stored: IdleArchivePolicy = serde_json::from_str("{}").unwrap();
+    assert_eq!(stored, IdleArchivePolicy::default());
+}
+
+#[test]
+fn the_fifteen_minute_compaction_is_off_until_it_is_enabled() {
+    let stored: CompactionConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(stored, CompactionConfig::default());
+    assert!(!stored.idle_compaction_15m_enabled);
+    assert!(!stored.idle_compaction_due(24 * HOUR_MS, 1));
+    let enabled = CompactionConfig {
+        idle_compaction_15m_enabled: true,
+    };
+    let due = 1_000 + IDLE_COMPACTION_SECS * 1_000;
+    assert!(!enabled.idle_compaction_due(due - 1, 1_000));
+    assert!(enabled.idle_compaction_due(due, 1_000));
+}

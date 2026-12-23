@@ -1116,3 +1116,66 @@ fn a_stage_without_lessons_hands_off_none() {
         .candidates
         .is_empty());
 }
+
+#[test]
+fn the_blind_view_of_a_plan_has_no_milestone_opinion() {
+    let milestone = milestone(&["design", "complete"]);
+    let plan = plan_stage_review(material(), Some(&milestone)).unwrap();
+    assert_eq!(plan.covered_reviews().len(), 2);
+    let blind = plan.blind_initial_view();
+    assert!(blind.required);
+    let shown: BTreeSet<String> = blind
+        .packet
+        .items
+        .iter()
+        .map(|i| i.item.id.clone())
+        .collect();
+    assert_eq!(&shown, plan.scheduled_items());
+
+    // Nothing the Manager wrote, not even a hint that a milestone exists.
+    let json = serde_json::to_string(&blind).unwrap();
+    for word in ["covered", "milestone", "opinion", "verdict", "rationale"] {
+        assert!(!json.contains(word), "{word} leaked into {json}");
+    }
+    for review in plan.covered_reviews() {
+        assert!(!json.contains(&review.initial.rationale));
+    }
+
+    // The session shows the reviewer exactly the same view.
+    let budget = StageReviewBudget::default();
+    let session = StageReviewSession::start(plan, reviewer("s1"), sealed(), budget).unwrap();
+    assert_eq!(session.blind_packet().unwrap(), blind.packet);
+}
+
+#[test]
+fn milestone_opinions_open_only_after_the_blind_verdicts_are_saved() {
+    let milestone = milestone(&["design", "complete"]);
+    let plan = plan_stage_review(material(), Some(&milestone)).unwrap();
+    let budget = StageReviewBudget::default();
+    let mut session =
+        StageReviewSession::start(plan.clone(), reviewer("s1"), sealed(), budget).unwrap();
+    assert!(matches!(
+        plan.reconciliation_opinions(&session),
+        Err(StageReviewError::BlindInitialIncomplete { missing }) if missing.len() == 5
+    ));
+    // Recorded is not yet saved.
+    for id in plan.scheduled_items() {
+        assert!(plan.reconciliation_opinions(&session).is_err());
+        session
+            .record_initial_verdict("s1", id, vote(Opinion::Pass))
+            .unwrap();
+    }
+    assert!(plan.reconciliation_opinions(&session).is_err());
+    session.save_blind_initial().unwrap();
+    assert_eq!(
+        plan.reconciliation_opinions(&session).unwrap(),
+        plan.covered_reviews()
+    );
+
+    // The progress of one review does not open the opinions of another.
+    let other = plan_stage_review(material(), None).unwrap();
+    assert!(matches!(
+        other.reconciliation_opinions(&session),
+        Err(StageReviewError::InvalidInput(_))
+    ));
+}

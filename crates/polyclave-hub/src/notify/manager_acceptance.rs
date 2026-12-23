@@ -1,11 +1,14 @@
 //! D34 Manager acceptance, M12 decision verification and the M08 outbox.
 //!
 //! This module holds the rules and their serializable state. It starts no
-//! process, changes no OS permission and sends nothing: the caller asks
-//! [`AcceptanceSession::permits`] before each action, and persists and delivers
-//! the [`NotificationOutbox`]. Times are caller-supplied Unix milliseconds.
-use super::NotificationMetadata;
+//! process, changes no OS permission and sends nothing itself: the caller asks
+//! [`AcceptanceSession::permits`] before each action. Alerts are delivered by
+//! [`crate::notify`] alone: [`DurableAlert::journal`] puts them in its queue.
+//! [`NotificationOutbox`] only describes an outbox a caller still holds. Times are caller-supplied Unix milliseconds.
+use super::{classify_attention_change, NotificationMetadata};
 use crate::pr_gate::is_full_oid;
+use polyclave_proto::ChangeTopic;
+use polyclave_store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -664,6 +667,120 @@ pub enum OutboxError {
     Corrupt,
 }
 
+/// An acceptance or stage alert in the form [`crate::notify`] delivers: an event
+/// in the change log. From there the existing dispatcher owns retry, position
+/// and failure records for each channel.
+///
+/// The alert asks the user to look at its ticket, so it wakes the phone like any
+/// ticket that waits for the user. It does not change the ticket itself.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DurableAlert {
+    ticket_id: String,
+    dedup_key: String,
+    priority: NotificationPriority,
+}
+
+impl DurableAlert {
+    pub fn new(
+        ticket_id: impl Into<String>,
+        dedup_key: impl Into<String>,
+        priority: NotificationPriority,
+    ) -> Result<Self, OutboxError> {
+        let (ticket_id, dedup_key) = (ticket_id.into(), dedup_key.into());
+        if dedup_key.trim().is_empty() {
+            return Err(OutboxError::MissingKey);
+        }
+        Ok(Self {
+            ticket_id,
+            dedup_key,
+            priority,
+        })
+    }
+
+    /// The result of a Manager acceptance. An unsatisfied one gets its own key,
+    /// so it cannot hide a later satisfied one.
+    pub fn from_verification(
+        ticket_id: impl Into<String>,
+        verification: &PlanVerification,
+    ) -> Result<Self, OutboxError> {
+        let v = verification;
+        let result = if v.satisfied { "" } else { ":unsatisfied" };
+        let key = format!(
+            "manager_acceptance:{}:{}:{}{result}",
+            v.decision_id, v.decision_version, v.candidate_sha
+        );
+        Self::new(ticket_id, key, NotificationPriority::Normal)
+    }
+
+    pub fn stage_endpoint(
+        ticket_id: impl Into<String>,
+        stage_id: &str,
+        end_sha: &str,
+    ) -> Result<Self, OutboxError> {
+        let key = format!("stage_endpoint:{stage_id}:{end_sha}");
+        Self::new(ticket_id, key, NotificationPriority::StageEndpoint)
+    }
+
+    /// Moves an entry of an old outbox over. `None` if it was acknowledged.
+    pub fn from_outbox_entry(ticket_id: impl Into<String>, entry: &OutboxEntry) -> Option<Self> {
+        if matches!(entry.delivery, DeliveryState::Acknowledged { .. }) {
+            return None;
+        }
+        Self::new(ticket_id, entry.dedup_key.as_str(), entry.priority).ok()
+    }
+
+    fn payload(&self) -> serde_json::Value {
+        // `status` selects the wakeup in `classify_attention_change`.
+        serde_json::json!({
+            "status": "blocked_on_user",
+            "alert": {"dedup_key": self.dedup_key, "priority": self.priority},
+        })
+    }
+
+    /// What the dispatcher will send, without the key it adds.
+    pub fn metadata(&self) -> Option<NotificationMetadata> {
+        classify_attention_change("ticket", &self.ticket_id, &self.payload())
+    }
+
+    /// Queues the alert for durable delivery. A replay returns the first
+    /// sequence for as long as the change log keeps that event.
+    pub fn journal(&self, store: &Store) -> polyclave_store::Result<Enqueued> {
+        let alert = self.clone();
+        store.write(move |db| {
+            let known: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1)",
+                [&alert.ticket_id],
+                |r| r.get(0),
+            )?;
+            if !known {
+                return Err(polyclave_store::Error::NotFound);
+            }
+            let earlier: Option<u64> = db.query_row(
+                "SELECT MIN(seq) FROM change_log WHERE topic='ticket' AND entity_id=?1
+                    AND json_extract(payload_json,'$.alert.dedup_key')=?2",
+                [&alert.ticket_id, &alert.dedup_key],
+                |r| r.get(0),
+            )?;
+            if let Some(sequence) = earlier {
+                return Ok(Enqueued {
+                    sequence,
+                    duplicate: true,
+                });
+            }
+            let seq =
+                Store::append_change(db, ChangeTopic::Ticket, &alert.ticket_id, &alert.payload())?;
+            Ok(Enqueued {
+                sequence: seq.unsigned_abs(),
+                duplicate: false,
+            })
+        })
+    }
+}
+
+/// Superseded by [`DurableAlert`]: do not deliver from here. Its delivery steps
+/// are `#[deprecated]`; the type itself is not, because the daemon still echoes
+/// it in `hub_api/stage2.rs` and builds with warnings denied.
+///
 /// Notifications and their delivery progress. Persist the serialized outbox
 /// after each change, before acting on it. Delivery is at least once.
 /// Acknowledged entries are kept so that a replayed event stays a duplicate.
@@ -758,6 +875,7 @@ impl NotificationOutbox {
     }
 
     /// Records that a send is starting. Persist this before sending.
+    #[deprecated(note = "use crate::notify durable delivery instead")]
     pub fn mark_in_flight(&mut self, sequence: u64) -> Result<(), OutboxError> {
         let entry = self.unacknowledged(sequence)?;
         entry.attempts = entry.attempts.saturating_add(1);
@@ -766,6 +884,7 @@ impl NotificationOutbox {
     }
 
     /// Returns a notification whose send failed to the queue.
+    #[deprecated(note = "use crate::notify durable delivery instead")]
     pub fn mark_failed(&mut self, sequence: u64) -> Result<(), OutboxError> {
         self.unacknowledged(sequence)?.delivery = DeliveryState::Pending;
         Ok(())
@@ -773,6 +892,7 @@ impl NotificationOutbox {
 
     /// Records that a channel accepted the notification. A repeated
     /// acknowledgement returns the first receipt.
+    #[deprecated(note = "use crate::notify durable delivery instead")]
     pub fn acknowledge(
         &mut self,
         sequence: u64,

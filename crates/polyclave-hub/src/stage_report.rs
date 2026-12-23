@@ -5,8 +5,11 @@
 //! caller supplies facts from the ledger and Git. Input order and replayed
 //! facts do not change the result, and anything that was not observed is
 //! reported as a gap or as unknown, never as a pass or a zero.
+//!
+//! [`collect_stage_report_from_store`] reads those facts from the live ledger.
 
 use crate::{pr_gate::is_full_oid, Error, Result};
+use polyclave_store::Store;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -965,6 +968,385 @@ fn group_by<T, K: Ord>(items: &[T], key: impl Fn(&T) -> K) -> BTreeMap<K, Vec<&T
 
 fn count<T: std::borrow::Borrow<RunFact>>(runs: &[T], keep: impl Fn(&RunFact) -> bool) -> u64 {
     runs.iter().filter(|run| keep((*run).borrow())).count() as u64
+}
+
+// ---------------------------------------------------------------------------
+// Live ledger
+
+/// One `pr_gates` row. `merged_at` is when the ledger recorded the merge.
+struct GateRow {
+    id: String,
+    ticket_id: String,
+    job_branch: bool,
+    branch: String,
+    base_branch: Option<String>,
+    status: String,
+    merged_sha: Option<String>,
+    merged_at: Option<String>,
+}
+
+struct TicketRow {
+    id: String,
+    title: String,
+    status: String,
+    created_at: String,
+    updated_at: String,
+}
+
+struct RunRow {
+    fact: RunFact,
+    result_sha: Option<String>,
+    base_branch: String,
+}
+
+struct LessonRow {
+    status: String,
+    conflict: bool,
+    created_at: String,
+}
+
+struct LedgerRows {
+    tickets: Vec<TicketRow>,
+    runs: Vec<RunRow>,
+    /// Oldest first.
+    gates: Vec<GateRow>,
+    lessons: Vec<LessonRow>,
+}
+
+/// Build the stage report from the `tickets`, `runs`, `pr_gates` and
+/// `memory_items` of one project.
+///
+/// Only a merged `job_branch` gate proves a real delivery. A merged `per_run`
+/// gate published one Run and counts as partial. The ledger has no stage table,
+/// so the stage is bounded by the job merges recorded at `start_sha` and
+/// `end_sha`. A boundary without such a merge, and every fact the ledger does
+/// not record, is listed as carryover instead of being guessed.
+pub fn collect_stage_report_from_store(
+    store: &Store,
+    repo_cwd: &str,
+    stage_id: &str,
+    start_sha: &str,
+    end_sha: &str,
+) -> Result<StageReport> {
+    let rows = read_ledger(store, repo_cwd)?
+        .ok_or_else(|| Error::Refused("The stage report needs a registered project".into()))?;
+    build_stage_report(&ledger_input(rows, stage_id, start_sha, end_sha))
+}
+
+/// `None` if the project is not registered.
+fn read_ledger(store: &Store, repo_cwd: &str) -> Result<Option<LedgerRows>> {
+    let read = store.read(|db| {
+        // One transaction, so that all tables show the same moment.
+        let db = db.unchecked_transaction()?;
+        let known: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE role='hub' AND repo_cwd=?1)",
+            [repo_cwd],
+            |r| r.get(0),
+        )?;
+        if !known {
+            return Ok(None);
+        }
+        let tickets = db
+            .prepare(
+                "SELECT id,title,status,created_at,updated_at FROM tickets
+                 WHERE repo_cwd=?1 ORDER BY rowid",
+            )?
+            .query_map([repo_cwd], |r| {
+                Ok(TicketRow {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    status: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        // Only Runs whose model started. A turn without a readable end leaves
+        // the duration unknown.
+        let runs = db
+            .prepare(
+                "SELECT r.id,r.rowid,r.ticket_id,r.vendor,
+                        COALESCE(NULLIF(r.model,''),'unknown'),r.review_only,r.status,
+                        r.result_sha,r.base_branch,
+                        (SELECT CASE WHEN COUNT(*)=COUNT(julianday(t.ended_at)-julianday(t.started_at))
+                             THEN CAST(ROUND(SUM(julianday(t.ended_at)-julianday(t.started_at))*86400000)
+                                  AS INTEGER) END
+                         FROM turns t WHERE t.run_id=r.id AND t.phase='authorized'
+                             AND t.end_reason IS NOT 'never_started'),
+                        (SELECT a.status FROM attempts a WHERE a.run_id=r.id
+                         ORDER BY a.attempt_no DESC LIMIT 1)
+                 FROM runs r
+                 WHERE r.repo_cwd=?1 AND EXISTS(SELECT 1 FROM turns t WHERE t.run_id=r.id
+                     AND t.phase='authorized' AND t.end_reason IS NOT 'never_started')
+                 ORDER BY r.rowid",
+            )?
+            .query_map([repo_cwd], |r| {
+                let status: String = r.get(6)?;
+                let attempt: Option<String> = r.get(10)?;
+                Ok(RunRow {
+                    fact: RunFact {
+                        run_id: r.get(0)?,
+                        sequence: r.get(1)?,
+                        ticket_id: r.get(2)?,
+                        vendor: r.get(3)?,
+                        model: r.get(4)?,
+                        account: if r.get(5)? {
+                            RunAccount::Review
+                        } else {
+                            RunAccount::Worker
+                        },
+                        is_rework: false,
+                        outcome: match (status.as_str(), attempt.as_deref()) {
+                            ("done", _) => RunOutcome::Completed,
+                            ("failed", _) => RunOutcome::Failed,
+                            ("interrupted", Some("cancelled")) => RunOutcome::Cancelled,
+                            _ => RunOutcome::Unknown,
+                        },
+                        duration_ms: r
+                            .get::<_, Option<i64>>(9)?
+                            .and_then(|ms| u64::try_from(ms).ok()),
+                        cost_usd_micros: None,
+                    },
+                    result_sha: r.get(7)?,
+                    base_branch: r.get(8)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        // A local merge happens at its approval; a hosted one is observed later.
+        let gates = db
+            .prepare(
+                "SELECT g.id,g.ticket_id,g.kind='job_branch',COALESCE(g.job_branch,g.branch),
+                        g.base_branch,g.status,g.merged_sha,
+                        CASE WHEN g.status='merged' THEN
+                            CASE WHEN g.pr_number IS NULL THEN COALESCE(g.approved_at,g.updated_at)
+                                 ELSE g.updated_at END END
+                 FROM pr_gates g JOIN tickets t ON t.id=g.ticket_id
+                 WHERE t.repo_cwd=?1 ORDER BY g.rowid",
+            )?
+            .query_map([repo_cwd], |r| {
+                Ok(GateRow {
+                    id: r.get(0)?,
+                    ticket_id: r.get(1)?,
+                    job_branch: r.get(2)?,
+                    branch: r.get(3)?,
+                    base_branch: r.get(4)?,
+                    status: r.get(5)?,
+                    merged_sha: r.get(6)?,
+                    merged_at: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let lessons = db
+            .prepare(
+                "SELECT status,COALESCE(json_extract(evidence_json,'$.curation_state')='conflict',0),
+                        created_at
+                 FROM memory_items
+                 WHERE repo_cwd=?1 AND status IN ('verified','candidate')
+                     AND CASE WHEN json_valid(evidence_json)
+                         THEN json_extract(evidence_json,'$.source')='stage_retrospective' ELSE 0 END",
+            )?
+            .query_map([repo_cwd], |r| {
+                Ok(LessonRow {
+                    status: r.get(0)?,
+                    conflict: r.get(1)?,
+                    created_at: r.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Some(LedgerRows {
+            tickets,
+            runs,
+            gates,
+            lessons,
+        }))
+    });
+    read.map_err(|_| Error::Store)
+}
+
+fn ledger_input(
+    rows: LedgerRows,
+    stage_id: &str,
+    start_sha: &str,
+    end_sha: &str,
+) -> StageReportInput {
+    let LedgerRows {
+        tickets,
+        runs,
+        gates,
+        lessons,
+    } = rows;
+    let merge_of = |sha: &str| {
+        gates
+            .iter()
+            .filter(|g| g.job_branch && g.merged_sha.as_deref() == Some(sha))
+            .find_map(|g| g.merged_at.clone())
+    };
+    let (start, end) = (merge_of(start_sha), merge_of(end_sha));
+    // Ledger times share one fixed-width UTC format, so text order is time order.
+    let before_stage = |at: &str| start.as_deref().is_some_and(|start| at <= start);
+    let after_stage = |at: &str| end.as_deref().is_some_and(|end| at > end);
+
+    let mut obligations = vec![obligation(
+        "ledger:unrecorded".into(),
+        "The ledger does not record Run cost, rework, cleanup tickets or check suggestions; \
+         read their zero counts as unknown"
+            .into(),
+    )];
+    for (name, sha, found) in [("start", start_sha, &start), ("end", end_sha, &end)] {
+        if found.is_none() {
+            obligations.push(obligation(
+                format!("stage:{name}"),
+                format!("No job merge is recorded at the stage {name} {sha}; work outside the stage may be listed"),
+            ));
+        }
+    }
+
+    let mut facts = Vec::new();
+    let mut in_stage = BTreeSet::new();
+    let mut blocked = false;
+    let mut awaiting_user = false;
+    let mut unfinished = false;
+    for (index, ticket) in tickets.iter().enumerate() {
+        let own: Vec<&GateRow> = gates.iter().filter(|g| g.ticket_id == ticket.id).collect();
+        let merged = |job_branch: bool| {
+            own.iter().rev().find(|g| {
+                g.job_branch == job_branch
+                    && g.merged_at.as_deref().is_some_and(|at| !after_stage(at))
+            })
+        };
+        let job_merge = merged(true);
+        let settled_at = match job_merge {
+            Some(gate) => gate.merged_at.as_deref(),
+            None => matches!(ticket.status.as_str(), "done" | "cancelled")
+                .then_some(ticket.updated_at.as_str()),
+        };
+        if settled_at.is_some_and(before_stage) || after_stage(&ticket.created_at) {
+            continue;
+        }
+        in_stage.insert(ticket.id.as_str());
+        let withdrawn = matches!(ticket.status.as_str(), "proposed" | "cancelled");
+        if withdrawn && job_merge.is_none() {
+            continue;
+        }
+
+        // A later gate for the same branch replaces an earlier one.
+        let mut latest: BTreeMap<(bool, &str), &GateRow> = BTreeMap::new();
+        for gate in &own {
+            latest.insert((gate.job_branch, gate.branch.as_str()), gate);
+        }
+        for gate in latest.into_values() {
+            if matches!(
+                gate.status.as_str(),
+                "escalated" | "failed" | "scope_violation"
+            ) {
+                let kind = if gate.job_branch {
+                    "job_branch"
+                } else {
+                    "per_run"
+                };
+                blocked = true;
+                obligations.push(obligation(
+                    format!("gate:{}", gate.id),
+                    format!("The {kind} gate of ticket {} is {}", ticket.id, gate.status),
+                ));
+            }
+        }
+        awaiting_user |= ticket.status == "blocked_on_user";
+        unfinished |= ticket.status == "active";
+
+        let (evidence, gate) = match (job_merge, merged(false)) {
+            (Some(gate), _) => (EvidenceClass::Real, Some(gate)),
+            (None, Some(gate)) => (EvidenceClass::Partial, Some(gate)),
+            (None, None) => (EvidenceClass::Unverified, None),
+        };
+        facts.push(TicketFact {
+            ticket_id: ticket.id.clone(),
+            sequence: index as u64,
+            title: ticket.title.clone(),
+            kind: TicketKind::Feature,
+            evidence,
+            delivered_sha: gate.and_then(|g| g.merged_sha.clone()),
+            commits: runs
+                .iter()
+                .filter(|r| r.fact.ticket_id.as_deref() == Some(ticket.id.as_str()))
+                .filter(|r| r.fact.account == RunAccount::Worker)
+                .filter_map(|r| r.result_sha.clone())
+                .filter(|sha| is_full_oid(sha))
+                .collect(),
+        });
+    }
+
+    let runs: Vec<RunRow> = runs
+        .into_iter()
+        .filter(|r| {
+            r.fact
+                .ticket_id
+                .as_deref()
+                .is_some_and(|id| in_stage.contains(id))
+        })
+        .collect();
+    let branches: BTreeSet<&str> = gates
+        .iter()
+        .filter(|g| g.job_branch && in_stage.contains(g.ticket_id.as_str()))
+        .filter_map(|g| g.base_branch.as_deref())
+        .chain(runs.iter().map(|r| r.base_branch.as_str()))
+        .filter(|branch| !branch.trim().is_empty())
+        .collect();
+    let branch_or_main = if branches.is_empty() {
+        "unknown".to_owned()
+    } else {
+        branches.into_iter().collect::<Vec<_>>().join(", ")
+    };
+
+    let lessons: Vec<_> = lessons
+        .iter()
+        .filter(|l| !before_stage(&l.created_at))
+        .collect();
+    let lesson_count =
+        |keep: fn(&LessonRow) -> bool| lessons.iter().filter(|l| keep(l)).count() as u64;
+    let retrospective = (!lessons.is_empty()).then(|| RetrospectiveOutcome {
+        promoted: lesson_count(|l| l.status == "verified"),
+        candidates: lesson_count(|l| l.status == "candidate" && !l.conflict),
+        conflicts: lesson_count(|l| l.status == "candidate" && l.conflict),
+        check_suggestions: 0,
+    });
+
+    StageReportInput {
+        stage: StageIdentity {
+            stage_id: stage_id.into(),
+            start_sha: start_sha.into(),
+            end_sha: end_sha.into(),
+            branch_or_main,
+            // Only the user completes a stage, and the ledger does not say so.
+            status: if blocked {
+                StageStatus::Blocked
+            } else if awaiting_user || !(unfinished || facts.is_empty()) {
+                StageStatus::AwaitingUser
+            } else {
+                StageStatus::InProgress
+            },
+        },
+        tickets: facts,
+        runs: runs.into_iter().map(|r| r.fact).collect(),
+        required_tests: Vec::new(),
+        tests: Vec::new(),
+        required_ci_platforms: Vec::new(),
+        ci_jobs: Vec::new(),
+        reviews: Vec::new(),
+        retrospective,
+        obligations,
+        health_candidates: Vec::new(),
+        prior_cleanup_commits: Vec::new(),
+    }
+}
+
+fn obligation(obligation_id: String, description: String) -> ObligationFact {
+    ObligationFact {
+        obligation_id,
+        sequence: 0,
+        description,
+        evidence: EvidenceClass::Unverified,
+    }
 }
 
 // ---------------------------------------------------------------------------

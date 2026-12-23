@@ -646,3 +646,267 @@ fn an_unidentified_stage_is_refused() {
     input.stage.stage_id = " ".into();
     assert!(build_stage_report(&input).is_err());
 }
+
+// Live ledger: a real SQLite store and the production gate transitions.
+
+mod ledger {
+    use super::*;
+    use polyclave_proto::{MemoryKind, MemoryScope, PrGateStatus, ScmPolicy};
+    use polyclave_store::{
+        NewJobBranchPrGate, NewPrGate, StageRetroCandidate, StageRetroCategory, Store,
+    };
+
+    const REPO: &str = "/work/app";
+
+    fn open() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("polyclave.sqlite")).unwrap();
+        sql(
+            &store,
+            "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('p','P','codex_cli','[]','now');
+             INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('hub','Hub','hub','/work/app','p','default','now'),
+                       ('hub-b','Hub','hub','/work/other','p','default','now');"
+                .into(),
+        );
+        (dir, store)
+    }
+
+    fn sql(store: &Store, batch: String) {
+        store
+            .write(move |db| Ok(db.execute_batch(&batch)?))
+            .unwrap();
+    }
+
+    /// A ticket with one Run, `r-<ticket>`, that took 90 seconds.
+    fn seed(store: &Store, ticket: &str, hub: &str, repo: &str) {
+        let result = sha(100);
+        sql(
+            store,
+            format!(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,
+                     status,created_at,updated_at)
+                 SELECT '{ticket}','{hub}','{repo}','Title of {ticket}','{{}}','explicit_user',
+                     'active',n,n FROM (SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') n);
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w-{ticket}','W','worker','{repo}','p','default','now');
+                 INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,
+                     vendor,model,instructions,mirror_remote,base_branch,base_sha,result_sha,status,
+                     created_at,updated_at)
+                     VALUES('r-{ticket}','{ticket}','{hub}','w-{ticket}','r-{ticket}','{repo}',
+                     'claude','opus','secret task','m','main','b','{result}','done','now','now');
+                 INSERT INTO attempts(run_id,attempt_no,branch,worktree_path,status,created_at)
+                     VALUES('r-{ticket}',1,'b','/w','completed','now');
+                 INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,
+                     boot_epoch,mcp_token,end_reason,started_at,ended_at)
+                     VALUES('w-{ticket}','r-{ticket}',last_insert_rowid(),'start','completed',
+                     'authorized','h','b','tok-{ticket}','exit',
+                     '2026-12-01T10:00:00.000Z','2026-12-01T10:01:30.000Z');"
+            ),
+        );
+    }
+
+    fn job_gate(store: &Store, ticket: &str, head: &str) -> String {
+        let gate = NewJobBranchPrGate {
+            run_id: format!("r-{ticket}"),
+            ticket_id: ticket.into(),
+            repo_slug: "local/app".into(),
+            job_branch: format!("lead/{ticket}"),
+            base_branch: "main".into(),
+            base_sha: sha(9),
+            head_sha: head.into(),
+            touched_paths: vec![],
+        };
+        store
+            .create_job_branch_pr_gate(gate, None, Some(ScmPolicy::LocalOnly), None)
+            .unwrap()
+            .id
+    }
+
+    fn merge_job(store: &Store, ticket: &str, head: &str) {
+        let id = job_gate(store, ticket, head);
+        store
+            .set_pr_gate_status(&id, PrGateStatus::Approved)
+            .unwrap();
+        store.await_human_approval(&id, head).unwrap();
+        store
+            .record_local_job_branch_merged(&id, head, head, "merged")
+            .unwrap();
+    }
+
+    fn per_run_gate(store: &Store, ticket: &str, status: PrGateStatus) {
+        let gate = store
+            .create_pr_gate(NewPrGate {
+                run_id: format!("r-{ticket}"),
+                repo_slug: "local/app".into(),
+                branch: format!("agent/{ticket}"),
+                base_sha: sha(9),
+                head_sha: sha(100),
+                touched_paths: vec![],
+            })
+            .unwrap();
+        store.set_pr_gate_status(&gate.id, status).unwrap();
+    }
+
+    fn collect(store: &Store) -> StageReport {
+        collect_stage_report_from_store(store, REPO, "stage-2", &sha(START), &sha(END)).unwrap()
+    }
+
+    fn carried(report: &StageReport, prefix: &str) -> Vec<String> {
+        let items = report.carryover.iter().filter(|c| c.id.starts_with(prefix));
+        items.map(|c| c.description.clone()).collect()
+    }
+
+    #[test]
+    fn without_a_merged_job_gate_no_delivery_is_real() {
+        let (_dir, store) = open();
+        for id in ["t-escalated", "t-merged-run", "t-none"] {
+            seed(&store, id, "hub", REPO);
+        }
+        per_run_gate(&store, "t-merged-run", PrGateStatus::Merged);
+        let gate = job_gate(&store, "t-escalated", &sha(50));
+        store
+            .set_pr_gate_escalated_detail(&gate, "private detail")
+            .unwrap();
+        // A closed ticket is a claim, not a delivery.
+        sql(
+            &store,
+            "UPDATE tickets SET status='done' WHERE id='t-none'".into(),
+        );
+
+        let report = collect(&store);
+        assert!(report.tickets.real.is_empty());
+        assert_eq!(ids(&report.tickets.partial), ["t-merged-run"]);
+        assert_eq!(ids(&report.tickets.unverified), ["t-escalated", "t-none"]);
+        assert_eq!(
+            carried(&report, "gate:"),
+            ["The job_branch gate of ticket t-escalated is escalated"]
+        );
+        assert_eq!(report.stage.status, StageStatus::Blocked);
+        // Neither boundary is in the ledger, and the report says so.
+        assert_eq!(carried(&report, "stage:").len(), 2);
+        for gap in [
+            EvidenceGap::StageReviewMissing,
+            EvidenceGap::RetrospectiveMissing,
+            EvidenceGap::TestRequirementsNotDeclared,
+            EvidenceGap::CiRequirementsNotDeclared,
+        ] {
+            assert!(report.evidence_gaps.contains(&gap));
+        }
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("private detail") && !json.contains("secret task"));
+    }
+
+    #[test]
+    fn a_merged_job_gate_is_a_real_delivery_and_cost_stays_unknown() {
+        let (_dir, store) = open();
+        seed(&store, "t1", "hub", REPO);
+        seed(&store, "t-foreign", "hub-b", "/work/other");
+        merge_job(&store, "t1", &sha(END));
+        // Reserved, but its model never started.
+        sql(
+            &store,
+            "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w2','W','worker','/work/app','p','default','now');
+             INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,
+                 instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                 VALUES('r2','t1','hub','w2','r2','/work/app','codex','x','m','main','b',
+                 'pending','now','now');"
+                .into(),
+        );
+        let report = collect(&store);
+        assert_eq!(ids(&report.tickets.real), ["t1"]);
+        assert_eq!(
+            report.tickets.real[0].delivered_sha.as_deref(),
+            Some(sha(END).as_str())
+        );
+        assert!(report.tickets.unverified.is_empty());
+        assert_eq!(report.stage.branch_or_main, "main");
+        assert_eq!(report.usage.by_model.len(), 1);
+        let usage = &report.usage.by_model[0];
+        assert_eq!((usage.vendor.as_str(), usage.runs), ("claude", 1));
+        assert_eq!(usage.duration_ms.total, Some(90_000));
+        assert_eq!(usage.cost_usd_micros.total, None);
+        assert_eq!(usage.cost_usd_micros.known_subtotal, None);
+        assert_eq!(usage.cost_usd_micros.unknown_samples, 1);
+        // Only the start is unknown now.
+        assert_eq!(carried(&report, "stage:").len(), 1);
+    }
+
+    #[test]
+    fn a_running_turn_leaves_the_duration_unknown() {
+        let (_dir, store) = open();
+        seed(&store, "t1", "hub", REPO);
+        sql(
+            &store,
+            "UPDATE turns SET ended_at=NULL,end_reason=NULL,status='running';
+             UPDATE runs SET status='running';"
+                .into(),
+        );
+        let report = collect(&store);
+        let usage = &report.usage.by_model[0];
+        assert_eq!(usage.duration_ms.total, None);
+        assert_eq!(usage.unknown_outcomes, 1);
+        assert_eq!(report.stage.status, StageStatus::InProgress);
+    }
+
+    #[test]
+    fn work_delivered_before_the_stage_start_is_not_counted_again() {
+        let (_dir, store) = open();
+        seed(&store, "t-old", "hub", REPO);
+        merge_job(&store, "t-old", &sha(START));
+        // Ledger times have millisecond precision.
+        sql(
+            &store,
+            "UPDATE pr_gates SET approved_at='2026-01-01T00:00:00.000Z'".into(),
+        );
+        seed(&store, "t-new", "hub", REPO);
+        merge_job(&store, "t-new", &sha(END));
+        let report = collect(&store);
+        assert_eq!(ids(&report.tickets.real), ["t-new"]);
+        assert_eq!(report.usage.by_model[0].runs, 1);
+        assert!(carried(&report, "stage:").is_empty());
+    }
+
+    #[test]
+    fn retrospective_lessons_come_from_the_memory_ledger() {
+        let (_dir, store) = open();
+        let lesson = |key: &str, content: &str| StageRetroCandidate {
+            source_event_key: key.into(),
+            source_run_id: None,
+            author_session_id: "hub".into(),
+            scope: MemoryScope::Project,
+            kind: MemoryKind::Pitfall,
+            category: StageRetroCategory::Engineering,
+            protected: false,
+            topic_key: "gates".into(),
+            applies_when: None,
+            title: "Gates".into(),
+            content: content.into(),
+            tags: vec![],
+            evidence_refs: vec!["run:r1".into()],
+            review: None,
+        };
+        for (key, content) in [("e1", "Run the gate first"), ("e2", "Run the gate last")] {
+            store
+                .curate_stage_retrospective(REPO, lesson(key, content))
+                .unwrap();
+        }
+        let retrospective = collect(&store).retrospective.unwrap();
+        assert_eq!(retrospective.promoted, 0);
+        assert_eq!(retrospective.candidates + retrospective.conflicts, 2);
+        assert!(retrospective.conflicts >= 1);
+    }
+
+    #[test]
+    fn an_unknown_project_or_abbreviated_commit_is_refused() {
+        let (_dir, store) = open();
+        let collect = |repo, end: &str| {
+            collect_stage_report_from_store(&store, repo, "stage-2", &sha(START), end)
+        };
+        assert!(collect("/work/none", &sha(END)).is_err());
+        assert!(collect(REPO, "abc123").is_err());
+        assert!(collect(REPO, &sha(END)).unwrap().tickets.real.is_empty());
+    }
+}

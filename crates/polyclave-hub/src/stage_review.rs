@@ -502,6 +502,28 @@ impl StageMaterial {
             .filter(|e| e.kind == EvidenceKind::FullGate)
     }
 
+    /// Facts about the `scheduled` items, without anyone's opinion.
+    fn blind_packet(&self, scheduled: &BTreeSet<String>) -> BlindPacket {
+        BlindPacket {
+            stage_id: self.stage_id.clone(),
+            goals: self.goals.clone(),
+            start_sha: self.start_sha.clone(),
+            end_sha: self.end_sha.clone(),
+            tickets: self.tickets.clone(),
+            items: self
+                .checklist
+                .iter()
+                .filter(|i| scheduled.contains(&i.id))
+                .map(|item| BlindItem {
+                    item: item.clone(),
+                    evidence_class: self.item_class(&item.id),
+                    evidence: self.evidence_for(&item.id).cloned().collect(),
+                })
+                .collect(),
+            full_gate: self.full_gate().cloned().collect(),
+        }
+    }
+
     /// The strongest class with a passed, applicable record.
     fn item_class(&self, item_id: &str) -> EvidenceClass {
         [
@@ -785,6 +807,15 @@ pub struct MilestoneReview {
     pub findings: Vec<NewFinding>,
 }
 
+/// The part of a [`StageReviewPlan`] that is safe to show before the blind
+/// initial verdicts are saved.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BlindStageReviewPlan {
+    /// False when no item is left for a stage reviewer.
+    pub required: bool,
+    pub packet: BlindPacket,
+}
+
 /// Which items the stage seat must judge, and what the milestone settled.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StageReviewPlan {
@@ -800,7 +831,37 @@ impl StageReviewPlan {
         &self.scheduled
     }
 
-    /// Milestone verdicts taken over, each with its blind initial verdict.
+    /// Everything the stage reviewer may see before the blind initial verdicts
+    /// are saved. It carries no opinion, and not even a hint that one exists.
+    pub fn blind_initial_view(&self) -> BlindStageReviewPlan {
+        BlindStageReviewPlan {
+            required: self.needs_stage_reviewer(),
+            packet: self.material.blind_packet(&self.scheduled),
+        }
+    }
+
+    /// The covered milestone opinions, only once `session`, started from this
+    /// plan, has saved its blind initial verdicts.
+    pub fn reconciliation_opinions(&self, session: &StageReviewSession) -> Result<&[ItemReview]> {
+        let (own, reviewed) = (&self.material, &session.material);
+        if own.stage_id != reviewed.stage_id
+            || own.start_sha != reviewed.start_sha
+            || own.end_sha != reviewed.end_sha
+            || self.scheduled != session.scheduled
+        {
+            return Err(invalid("the review session belongs to another plan"));
+        }
+        match session.phase {
+            StageReviewPhase::BlindInitial => Err(StageReviewError::BlindInitialIncomplete {
+                missing: session.missing_initial(),
+            }),
+            StageReviewPhase::Reconciliation | StageReviewPhase::Finalized => Ok(&self.covered),
+            phase => Err(StageReviewError::WrongPhase(phase)),
+        }
+    }
+
+    /// Milestone verdicts taken over, each with its blind initial verdict. For
+    /// the host only: a reviewer gets them from [`Self::reconciliation_opinions`].
     pub fn covered_reviews(&self) -> &[ItemReview] {
         &self.covered
     }
@@ -1210,25 +1271,7 @@ impl StageReviewSession {
     /// other opinions, not even that they exist.
     pub fn blind_packet(&self) -> Result<BlindPacket> {
         self.expect_phase(StageReviewPhase::BlindInitial)?;
-        let m = &self.material;
-        Ok(BlindPacket {
-            stage_id: m.stage_id.clone(),
-            goals: m.goals.clone(),
-            start_sha: m.start_sha.clone(),
-            end_sha: m.end_sha.clone(),
-            tickets: m.tickets.clone(),
-            items: m
-                .checklist
-                .iter()
-                .filter(|i| self.scheduled.contains(&i.id))
-                .map(|item| BlindItem {
-                    item: item.clone(),
-                    evidence_class: m.item_class(&item.id),
-                    evidence: m.evidence_for(&item.id).cloned().collect(),
-                })
-                .collect(),
-            full_gate: m.full_gate().cloned().collect(),
-        })
+        Ok(self.material.blind_packet(&self.scheduled))
     }
 
     pub fn record_initial_verdict(

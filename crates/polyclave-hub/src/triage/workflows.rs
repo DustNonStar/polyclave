@@ -403,6 +403,58 @@ fn json_line(value: &impl Serialize) -> String {
     format!("- {json}\n")
 }
 
+/// When an idle Hub thread is archived. The host evaluates this when the next
+/// valid input or model-relevant event arrives; nothing runs while it is idle.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IdleArchivePolicy {
+    /// Zero turns idle archiving off.
+    pub idle_archive_threshold_secs: u64,
+}
+
+impl Default for IdleArchivePolicy {
+    fn default() -> Self {
+        Self {
+            idle_archive_threshold_secs: 6 * 3600,
+        }
+    }
+}
+
+/// The provider thread was idle long enough to be replaced. Continue in a new
+/// thread with [`rebuild_threadless_brief`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IdleArchive {
+    pub idle_secs: u64,
+    /// The notepad revision the new thread starts from.
+    pub notepad_revision: u64,
+}
+
+/// Idle time after which the experimental compaction may run.
+pub const IDLE_COMPACTION_SECS: u64 = 15 * 60;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionConfig {
+    /// Experimental. Off until Stage 3 data shows that it helps.
+    pub idle_compaction_15m_enabled: bool,
+}
+
+impl CompactionConfig {
+    /// Evaluated lazily, like [`HubNotepad::check_lazy_idle_archive`].
+    pub fn idle_compaction_due(&self, now_ms: u64, last_activity_ms: u64) -> bool {
+        self.idle_compaction_15m_enabled
+            && idle_secs(now_ms, last_activity_ms) >= IDLE_COMPACTION_SECS
+    }
+}
+
+/// Zero when the last activity is unknown (`0`) or the clock went backwards.
+fn idle_secs(now_ms: u64, last_activity_ms: u64) -> u64 {
+    match last_activity_ms {
+        0 => 0,
+        last => now_ms.saturating_sub(last) / 1000,
+    }
+}
+
 /// The working notes of one Hub session. They are never evidence of approval.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -505,6 +557,23 @@ impl HubNotepad {
 
     pub fn is_event_applied(&self, event_id: &str) -> bool {
         self.applied_event_ids.contains(event_id)
+    }
+
+    /// Call this before handling a valid input or model-relevant event.
+    /// `last_activity_ms` is the activity before that event. This only decides:
+    /// the notepad stays as it is, and raw messages are already persisted.
+    pub fn check_lazy_idle_archive(
+        &self,
+        now_ms: u64,
+        last_activity_ms: u64,
+        policy: &IdleArchivePolicy,
+    ) -> Option<IdleArchive> {
+        let idle_secs = idle_secs(now_ms, last_activity_ms);
+        let threshold = policy.idle_archive_threshold_secs;
+        (threshold > 0 && idle_secs >= threshold).then_some(IdleArchive {
+            idle_secs,
+            notepad_revision: self.revision,
+        })
     }
 
     /// Fit the entries into `max_bytes` of [`Self::content_bytes`], one entry at

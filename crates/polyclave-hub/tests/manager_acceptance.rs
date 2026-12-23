@@ -1,8 +1,13 @@
 //! D34 acceptance, M12 verification and M08 outbox rules through the public API.
 //! All environments, evidence and channels here are fixtures.
 
-use polyclave_hub::notify::{manager_acceptance::*, NotificationMetadata};
-use std::collections::BTreeSet;
+use polyclave_hub::notify::{
+    dispatch_pending_notifications, manager_acceptance::*, NotificationMetadata, NotifyFuture,
+    PrivateNotifier,
+};
+use polyclave_proto::{NotificationChannelDto, NotificationChannelKind};
+use polyclave_store::{stage3::NewNotificationChannel, Store};
+use std::{collections::BTreeSet, sync::Mutex};
 
 const SHA: &str = "1111111111111111111111111111111111111111";
 const NEW_SHA: &str = "2222222222222222222222222222222222222222";
@@ -461,6 +466,7 @@ fn pending(outbox: &NotificationOutbox) -> Vec<u64> {
 }
 
 #[test]
+#[allow(deprecated)]
 fn replaying_an_event_adds_nothing_even_after_restart_and_ack() {
     use NotificationPriority::{Normal, P0Immediate};
     let mut outbox = NotificationOutbox::default();
@@ -508,6 +514,7 @@ fn replaying_an_event_adds_nothing_even_after_restart_and_ack() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn restart_redelivers_all_unacknowledged_by_priority_and_no_acknowledged() {
     use NotificationPriority::{FaultPause, Normal, P0Immediate, StageEndpoint};
     let mut outbox = NotificationOutbox::default();
@@ -546,6 +553,7 @@ fn restart_redelivers_all_unacknowledged_by_priority_and_no_acknowledged() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn unknown_sequences_and_corrupt_storage_are_errors() {
     let mut outbox = NotificationOutbox::default();
     assert_eq!(
@@ -568,4 +576,140 @@ fn unknown_sequences_and_corrupt_storage_are_errors() {
         assert!(serde_json::from_value::<NotificationOutbox>(bad).is_err());
     }
     assert!(serde_json::from_value::<NotificationOutbox>(good).is_ok());
+}
+
+// F13: durable delivery through `notify`
+
+#[derive(Default)]
+struct Recorder {
+    seen: Mutex<Vec<NotificationMetadata>>,
+    failures_left: Mutex<u32>,
+}
+
+impl PrivateNotifier for Recorder {
+    fn notify<'a>(
+        &'a self,
+        _channel: &'a NotificationChannelDto,
+        meta: &'a NotificationMetadata,
+    ) -> NotifyFuture<'a> {
+        Box::pin(async move {
+            let mut failures = self.failures_left.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(polyclave_hub::Error::Transport);
+            }
+            self.seen.lock().unwrap().push(meta.clone());
+            Ok(())
+        })
+    }
+}
+
+/// A real ledger with ticket `t1` and one enabled channel.
+fn ledger() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("polyclave.sqlite")).unwrap();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('p','P','codex_cli','[]','now');
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','Hub','hub','/repo','p','default','now');
+                 INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,
+                     status,created_at,updated_at)
+                     VALUES('t1','hub','/repo','Private title','{}','explicit_user','active','now','now');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .upsert_notification_channel(NewNotificationChannel {
+            id: None,
+            kind: NotificationChannelKind::Ntfy,
+            label: "Local".into(),
+            endpoint: "http://127.0.0.1:9".into(),
+            topic: "ops".into(),
+            enabled: true,
+        })
+        .unwrap();
+    (dir, store)
+}
+
+#[tokio::test]
+async fn an_acceptance_alert_is_delivered_once_by_the_durable_dispatcher() {
+    let (_dir, store) = ledger();
+    let mut session = accepted_session();
+    let verification = session.complete(&decision(), SHA, 5_000).unwrap();
+    assert!(verification.satisfied);
+    let alert = DurableAlert::from_verification("t1", &verification).unwrap();
+    let first = alert.journal(&store).unwrap();
+    assert!(!first.duplicate);
+    let replay = alert.journal(&store).unwrap();
+    assert_eq!((replay.sequence, replay.duplicate), (first.sequence, true));
+
+    let notifier = Recorder::default();
+    for _ in 0..2 {
+        dispatch_pending_notifications(&store, &notifier)
+            .await
+            .unwrap();
+    }
+    let seen = notifier.seen.lock().unwrap().clone();
+    let expected = NotificationMetadata {
+        key: Some(first.sequence as i64),
+        ..alert.metadata().unwrap()
+    };
+    assert_eq!(seen, [expected]);
+    assert_eq!(seen[0].entity_id, "t1");
+    let sent = serde_json::to_string(&seen).unwrap();
+    assert!(!sent.contains("Private title") && !sent.contains(SHA));
+    // The alert says nothing about the state of the ticket itself.
+    let status: String = store
+        .read(|db| Ok(db.query_row("SELECT status FROM tickets WHERE id='t1'", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(status, "active");
+}
+
+#[tokio::test]
+async fn a_rejected_stage_alert_stays_queued_in_the_durable_ledger() {
+    let (_dir, store) = ledger();
+    let alert = DurableAlert::stage_endpoint("t1", "stage-2", SHA).unwrap();
+    let queued = alert.journal(&store).unwrap();
+    let notifier = Recorder {
+        failures_left: Mutex::new(1),
+        ..Default::default()
+    };
+    let (settled, delivered) = dispatch_pending_notifications(&store, &notifier)
+        .await
+        .unwrap();
+    assert_eq!(delivered, 0);
+    assert!(settled < queued.sequence as i64);
+    assert!(notifier.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+#[allow(deprecated)]
+fn alerts_need_a_key_and_a_known_ticket_and_acknowledged_entries_stay_behind() {
+    let normal = NotificationPriority::Normal;
+    assert_eq!(
+        DurableAlert::new("t1", " ", normal),
+        Err(OutboxError::MissingKey)
+    );
+    let (_dir, store) = ledger();
+    let stray = DurableAlert::new("t-none", "k", normal).unwrap();
+    assert!(matches!(
+        stray.journal(&store),
+        Err(polyclave_store::Error::NotFound)
+    ));
+
+    let mut outbox = NotificationOutbox::default();
+    for key in ["a", "b"] {
+        outbox.enqueue(key, normal, wakeup(key)).unwrap();
+    }
+    outbox.acknowledge(1, 5_000).unwrap();
+    let moved: Vec<_> = outbox
+        .entries()
+        .iter()
+        .filter_map(|e| DurableAlert::from_outbox_entry("t1", e))
+        .collect();
+    assert_eq!(moved, [DurableAlert::new("t1", "b", normal).unwrap()]);
 }
