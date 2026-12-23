@@ -122,41 +122,38 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | D35 CI evidence | 2026-12-21 | [CI evidence](docs/handoff/d35-ci-evidence-2026-12-21.md) |
 | D35 ticket-bound CI status | 2026-12-21 | [CI status](docs/handoff/d35-ci-status-2026-12-21.md) |
 | Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions, worktree reclaim, disk limit, CI split, Chrome updater. [Stage 0 report](docs/handoff/stage0-report-2026-12-22.md) | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
+| Stage 1: wake of the external lead | 2026-12-23 | [Stage 1](docs/handoff/stage1-2026-12-23.md) |
 
 ## Current state (2026-12-23 UTC)
 
-Stage 0 is finished and accepted. The user started stage 1 on 2026-12-22 (local date), first the trial that wakes the external lead. The [stage 1 work list](docs/superpowers/plans/2026-12-23-stage1-single-repo-delivery.md) is active, [NEXT.md](NEXT.md) holds the authorization and models. Claude is planner, development manager and merge reviewer (control epoch 3).
+**Paused.** Stage 1 is active, its jobs A, B and C are done. The user moves the external lead from Claude to AGY Neon and starts it with a message. Everything the new lead needs is in the [lead handover](docs/handoff/lead-handover-2026-12-23.md): take over, one job, merge checklist, next jobs, open points, comparison of the Workers. [NEXT.md](NEXT.md) holds the authorization and models.
 
 | Stage 1 budget | Started | Trial limit |
 |---|---:|---:|
-| Worker | 4 | 20 |
-| Review | 2 | 15 |
+| Worker | 6 | 20 |
+| Review | 7 | 15 |
 | Infrastructure faults | 0 | 4 |
-| All | 6 | 36 |
+| All | 13 | 36 |
 
-- Job A `s1-lead-wait`, ticket t102b63a1: merged, see below. Job B, the PerRun inventory, is done, see the work list. Job C `s1-local-landing` is next.
-- The running daemon is the stage 0 build 4ff36ab5, restarted on 2026-12-23 01:26 UTC. baff1233 and job A are in `main` only. A restart needs the approval of the user. The launchd job is temporary, a reboot ends it.
-- To check from 2026-12-23 01:29 UTC plus 24 hours: the sweep removes the build folder of ree9a4450 (1.1 GiB) and records the bytes.
-- Tickets t771ac49e and tedcc7a1f stay open although their work is merged, see the stage 0 archive.
-- Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
-- The state at the end of stage 0 with all budget and cleanup notes is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md).
+No Run is active, no job branch is open. The daemon and the installed command run build 2694c8e8. The state at the end of stage 0 is in the [stage 0 archive](docs/handoff/stage0-2026-12-22.md). Known UI gap, older than stage 0: lists in an open settings window do not redraw after an action.
 
 ## Recent jobs
 
-## Stage 1 job A · s1-lead-wait
+## Stage 1 job C · s1-local-landing
 
-- b69ac6dc feat(daemon): tell the external lead what needs it next
-- 7294aeda fix(daemon): do not bring confirmed Runs up again on a dispatch
-- f71ade9a feat(cli): add polyclaved wait
-- 92535afe fix(daemon): keep the lead wait working on odd project paths
-- 14d9456b test(cli): store the real project path in the wait test (by the lead)
+- 5a132af8 fix(delivery): record a local publication and its settlement in one step
+- 7792c849 fix(delivery): let a repeated approval finish an interrupted local merge
+- 2694c8e8 fix(delivery): tighten the local hand-over after review
+- 2a8b4301, c4e2176c docs: models on trial, simplicity in the review (by the lead)
 
-The host stores per project how far the external lead has confirmed the journal. `polyclaved wait` ends when a Run, a gate or a Ticket needs the lead. The end of a background command starts a new turn in an open Claude Code session, so the lead is woken without model use while it waits. The host starts and resumes no vendor client.
+An interrupted local delivery can now be finished. Status, published SHA, approval receipt and settlement journal are one write. A reviewed local gate reaches the human decision in one write, and a gate that an earlier version left in `approved` is handed over at startup. A local merge that stopped between its two branches is finished by a new approval of the same person for the same head. Startup itself merges and publishes nothing.
 
-Trial with a read-only prototype of the same rules in the desktop session of the lead: five waits, five wakes, each for the right Run, the first one about two seconds after the end of the Run. The new command itself is not in use yet, it needs a rebuild and restart of the daemon.
+### Merge verdict — Claude, 2026-12-23 UTC
 
-### Merge review verdict — Claude, 2026-12-23 UTC
+APPROVE. Ticket t5214012d, settled and closed. Worker C1 Claude Sonnet 5.6 medium r253a13bc, C2 Codex Astra 6.3 medium re8c25f70, rework Claude Opus 5.6 medium r631e0697. Independent review AGY Gemini Neon medium: rce932acc REQUEST CHANGES on C1 with three required findings (no status check in the hand-over, startup pickup without lock and fresh read, a lost refusal for a held gate), rd1896201 APPROVE WITH NITS on C2, r9739b656 APPROVE on the rework. Host gate on 2694c8e8: 1590 Rust tests and 47 browser checks, 0 failed. CI 51251396284 green in all eight jobs, longest 493 s, privacy scan 51251396276 green. No test from `main` changed.
 
-APPROVE WITH NITS. Worker Claude Sonnet 5.6 medium: r4086e748, r5bc8e344, rework r2cc1ae79. The lead found that every dispatch brought confirmed Runs of the Ticket up again. Independent review AGY Gemini Helium high: r729483c2 APPROVE WITH NITS on f71ade9a, then rc048b815 APPROVE on 14d9456b, no findings. The host gate and CI on f71ade9a failed three new tests, because their setup stored a temporary path that is a link on the host and a real path in the Worker sandbox. No product fault. Host gate on 14d9456b: format, Clippy, 1574 Rust tests, protocol, TypeScript, build and 47 browser checks, 0 failed. Exact head 14d9456b passed all eight jobs in [51228946055](https://github.com/DustNonStar/polyclave/actions/runs/51228946055) and [privacy 51228946075](https://github.com/DustNonStar/polyclave/actions/runs/51228946075). Merged by fast-forward.
+Known and accepted: a stop between the hand-over write and the Hub notice loses that notice, the gate itself waits visibly. A gate refused at startup stays in `approved` and is only logged.
 
-Open nits: a wait can end up to ten seconds after its time limit if the daemon hangs, a permanently wrong token ends as "not reachable" after two minutes, and the port lookup needs the local token file. A first answer lists at most 50 items plus the total.
+### Check of the merged stage 0 and stage 1 code
+
+Asked for by the user once, ticket t2d6c8be7, two read-only Runs of AGY Gemini Neon medium over b49cdb78..e34cc42b, all production files covered. r8219a43d: one real defect, a busy item hides a failed removal in the build sweep, planned as the next job, and the 1024 byte path limit of the cleanup. rb4383f93: no defect. No hidden or harmful code and no weakened test found.

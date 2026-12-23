@@ -1,6 +1,6 @@
 # How agents work on Polyclave
 
-**Current handoff, 2026-12-22.** Read [NEXT.md](NEXT.md) for the active authorization. The [v5 design](docs/superpowers/specs/v5/README.md) defines the product target. Runtime roles and future Fast Track permissions do not change the branch, review or merge rules for this repository. The [role notes](docs/lessons/README.md) summarize the checks relevant to your role. Use the [tradeoff guide](docs/superpowers/specs/v5/23-review-tradeoffs.md) to distinguish required fixes, optional improvements and evidence gaps.
+**Current handoff, 2026-12-23.** Read [NEXT.md](NEXT.md) for the active authorization and the [lead handover](docs/handoff/lead-handover-2026-12-23.md) for the lead. The [v5 design](docs/superpowers/specs/v5/README.md) defines the product target. Runtime roles and future Fast Track permissions do not change the branch, review or merge rules for this repository. The [role notes](docs/lessons/README.md) summarize the checks relevant to your role. Use the [tradeoff guide](docs/superpowers/specs/v5/23-review-tradeoffs.md) to distinguish required fixes, optional improvements and evidence gaps.
 
 Several agents build this project. The user relays messages between them by hand. These rules keep each message short and make the work safe to hand from one agent to another.
 
@@ -9,6 +9,7 @@ Several agents build this project. The user relays messages between them by hand
 - **User:** decides direction, relays messages between agents, and approves anything destructive.
 - **Lead (the Polyclave Hub session of this project):** plans the work, decides detail-level questions, writes the work lists, and gets the code written by dispatching Worker Runs on a job branch (see "The lead's branch flow" below). It works on this machine, in the project's local git; GitHub is optional (user, 2026-12-07: a project may never be pushed to GitHub). Its model is the user's choice. Its branch reports and progress go in `HANDOFF.md`; `REVIEWER.md` holds the merge reviewer's handover. The name "Dot" and the `dot/` branch prefix are retired (user, 2026-12-07).
 - **Merge reviewer (one user-designated session on the local machine, see `REVIEWER.md`):** reviews a lead branch when the lead posts `ready for merge review: lead/<job> @ <sha>` (automatic since 2026-12-07; no separate request from the user needed): code, CI or host checks, and a browser check of the page at 1440 and 375 px for UI items. Merges it into `main` if it passes and deletes the merged branches. Only the merge reviewer merges into `main`.
+- **Change of 2026-12-23 (user).** No model holds the merge reviewer role any more. The independent Reviewer Run judges the code. The designated external lead does the delivery steps of the merge reviewer below, only with the merge checklist of the [lead handover](docs/handoff/lead-handover-2026-12-23.md), until the host can merge by itself. All gates stay: review, host gate, exact-head CI, privacy scan. Workers, Reviewers and Managers never push or merge.
 - **Local implementer (DeepSeek, Gemini or any other agent, optional):** works in the local checkout when the user gives it a job. It saves the reviewer's messages into the repository, writes the code and tests, runs the hand checks, and pushes `main`. Implementers take turns: only one works in the checkout at a time.
 
 ## GitHub MCP and RunPod
@@ -22,7 +23,7 @@ GitHub MCP reads are allowed for the assigned work in `DustNonStar/polyclave`, i
 | Worker and independent Reviewer Run | Current project | Read-only by default. No push or merge. |
 | Manager | Assigned project only | Only actions explicitly delegated for that project. No merge. |
 | Hub / lead | Current project | Only authorized job operations under the lead branch flow. No main writes or merges. |
-| User-designated merge reviewer | Current project | Only authorized delivery operations under the existing gates. Only this role may merge to main. |
+| User-designated merge reviewer | Current project | Only authorized delivery operations under the existing gates. Only this role may merge to main. Held by the designated external lead since 2026-12-23. |
 
 Comments, approvals, CI reruns, ref changes and merges are writes. Tests and probes must use fixtures for writes. Keep the existing push channel, privacy scan, CI, pause and approval rules. A connector does not grant a role or authorize an action. Keep Run isolation intact. If the scoped tool is unavailable or the target cannot be verified, report the gap. Never import a personal MCP profile to enable access.
 

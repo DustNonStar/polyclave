@@ -1,5 +1,7 @@
 # Merge reviewer and planner · Claude · 2026-12-22
 
+**Since 2026-12-23 no model holds this role.** The [lead handover](docs/handoff/lead-handover-2026-12-23.md) replaces this file. The text below is history, its limits on secrets, vendor homes and RunPod still apply.
+
 ## Current handoff · stage 0 active
 
 The user resumed development on 2026-12-22 and made Claude planner, development manager and merge reviewer. Authorization and models are in [NEXT.md](NEXT.md), jobs and budget in the [stage 0 work list](docs/superpowers/plans/2026-12-22-stage0-trusted-baseline.md). Stop after the stage 0 report. The lines below were written at the Codex handoff on 2026-12-21. Where they describe a pause, a previous controller or an older model roster, NEXT.md wins.

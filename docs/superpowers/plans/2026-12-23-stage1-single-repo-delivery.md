@@ -2,7 +2,7 @@
 
 2026-12-23 UTC · stage 1 authorized by the user on 2026-12-22 (local date), starting with the wake trial. Design: [D37 §4.1](../specs/v5/37-host-autonomous-scheduling.md), [D50 §10](../specs/v5/50-durable-execution.md), [D17](../specs/v5/17-authorization.md), [D28 §7](../specs/v5/28-review-sampling.md), [roadmap](v5/58-roadmap.md). Stage 2 needs the user's confirmation.
 
-Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave, independent review, host gate, exact-head CI, privacy scan. Only the merge reviewer merges.
+Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave, independent review, host gate, exact-head CI, privacy scan. The external lead merges with the checklist of the [lead handover](../../handoff/lead-handover-2026-12-23.md).
 
 ## Order
 
@@ -11,7 +11,8 @@ Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave,
 | A `s1-lead-wait` | 2 | none |
 | B PerRun inventory, read-only, by the lead | 0 | none |
 | C `s1-local-landing` | 2 | A, B |
-| D onwards: explicit kind, shared step record for hosted delivery, then callers one by one | to be planned | C |
+| Small fix: the build sweep counts a failed removal, and the test that hangs in the sandbox | to be planned, first job of the new lead | C |
+| D onwards, now aimed at one goal first: the host merges GitHub job branches itself. Explicit kind, shared step record for hosted delivery, then callers one by one | to be planned | C |
 
 Jobs from D on get their own section later. They follow the stage 1 row of the roadmap: smallest durable steps for one delivery, the three authorization scopes, the project check list, old-test rerun, then JobBranch from review to cleanup, local before hosted. PerRun is deleted only when every condition of D50 §10 is proven.
 
