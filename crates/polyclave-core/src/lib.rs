@@ -1,6 +1,7 @@
 //! Host-owned Git state and run orchestration.
 pub mod classify;
 pub mod mirror;
+pub mod old_test_rerun;
 pub mod recovery;
 pub mod runner;
 pub mod runs;
