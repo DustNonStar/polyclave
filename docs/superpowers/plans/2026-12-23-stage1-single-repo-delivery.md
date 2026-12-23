@@ -15,7 +15,11 @@ Rules as in stage 0: small jobs that merge on their own, Runs through Polyclave,
 | D `s1-explicit-gate-kind` | 2 | C |
 | E `s1-hosted-job-delivery` | 2 | D |
 | F `s1-three-tier-scope` | 2 | E |
-| G onwards: project check list (D37), old-test rerun (D28 §7), and caller migration | to be planned | F |
+| G `s1-project-check-list` (parallel track 1) | 2 | F |
+| H `s1-old-test-rerun` (parallel track 2) | 1 | F |
+| I `s1-stage-branch-and-receipt` (parallel track 3) | 1 | F |
+| J `s1-ui-gate-kind` (parallel track 4) | 1 | F |
+| K onwards: wire H/I into `pr_gate`, remaining caller migration, D50 §10 drill | to be planned | G, H, I, J |
 
 Jobs from D on get their own section later. They follow the stage 1 row of the roadmap: smallest durable steps for one delivery, the three authorization scopes, the project check list, old-test rerun, then JobBranch from review to cleanup, local before hosted. PerRun is deleted only when every condition of D50 §10 is proven.
 
@@ -171,13 +175,78 @@ Implement the first version of D17's three-tier file scope (explicit `allowed_pa
 
 Out of scope: stage-level pre-approval of protected actions (later Stage 1/2 job), UI/page changes.
 
+## Job G · s1-project-check-list (parallel track 1)
+
+Implement D37's per-project check list (`verification_policy`) so non-Polyclave repositories register their own checks instead of falling back to hardcoded `ci_aligned_host_checks()`, while preserving current Polyclave repository behavior when no custom list is registered.
+
+**G1 `feat(store): persist per-project verification check lists and onboarding suggestions`**
+
+- Add a dedicated store module `crates/polyclave-store/src/project_checks.rs` (wired in `crates/polyclave-store/src/lib.rs` and schema migration in `crates/polyclave-store/src/schema.rs` or `stage2.rs`):
+  - Persist per-project check entries: `id`, `name`, `program`, `args: Vec<String>`, `cwd` (relative repo path, validated non-escaping), `is_test: bool`, `required_platforms: Vec<String>` (e.g. `macos`, `windows`, `linux`), `trigger_paths: Vec<String>`, `executor` (`host` | `ci`), `confirmed: bool`, `updated_at`.
+  - Provide CRUD/replace API (`get_project_checks`, `set_project_checks`) and a deterministic read-only suggestion helper (`suggest_project_checks(repo_root)`) that inspects `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod` and returns unconfirmed suggestions (never executes commands).
+  - Real-path unit tests in `crates/polyclave-store/tests/project_checks.rs`: schema upgrade, CRUD roundtrip, path-traversal rejection in `cwd`, suggestion detection without command execution.
+- Paths: `crates/polyclave-store/src/project_checks.rs`, `crates/polyclave-store/src/lib.rs`, `crates/polyclave-store/src/schema.rs`, `crates/polyclave-store/src/stage2.rs`, `crates/polyclave-store/tests/project_checks.rs`.
+
+**G2 `feat(gate): enforce registered project check lists in host checks and HTTP API`**
+
+- In `crates/polyclave-hub/src/pr_gate.rs` (and a new helper file under `crates/polyclave-hub/src/pr_gate/` if needed):
+  - Resolve host check commands from the project's confirmed `project_checks` when registered (filtering by `executor == host`, current platform, and `trigger_paths` against touched files), falling back to `ci_aligned_host_checks()` for legacy/unconfigured Polyclave repos.
+  - Enforce D37 guards: an explicitly configured empty list or missing required host checks blocks auto-merge and surfaces a clear gap; a candidate diff cannot weaken its own check list (check lists come from host store / target branch, never from unapproved candidate files).
+- In `bins/polyclaved/src/hub_api.rs` and `bins/polyclaved/src/hub_api/http.rs`: add `GET /api/projects/checks?repo_cwd=...`, `PUT /api/projects/checks` (behind local auth, `deny_unknown_fields`), and `GET /api/projects/checks/suggest?repo_cwd=...`.
+- Real-path tests in `crates/polyclave-hub/src/pr_gate/tests/project_checks.rs` and `bins/polyclaved/src/hub_api/tests/project_checks.rs` (wired with 1 line in `tests.rs`).
+- Paths: `crates/polyclave-hub/src/pr_gate.rs`, `crates/polyclave-hub/src/pr_gate/`, `bins/polyclaved/src/hub_api.rs`, `bins/polyclaved/src/hub_api/http.rs`, `bins/polyclaved/src/hub_api/tests.rs`, `bins/polyclaved/src/hub_api/tests/`.
+
+## Job H · s1-old-test-rerun (parallel track 2, disjoint in `polyclave-core`)
+
+Implement D28 §7's old-test rerun engine in `polyclave-core` (strictly disjoint from Jobs G, I, J; wired into `pr_gate` in Job K).
+
+**H1 `feat(core): add D28 old-test rerun detector and isolated baseline-test runner`**
+
+- Add `crates/polyclave-core/src/old_test_rerun.rs` (1-line `pub mod old_test_rerun;` in `crates/polyclave-core/src/lib.rs`):
+  - Given `base_sha..head_sha` in a git repo/mirror, classify modified existing test files into:
+    1. **Standalone test files** (`tests/**`, `*_tests.rs`, `*_test.rs`, `*.test.*`, `*.spec.*`, `*.mjs` under `tests/`) that were modified/deleted alongside product code changes -> eligible for mechanical baseline-file overlay rerun.
+    2. **Inline test modules inside product files** (e.g. `#[cfg(test)]` in `src/*.rs`) -> cannot be mechanically overlaid; explicitly reported as `manual_review_required` (never claimed covered).
+  - Provide an isolated worktree runner (`run_old_tests_against_candidate`) that checks out `head_sha` in a temp worktree, overlays the `base_sha` versions of the modified standalone test files, runs the configured test command (bounded timeout, no mutation of main repo), and returns a structured report (`overlaid_files`, `manual_review_files`, `passed`, `failed`, `compile_error`, `commit_rationale_excerpt`, `output_tail`).
+  - Real-path integration tests in `crates/polyclave-core/tests/old_test_rerun.rs` using a real scratch git repo + `cargo test` (or fast deterministic test runner fixture):
+    - Counterexample modeled on `2cd28937`: candidate weakens both product code and standalone test so candidate passes its own test, but overlaying baseline test fails and is caught!
+    - Inline `#[cfg(test)]` change in a product file is flagged `manual_review_required` and not reported as covered.
+    - Pure additive new test file or untouched existing tests produce an empty rerun set cleanly.
+- Paths: `crates/polyclave-core/src/lib.rs`, `crates/polyclave-core/src/old_test_rerun.rs`, `crates/polyclave-core/tests/old_test_rerun.rs`.
+
+## Job I · s1-stage-branch-and-receipt (parallel track 3, disjoint in `polyclave-proto` + `polyclave-hub/src/stage_delivery.rs`)
+
+Implement D08's stage-branch delivery verification and structured failure receipts (strictly disjoint from Jobs G, H, J; wired into `pr_gate` in Job K).
+
+**I1 `feat(delivery): add D08 stage-branch combination verifier and structured failure receipt`**
+
+- Add `crates/polyclave-proto/src/delivery_receipt.rs` (1-line `pub mod delivery_receipt;` in `crates/polyclave-proto/src/lib.rs`, Rust-only types without touching `generated/proto.ts` so UI stays disjoint from Job J):
+  - `FailureCategory` (`ScopeViolation`, `ProtectedAction`, `HostCheckFailed`, `OldTestRegression`, `ReviewBlocked`, `CiFailed`, `TargetMoved`, `MergeConflict`, `Interrupted`, `PolicyRefused`), `ProtectedActionTier` (`Ordinary`, `Expandable`, `Protected`), and `StructuredFailureReceipt` (`category`, `summary`, `affected_paths`, `expected_sha`, `observed_sha`, `recoverable`, `next_action`, `evidence_refs`, `recorded_at`).
+- Add `crates/polyclave-hub/src/stage_delivery.rs` (1-line `pub mod stage_delivery;` in `crates/polyclave-hub/src/lib.rs`):
+  - Support two delivery targets: `DeliveryTarget::PerTicketMain { main_branch }` and `DeliveryTarget::StageBranch { stage_branch, base_main }`.
+  - Implement isolated combination verification (`verify_stage_combination`) using a scratch worktree/bare mirror: integrate ticket candidate commits one-by-one onto `stage_branch` (detecting target movement and merge conflicts cleanly with `StructuredFailureReceipt`), verify the resulting combined tree SHA is reproducible and clean, and enforce that the full gate runs on the actual combined tree SHA before stage promotion to `main`.
+  - Real-path tests in `crates/polyclave-hub/tests/stage_delivery.rs` with real local scratch git repos: sequential integration of 2 tickets onto a stage branch, conflict detection returning `FailureCategory::MergeConflict` without mutating the stage branch, moved-base detection returning `FailureCategory::TargetMoved`, and per-ticket main target verification.
+- Paths: `crates/polyclave-proto/src/lib.rs`, `crates/polyclave-proto/src/delivery_receipt.rs`, `crates/polyclave-hub/src/lib.rs`, `crates/polyclave-hub/src/stage_delivery.rs`, `crates/polyclave-hub/tests/stage_delivery.rs`.
+
+## Job J · s1-ui-gate-kind (parallel track 4, pure UI in `apps/polyclave-app/ui/`)
+
+Expose explicit PR gate `kind` (`per_run` | `job_branch`) in the Polyclave UI (strictly disjoint from Rust tracks G, H, I) as the UI step of the PerRun -> JobBranch caller migration.
+
+**J1 `feat(ui): display PR gate kind badge and allow explicit kind selection on gate run`**
+
+- In `apps/polyclave-app/ui/src/` (`views/inspector.ts`, `views/chat.ts`, `views/evidence.ts`, `i18n.ts`, `styles/` as needed):
+  - Display the gate's `kind` clearly (`Job branch` / `Per run` with zh-CN translations) on PR gate cards and approval dialogs so users can always distinguish a per-run publication from a job-branch merge before approving.
+  - When triggering `api.runPrGate(id, body)` from the UI, allow selecting explicit `kind` (`per_run` or `job_branch`) when appropriate while keeping the default omitted/unchanged when the user does not override it.
+  - Keep zero external requests and zero overflow at 375x812 and 1440px.
+- Real-path browser test in `apps/polyclave-app/ui/tests/pr-gate-kind.mjs` (registered in the UI test runner if needed): verifies `job_branch` and `per_run` badges render cleanly at 1440px and 375px without overflow, and verifies explicit `kind` is sent in the `POST /api/pr-gates/{id}/run` request body.
+- Paths: `apps/polyclave-app/ui/src/`, `apps/polyclave-app/ui/tests/`.
+
 ## Budget, trial limits
 
 | Line | Limit |
 |---|---:|
-| Worker | 20 |
-| Review | 15 |
+| Worker | 40 |
+| Review | 25 |
 | Infrastructure faults | 4 |
-| All | 36 |
+| All | 69 |
 
-The lead raises a limit itself if needed and records the reason in HANDOFF.md.
+The lead raises a limit itself if needed and records the reason in HANDOFF.md. (Raised from 20/15/36 to 40/25/69 on 2026-12-23 UTC to cover parallel Jobs G–J and final integration Job K.)
