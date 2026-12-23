@@ -758,3 +758,62 @@ async fn hosted_job_delivery_leaves_the_local_only_path_unchanged() {
     assert_eq!(job.github.tip("main"), job.base);
     job.hub.close().await;
 }
+
+/// Job E review `r60eb0361`: a gate named only by `resume_gate_id` got the SCM
+/// client of the current global policy, not the one it was admitted with.
+#[tokio::test]
+async fn hosted_job_delivery_resume_gate_id_keeps_the_admitted_scm_policy() {
+    // Another Run of the job, then its Ticket: neither path names the gate.
+    for target in ["rb0000001", "t-b2"] {
+        let job = waiting(ScmPolicy::SingleAccount).await;
+        assert_ne!(job.gate().run_id, target);
+        // As after a failed host check: reviewed, but not published yet.
+        job.sql("UPDATE pr_gates SET status='awaiting_checks', pr_number=NULL");
+        job.hub
+            .store
+            .set_review_policy(
+                ReviewMode::DailyHeterogeneous,
+                vec![],
+                2,
+                ScmPolicy::LocalOnly,
+            )
+            .unwrap();
+
+        let response = daemon_router(&job.hub)
+            .oneshot(authed_post(
+                &format!("/api/pr-gates/{target}/run"),
+                json!({
+                    "kind": "job_branch",
+                    "job_branch": JOB,
+                    "resume_gate_id": job.gate,
+                    "hub_session_id": "hub",
+                }),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::OK, "{target}: {body}");
+        assert_eq!(body["id"], json!(job.gate), "{target}");
+        job.hub.wait_pr_gate(&job.gate).await;
+
+        // Published on GitHub again, and still a hosted gate.
+        let gate = job.gate();
+        assert_eq!(
+            gate.status,
+            PrGateStatus::AwaitingHumanApproval,
+            "{target}: {gate:?}"
+        );
+        assert_eq!(gate.scm_policy, Some(ScmPolicy::SingleAccount), "{target}");
+        assert_eq!(gate.pr_number, Some(PR as u32), "{target}: {gate:?}");
+        assert_eq!(job.hub.store.list_pr_gates().unwrap().len(), 1, "{target}");
+        job.assert_untouched(target);
+
+        let (status, body) = job.approve().await;
+        assert_eq!(status, StatusCode::OK, "{target}: {body}");
+        job.assert_delivered(false, target);
+        assert_eq!(job.github.mutations(), (1, 0), "{target}");
+        job.hub.close().await;
+    }
+}

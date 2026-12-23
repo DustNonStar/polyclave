@@ -5035,11 +5035,13 @@ impl Hub {
         } else {
             self.resolve_gate_reviewers(&run, mode, inputs.reviewers, &policy)?
         };
+        // A resumed gate keeps the SCM policy it was admitted with, also when
+        // the path names another Run or the Ticket.
+        let deps_policy = review_gate
+            .and_then(|g| g.scm_policy)
+            .unwrap_or(effective_policy);
         let deps = self
-            .pr_gate_deps(matches!(
-                effective_policy,
-                polyclave_proto::ScmPolicy::LocalOnly
-            ))
+            .pr_gate_deps(deps_policy == polyclave_proto::ScmPolicy::LocalOnly)
             .map_err(|err| match err {
                 Error::Credential => PrGatePrepError::ScmUnconfigured,
                 _ => PrGatePrepError::Internal,

@@ -123,6 +123,215 @@ pub fn validate_touched_paths(
     }
 }
 
+/// Rules that ordinary scope expansion can never unlock, in every project.
+/// A Ticket can still name such a file in its explicit `allowed_paths`.
+pub const DEFAULT_PROTECTED_PATHS: &[&str] = &[
+    // Credentials, secrets and environment files.
+    "**/.env",
+    "**/.env/**",
+    "**/.env.*",
+    "**/.env.*/**",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*credentials*",
+    "**/*credentials*/**",
+    "**/.npmrc",
+    "**/.pypirc",
+    // CI workflows: the directory name itself and everything below it.
+    ".github/workflows",
+    // Dependency manifests and locks, in every package of a workspace.
+    "**/Cargo.toml",
+    "**/Cargo.lock",
+    "**/package.json",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml",
+    "**/yarn.lock",
+    // Migrations: also a file or link that takes the directory's place.
+    "**/migrations",
+    "**/migrations/**",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeTier {
+    /// Covered by the explicit `allowed_paths`.
+    Allowed,
+    /// Not writable yet, but pre-authorized for expansion.
+    Expandable,
+    /// Needs its own authorization; expansion never unlocks it.
+    Protected,
+    /// Invalid, explicitly forbidden, or not covered by any rule.
+    OutOfScope,
+}
+
+/// The path rules of a Ticket. `DEFAULT_PROTECTED_PATHS` always applies in
+/// addition to `protected_paths`, so a policy cannot switch it off.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScopePolicy {
+    pub allowed_paths: Vec<String>,
+    pub expandable_paths: Vec<String>,
+    pub protected_paths: Vec<String>,
+    pub forbidden_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClassifiedPath {
+    pub path: String,
+    pub tier: ScopeTier,
+}
+
+/// The tier of every changed path. Only a non-empty, fully allowed change passes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ThreeTierCheckResult {
+    pub allowed: bool,
+    pub paths: Vec<ClassifiedPath>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ApprovedPath {
+    /// The requested file, for display and audit.
+    pub path: String,
+    /// What to append to `allowed_paths`. It matches this one file only. The
+    /// bare path would be a prefix rule: if it named a directory, it would also
+    /// unlock the protected files below it.
+    pub rule: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScopeExpansion {
+    pub approved: Vec<ApprovedPath>,
+    /// Requested, but already covered by `allowed_paths`.
+    pub already_allowed: Vec<String>,
+    pub refused: Vec<ClassifiedPath>,
+}
+
+impl ScopePolicy {
+    /// Classify one literal, repository-relative path. Explicit `allowed_paths`
+    /// win, exactly as in `validate_touched_paths`. After that, forbidden and
+    /// protected rules win over `expandable_paths`.
+    pub fn classify_path(&self, path: &str) -> ScopeTier {
+        let matches = |rules: &[String]| rules.iter().any(|rule| matches_touched_rule(path, rule));
+        let guarded = |rules: &[String]| rules.iter().any(|rule| matches_guard_rule(path, rule));
+        if !is_literal_path(path) {
+            ScopeTier::OutOfScope
+        } else if matches(&self.allowed_paths) {
+            ScopeTier::Allowed
+        } else if guarded(&self.forbidden_paths) {
+            ScopeTier::OutOfScope
+        } else if guarded(&self.protected_paths)
+            || DEFAULT_PROTECTED_PATHS
+                .iter()
+                .any(|rule| matches_guard_rule(path, rule))
+        {
+            ScopeTier::Protected
+        } else if matches(&self.expandable_paths) {
+            ScopeTier::Expandable
+        } else {
+            ScopeTier::OutOfScope
+        }
+    }
+
+    /// Decide which requested files may move from `expandable_paths` into
+    /// `allowed_paths`. Requests are literal file paths, never patterns.
+    pub fn evaluate_expansion(&self, requested: &[String]) -> ScopeExpansion {
+        let mut result = ScopeExpansion::default();
+        for path in requested {
+            let mut tier = self.classify_path(path);
+            if tier == ScopeTier::Allowed {
+                result.already_allowed.push(path.clone());
+                continue;
+            }
+            if tier == ScopeTier::Expandable {
+                if let Some(rule) = exact_file_rule(path) {
+                    result.approved.push(ApprovedPath {
+                        path: path.clone(),
+                        rule,
+                    });
+                    continue;
+                }
+                tier = ScopeTier::OutOfScope;
+            }
+            result.refused.push(ClassifiedPath {
+                path: path.clone(),
+                tier,
+            });
+        }
+        result
+    }
+
+    pub fn validate_paths(&self, changed_paths: &[String]) -> ThreeTierCheckResult {
+        let paths: Vec<_> = changed_paths
+            .iter()
+            .map(|path| ClassifiedPath {
+                path: path.clone(),
+                tier: self.classify_path(path),
+            })
+            .collect();
+        ThreeTierCheckResult {
+            allowed: !paths.is_empty() && paths.iter().all(|p| p.tier == ScopeTier::Allowed),
+            paths,
+        }
+    }
+}
+
+/// Classify every path that a commit range changes in the authoritative mirror.
+/// A rename yields both its old and its new path.
+pub fn check_three_tier_paths(
+    mirror: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    policy: &ScopePolicy,
+) -> Result<ThreeTierCheckResult, GitError> {
+    let changed = read_touched_paths(mirror, base_sha, head_sha)?;
+    Ok(policy.validate_paths(&changed))
+}
+
+// Guard rules also match case aliases, which name the same file on macOS and
+// Windows. The unfolded match stays: folding can narrow a class such as [!a-z].
+fn matches_guard_rule(path: &str, rule: &str) -> bool {
+    matches_touched_rule(path, rule) || matches_touched_rule(&fold_case(path), &fold_case(rule))
+}
+
+// Through upper case, so that one-way aliases such as U+017F (long s) fold too.
+fn fold_case(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+// Only a rule without wildcard syntax matches as a directory prefix. A class of
+// one character makes the rule match whole components, so this file alone.
+fn exact_file_rule(path: &str) -> Option<String> {
+    let is_wildcard = |c: char| matches!(c, '*' | '?' | '[');
+    if path.contains(is_wildcard) {
+        // Escape a literal name such as `[1].md`, or a pattern sent as a path.
+        return Some(
+            path.chars()
+                .map(|c| {
+                    if is_wildcard(c) {
+                        format!("[{c}]")
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect(),
+        );
+    }
+    // A leading ! or ^ would negate the class.
+    let (at, c) = path
+        .char_indices()
+        .rfind(|(_, c)| !matches!(c, '/' | '!' | '^'))?;
+    Some(format!(
+        "{}[{c}]{}",
+        &path[..at],
+        &path[at + c.len_utf8()..]
+    ))
+}
+
 // Git -z reports literal, repository-relative names. Keep the broker's portable
 // path boundary at review too; never turn a literal backslash into a directory.
 pub(crate) fn is_literal_path(path: &str) -> bool {
