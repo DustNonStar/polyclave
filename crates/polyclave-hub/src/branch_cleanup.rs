@@ -8,8 +8,9 @@
 //! - Never delete any ref not matching `refs/heads/polyclave/<runId>` (project),
 //!   `refs/heads/agent/<runId>/a<n>` (mirror), or `refs/bases/<runId>` (mirror)
 //!   for a Run ID known in the store. The one exception is the local
-//!   `refs/heads/lead/<job>` of a job that GitHub merged, while it still points
-//!   at the merged head.
+//!   `refs/heads/lead/<job>` of a job that GitHub merged, or whose journalled
+//!   local merge is verified on its base branch, while it still points at the
+//!   merged head.
 //! - Delete atomically via `git update-ref --no-deref -d <ref> <oldsha>` so a
 //!   concurrently moved ref is never deleted.
 //! - Failures are logged and recorded in the report and never fail a merge.
@@ -250,7 +251,7 @@ fn list_refs_with_tips(
     Ok(refs)
 }
 
-fn safe_delete_ref(
+fn check_deletable_ref(
     git: &Path,
     dir: &Path,
     ref_name: &str,
@@ -275,6 +276,17 @@ fn safe_delete_ref(
     if !fmt.status.success() {
         return Err(format!("invalid ref format: {ref_name}"));
     }
+    Ok(())
+}
+
+fn safe_delete_ref(
+    git: &Path,
+    dir: &Path,
+    ref_name: &str,
+    old_sha: &str,
+    checked_out: &HashSet<String>,
+) -> std::result::Result<(), String> {
+    check_deletable_ref(git, dir, ref_name, old_sha, checked_out)?;
     let del = run_git(
         git,
         dir,
@@ -544,15 +556,26 @@ impl Landing {
         )
     }
 
-    // In the project both refs can be compared in a single Git transaction.
     fn delete_project(&self, git: &Path, repo: &Path, name: &str, tip: &str) -> Result<(), String> {
-        use std::io::Write;
         if !is_valid_oid(tip)
             || exact_polyclave_run_id(name).is_none()
             || checked_out_branches(git, repo)?.contains(name)
         {
             return Err("project ref changed or in use".into());
         }
+        self.delete_verified(git, repo, name, tip)
+    }
+
+    // In the project both refs can be compared in a single Git transaction.
+    // Callers have checked that `name` is theirs to delete and not in use.
+    fn delete_verified(
+        &self,
+        git: &Path,
+        repo: &Path,
+        name: &str,
+        tip: &str,
+    ) -> Result<(), String> {
+        use std::io::Write;
         let mut child = clean_git(git, repo)
             .env("GIT_ALLOW_PROTOCOL", "file")
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -1103,12 +1126,21 @@ fn cleanup_after_merge_observation(
     // A moved target while we waited invalidates the previous delivery check.
     let lock = MirrorManager::reference_lock(&repo_cwd);
     let guard = lock.as_ref().ok().and_then(|lock| lock.lock().ok());
+    let mut local_job = false;
     let intact = match store.gate_settlement(&gate.id) {
         Ok(Some(row)) => match row.delivery {
-            polyclave_store::Delivery::LocalJob { job, target, .. } =>
-                [&job, &target].iter().all(|name| {
-                    matches!(MirrorManager::branch_tip_oid(&repo_cwd, name), Ok(Some(tip)) if tip == gate.head_sha)
-                }),
+            polyclave_store::Delivery::LocalJob { job, target, .. } => {
+                local_job = true;
+                let cleaning = row.next == polyclave_store::SettlementStep::Cleanup;
+                let tip = |name: &str| MirrorManager::branch_tip_oid(&repo_cwd, name);
+                matches!(tip(&target), Ok(Some(tip)) if tip == gate.head_sha)
+                    && match tip(&job) {
+                        Ok(Some(tip)) => tip == gate.head_sha,
+                        // An earlier pass deleted it and stopped before its receipt.
+                        Ok(None) => cleaning && job != target,
+                        Err(_) => false,
+                    }
+            }
             polyclave_store::Delivery::LocalResult { .. } => false,
             polyclave_store::Delivery::Hosted { .. } => true,
         },
@@ -1246,12 +1278,14 @@ fn cleanup_after_merge_observation(
                     );
                 }
             }
-            if target
+            // A merged status without a journal proves the Runs, not that this
+            // host may delete the job branch.
+            if let Some(target) = target
                 .as_ref()
-                .is_some_and(|t| matches!(t.proof, LandingProof::HostedPr(_)))
+                .filter(|t| local_job || matches!(t.proof, LandingProof::HostedPr(_)))
             {
                 let hold = primary_run.merger_verification_pending;
-                delete_merged_job_branch(&ctx, gate, hold, &mut report);
+                delete_merged_job_branch(&ctx, gate, target, hold, &mut report);
             }
         }
     }
@@ -1261,11 +1295,13 @@ fn cleanup_after_merge_observation(
     report
 }
 
-/// Deletes the local `lead/<job>` of a hosted merge while it still points at the
-/// merged head. The branch on GitHub is never touched.
+/// Deletes the local `lead/<job>` of a hosted or verified local merge while it
+/// still points at the merged head. After a local merge the same transaction
+/// verifies the base branch. A branch on GitHub is never touched.
 fn delete_merged_job_branch(
     ctx: &CleanupContext<'_>,
     gate: &PrGateDto,
+    target: &Landing,
     hold: bool,
     report: &mut BranchCleanupReport,
 ) {
@@ -1297,23 +1333,27 @@ fn delete_merged_job_branch(
     } else if ctx.project_checked_out.contains(&ref_name) {
         "checked out in a worktree"
     } else {
-        match safe_delete_ref(
+        let deleted = check_deletable_ref(
             ctx.git,
             ctx.repo_cwd,
             &ref_name,
             &tip,
             ctx.project_checked_out,
-        ) {
+        )
+        .and_then(|()| target.delete_verified(ctx.git, ctx.repo_cwd, &ref_name, &tip));
+        match deleted {
             Ok(()) => {
                 report.deleted.push(DeletedRefEntry {
                     repo_kind: "project".to_owned(),
                     run_id: None,
                     ref_name,
                     old_sha: tip,
-                    reason: format!(
-                        "merged on GitHub (PR #{})",
-                        gate.pr_number.unwrap_or_default()
-                    ),
+                    reason: match &target.proof {
+                        LandingProof::HostedPr(pr) => format!("merged on GitHub (PR #{pr})"),
+                        LandingProof::Branch(base) => {
+                            format!("merged into {base} at {}", target.sha)
+                        }
+                    },
                 });
                 return;
             }

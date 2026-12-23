@@ -34,25 +34,33 @@ pub(crate) fn checkpoint_hosted(
         })
 }
 
-fn check_local(git: &MirrorManager, gate: &PrGateDto, delivery: &Delivery) -> Result<()> {
-    match delivery {
+fn check_local(git: &MirrorManager, gate: &PrGateDto, progress: &GateSettlement) -> Result<()> {
+    match &progress.delivery {
         Delivery::LocalJob {
             repo,
             target,
             job,
             old_job,
-        } => git
-            .verify_local_job_delivery(
-                Path::new(repo),
-                LocalMerge {
-                    base_branch: target,
-                    job_branch: job,
-                    expected_base_sha: &gate.base_sha,
-                    head_sha: &gate.head_sha,
-                },
-                old_job,
-            )
-            .map_err(|_| Error::Policy),
+        } => {
+            let range = LocalMerge {
+                base_branch: target,
+                job_branch: job,
+                expected_base_sha: &gate.base_sha,
+                head_sha: &gate.head_sha,
+            };
+            // Cleanup deletes the job branch before its receipt is stored, so a
+            // stop in between leaves none. Only the recorded merge at that step
+            // explains the absence; anywhere else it is missing evidence.
+            let cleaning = progress.next == SettlementStep::Cleanup
+                && gate.status == PrGateStatus::Merged
+                && gate.merged_sha.as_ref() == Some(&gate.head_sha);
+            if cleaning {
+                git.verify_local_job_delivery_after_cleanup(Path::new(repo), range, old_job)
+            } else {
+                git.verify_local_job_delivery(Path::new(repo), range, old_job)
+            }
+            .map_err(|_| Error::Policy)
+        }
         Delivery::LocalResult { repo } => {
             let branch = format!("polyclave/{}", gate.run_id);
             let current = MirrorManager::branch_tip_oid(Path::new(repo), &branch)
@@ -82,8 +90,8 @@ pub async fn reconcile_local(
     }
     let observed = gate.clone();
     let mgr = git.clone();
-    let delivery = progress.delivery.clone();
-    tokio::task::spawn_blocking(move || check_local(&mgr, &observed, &delivery))
+    let journal = progress.clone();
+    tokio::task::spawn_blocking(move || check_local(&mgr, &observed, &journal))
         .await
         .map_err(|_| Error::Store)??;
     let merged = match (&progress.delivery, gate.status) {
@@ -189,11 +197,11 @@ pub(crate) async fn settle(
                 if !cleanup_recorded(store, gate)? {
                     let db = store.clone();
                     let observed = gate.clone();
-                    let delivery = progress.delivery.clone();
+                    let journal = progress.clone();
                     let mgr = git.clone();
                     let saved = tokio::task::spawn_blocking(move || {
                         if let Some(mgr) = mgr {
-                            check_local(&mgr, &observed, &delivery)?;
+                            check_local(&mgr, &observed, &journal)?;
                         }
                         branch_cleanup::cleanup_after_confirmed_merge(&db, &observed);
                         cleanup_recorded(&db, &observed)

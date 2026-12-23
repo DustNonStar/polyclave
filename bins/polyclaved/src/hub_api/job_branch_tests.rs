@@ -2340,6 +2340,137 @@ async fn settlement_resumes_only_unfinished_steps_after_merge() {
     hub.close().await;
 }
 
+/// The commit of a local branch, or nothing when it does not exist.
+fn local_branch(repo: &FsPath, name: &str) -> String {
+    let name = format!("refs/heads/{name}");
+    git_cmd(repo, &["for-each-ref", "--format=%(objectname)", &name])
+}
+
+#[tokio::test]
+async fn local_cleanup_resumes_after_it_deleted_the_job_branch() {
+    use super::local_landing::{approve, restart};
+
+    let job = "lead/restart";
+    // A stop after the deletion: before the receipt, or before the journal.
+    for (stop, answer, receipts) in [
+        (
+            "CREATE TRIGGER gap BEFORE INSERT ON merge_branch_cleanups
+             BEGIN SELECT RAISE(ABORT, 'receipt'); END;",
+            StatusCode::OK,
+            0,
+        ),
+        (
+            "CREATE TRIGGER gap BEFORE UPDATE OF settlement_json ON pr_gates
+             WHEN json_extract(NEW.settlement_json,'$.next')='Complete'
+             BEGIN SELECT RAISE(ABORT, 'journal'); END;",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            1,
+        ),
+    ] {
+        let (dir, hub, _rx) = test_hub().await;
+        let (repo, id, head) = settlement_fixture(dir.path(), &hub).await;
+        let base = git_cmd(&repo, &["rev-parse", "main"]);
+        git_cmd(&repo, &["checkout", "--detach"]);
+        settlement_sql(&hub, stop);
+        assert_eq!(approve(&hub, &id, &head).await, answer, "{stop}");
+        assert_eq!(local_branch(&repo, job), "", "{stop}");
+        assert_eq!(local_branch(&repo, "main"), head);
+        let stopped = hub.store.gate_settlement(&id).unwrap().unwrap();
+        assert_eq!(stopped.next, polyclave_store::SettlementStep::Cleanup);
+        let pending = ("done".to_owned(), 1, 1, receipts);
+        assert_eq!(settlement_counts(&hub), pending, "{stop}");
+
+        // From here on only the refs can hold the settlement back.
+        settlement_sql(&hub, "DROP TRIGGER gap");
+        let hub = restart(dir.path(), hub).await;
+        for (main, other) in [(&base, None), (&head, Some(&base)), (&base, Some(&head))] {
+            git_cmd(&repo, &["branch", "-f", "main", main]);
+            if let Some(other) = other {
+                git_cmd(&repo, &["branch", job, other]);
+            }
+            hub.recover_job_branch_gates().await;
+            assert_eq!(approve(&hub, &id, &head).await, StatusCode::CONFLICT);
+            assert_eq!(
+                hub.store.gate_settlement(&id).unwrap().unwrap(),
+                stopped,
+                "{stop}"
+            );
+            assert_eq!(settlement_counts(&hub), pending, "{stop}");
+            assert_eq!(&local_branch(&repo, "main"), main);
+            assert_eq!(
+                local_branch(&repo, job),
+                other.cloned().unwrap_or_default(),
+                "{stop}"
+            );
+            if other.is_some() {
+                git_cmd(&repo, &["branch", "-D", job]);
+            }
+        }
+
+        git_cmd(&repo, &["branch", "-f", "main", &head]);
+        let before = git_cmd(&repo, &["reflog", "show", "main"]);
+        for _ in 0..2 {
+            hub.recover_job_branch_gates().await;
+            assert_eq!(
+                hub.store.gate_settlement(&id).unwrap().unwrap().next,
+                polyclave_store::SettlementStep::Complete,
+                "{stop}"
+            );
+            assert_eq!(settlement_counts(&hub), ("done".to_owned(), 1, 1, 1));
+        }
+        assert_eq!(approve(&hub, &id, &head).await, StatusCode::OK);
+        assert_eq!(local_branch(&repo, job), "");
+        assert_eq!(git_cmd(&repo, &["reflog", "show", "main"]), before);
+        hub.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_job_branch_missing_before_cleanup_still_holds_the_settlement() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, id, head) = settlement_fixture(dir.path(), &hub).await;
+    settlement_sql(
+        &hub,
+        "CREATE TRIGGER gap BEFORE UPDATE OF status ON tickets
+        WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT, 'ticket'); END;",
+    );
+    assert!(hub
+        .approve_pr_gate(&id, &head, Some("hub".into()))
+        .await
+        .is_err());
+    settlement_sql(&hub, "DROP TRIGGER gap");
+    // The host has not reached the step that deletes it.
+    git_cmd(&repo, &["branch", "-D", "lead/restart"]);
+    hub.recover_job_branch_gates().await;
+    assert_eq!(settlement_counts(&hub), ("active".to_owned(), 0, 0, 0));
+    git_cmd(&repo, &["branch", "lead/restart", &head]);
+    hub.recover_job_branch_gates().await;
+    assert_eq!(settlement_counts(&hub), ("done".to_owned(), 1, 1, 1));
+    assert_eq!(local_branch(&repo, "lead/restart"), "");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn local_cleanup_keeps_a_checked_out_job_branch() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, id, head) = settlement_fixture(dir.path(), &hub).await;
+    git_cmd(&repo, &["checkout", "lead/restart"]);
+    hub.approve_pr_gate(&id, &head, Some("hub".into()))
+        .await
+        .unwrap();
+    assert_eq!(local_branch(&repo, "lead/restart"), head);
+    assert_eq!(local_branch(&repo, "main"), head);
+    assert_eq!(settlement_counts(&hub), ("done".to_owned(), 1, 1, 1));
+    let report = hub.store.merge_branch_cleanup_report(&id).unwrap().unwrap();
+    assert!(
+        report["kept"].as_array().unwrap().iter().any(|k| {
+            k["ref_name"] == "refs/heads/lead/restart" && k["reason"] == "checked out in a worktree"
+        }),
+        "{report}"
+    );
+    hub.close().await;
+}
+
 #[tokio::test]
 async fn ticket_close_accepts_local_job_branch_fast_forward_after_rework_via_http_and_tool() {
     let (_dir, hub, _rx) = test_hub().await;
@@ -7949,7 +8080,7 @@ async fn interrupted_local_merge_requires_fresh_matching_approval() {
 
     git_cmd(&repo, &["branch", "-f", "main", &base]);
     assert_eq!(approve(&hub, &id, &head).await, StatusCode::OK);
-    assert_eq!(tip(job), head);
+    assert_eq!(local_branch(&repo, job), "");
     assert_eq!(tip("main"), head);
     hub.recover_job_branch_gates().await;
     assert_eq!(settlement_counts(&hub), ("done".into(), 1, 1, 1));

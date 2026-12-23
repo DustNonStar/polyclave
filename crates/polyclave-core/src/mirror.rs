@@ -1234,6 +1234,29 @@ impl MirrorManager {
         range: LocalMerge<'_>,
         old_job: &str,
     ) -> Result<()> {
+        self.verify_local_job_refs(repo, range, old_job, false)
+    }
+
+    /// Like [`Self::verify_local_job_delivery`], for a merge that is already
+    /// recorded and whose cleanup may have deleted the job branch. An absent
+    /// job branch is accepted only with the base branch at the approved commit;
+    /// a job branch that still exists must be at that commit as well.
+    pub fn verify_local_job_delivery_after_cleanup(
+        &self,
+        repo: &Path,
+        range: LocalMerge<'_>,
+        old_job: &str,
+    ) -> Result<()> {
+        self.verify_local_job_refs(repo, range, old_job, true)
+    }
+
+    fn verify_local_job_refs(
+        &self,
+        repo: &Path,
+        range: LocalMerge<'_>,
+        old_job: &str,
+        job_may_be_absent: bool,
+    ) -> Result<()> {
         self.with_repo(repo, |repo| {
             for old in [range.expected_base_sha, old_job] {
                 validate_oid(old)?;
@@ -1249,10 +1272,14 @@ impl MirrorManager {
             for branch in [range.job_branch, range.base_branch] {
                 let name = format!("refs/heads/{branch}");
                 let checkout = self.checked_out_worktree_for_branch(repo, &name)?;
+                let deleted = job_may_be_absent
+                    && branch == range.job_branch
+                    && branch != range.base_branch
+                    && self.ref_tip(repo, &name)?.is_none();
                 self.check_ref_state(
                     repo,
                     &name,
-                    Some(range.head_sha),
+                    (!deleted).then_some(range.head_sha),
                     checkout.as_deref(),
                     JOB_FF_MESSAGES,
                 )?;
@@ -1933,6 +1960,43 @@ exec git "$@"
                 .unwrap(),
             head
         );
+    }
+
+    #[test]
+    fn delivery_without_a_job_branch_is_proven_only_after_cleanup_and_by_the_base() {
+        use super::LocalMerge;
+        let (_tmp, mgr, repo, bare, base, head) = drift_fixture();
+        mgr.merge_local_job_branch(&repo, &bare, "main", "lead/job", &base, &head)
+            .unwrap();
+        let git = |args: &[&str]| {
+            mgr.require(&repo, args.iter().copied(), "fixture").unwrap();
+        };
+        // Strict, and after cleanup.
+        let verified = || {
+            let range = || LocalMerge {
+                base_branch: "main",
+                job_branch: "lead/job",
+                expected_base_sha: &base,
+                head_sha: &head,
+            };
+            (
+                mgr.verify_local_job_delivery(&repo, range(), &base).is_ok(),
+                mgr.verify_local_job_delivery_after_cleanup(&repo, range(), &base)
+                    .is_ok(),
+            )
+        };
+        assert_eq!(verified(), (true, true));
+        git(&["checkout", "--detach"]);
+        git(&["branch", "-D", "lead/job"]);
+        assert_eq!(verified(), (false, true));
+        git(&["branch", "-f", "main", &base]);
+        assert_eq!(verified(), (false, false), "base moved away");
+        git(&["branch", "-f", "main", &head]);
+        git(&["branch", "lead/job", &base]);
+        assert_eq!(verified(), (false, false), "job at another commit");
+        git(&["branch", "-D", "lead/job"]);
+        git(&["symbolic-ref", "refs/heads/lead/job", "refs/heads/gone"]);
+        assert_eq!(verified(), (false, false), "dangling alias is not absence");
     }
 
     #[test]
