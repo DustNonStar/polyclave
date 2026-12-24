@@ -21,6 +21,76 @@ use std::{
 const CODEX_PLUGIN_DISABLE_CONFIG: [&str; 2] =
     ["features.plugins=false", "features.remote_plugin=false"];
 
+/// Variables that name a CA bundle file, in the order Codex should prefer them.
+/// Codex itself reads `CODEX_CA_CERTIFICATE`, then `SSL_CERT_FILE`
+/// (<https://developers.openai.com/codex/environment-variables>). The others are
+/// common host settings.
+const CA_FILE_VARS: [&str; 5] = [
+    "CODEX_CA_CERTIFICATE",
+    "CODEX_CA_CERTIFICATES",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+];
+
+/// Public CA bundles, used when the host selects none. All hold public
+/// certificates only and are readable under the Reviewer's Seatbelt profile.
+const PUBLIC_CA_BUNDLES: [&str; 4] = [
+    "/etc/ssl/cert.pem",
+    "/opt/homebrew/etc/openssl@3/cert.pem",
+    "/usr/local/etc/openssl@3/cert.pem",
+    "/etc/ssl/certs/ca-certificates.crt",
+];
+
+/// An absolute path to a non-empty regular file (links followed) that opens.
+/// The type is checked before opening, so a FIFO cannot block the launch.
+fn readable_ca_file(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        && std::fs::File::open(path).is_ok()
+}
+
+/// CA variables for a Codex Reviewer. Its Seatbelt profile denies the keychains
+/// that native trust loading reads, so Codex needs a bundle file instead.
+///
+/// Usable host settings are forwarded unchanged; unusable ones are dropped. When
+/// none of them is a file variable Codex reads, `SSL_CERT_FILE` repeats the
+/// host's other bundle file, or names a public bundle if the host chose nothing.
+fn reviewer_ca_env(
+    getenv: impl Fn(&str) -> Option<OsString>,
+    public_bundles: &[&Path],
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = CA_FILE_VARS
+        .iter()
+        .filter_map(|key| Some((OsString::from(key), getenv(key)?)))
+        .filter(|(_, value)| readable_ca_file(Path::new(value)))
+        .collect();
+    let codex_reads_one = env
+        .iter()
+        .any(|(key, _)| key == "CODEX_CA_CERTIFICATE" || key == "SSL_CERT_FILE");
+    let host_file = env.first().map(|(_, value)| value.clone());
+    let host_dir = getenv("SSL_CERT_DIR").filter(|dir| {
+        let dir = Path::new(dir);
+        dir.is_absolute() && dir.read_dir().is_ok()
+    });
+    if !codex_reads_one {
+        let selected = host_file.or_else(|| {
+            if host_dir.is_some() {
+                return None;
+            }
+            public_bundles
+                .iter()
+                .find(|path| readable_ca_file(path))
+                .map(|path| path.as_os_str().to_owned())
+        });
+        env.extend(selected.map(|path| ("SSL_CERT_FILE".into(), path)));
+    }
+    env.extend(host_dir.map(|dir| ("SSL_CERT_DIR".into(), dir)));
+    env
+}
+
 pub fn codex_args(
     roots: &[PathBuf],
     url: &str,
@@ -214,6 +284,10 @@ pub fn codex_reviewer_from(
     let mut env = base_environment();
     apply_temp_dir_env(&scratch, &mut env, &[])?;
     apply_reviewer_build_env(&scratch, &mut env)?;
+    env.extend(reviewer_ca_env(
+        |key| std::env::var_os(key),
+        &PUBLIC_CA_BUNDLES.map(Path::new),
+    ));
     let isolated_home = prepare_isolated_home_from(ctx.state_dir, Vendor::Codex, user_codex_home)?;
     env.push(("CODEX_HOME".into(), isolated_home.into_os_string()));
     env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
@@ -423,6 +497,120 @@ mod tier_tests {
                         "{label}: missing {pair:?}"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ca_tests {
+    use super::*;
+
+    fn select(host: &[(&str, &Path)], public: &[&Path]) -> Vec<(String, PathBuf)> {
+        reviewer_ca_env(
+            |key| {
+                host.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, path)| path.as_os_str().to_owned())
+            },
+            public,
+        )
+        .into_iter()
+        .map(|(key, value)| (key.into_string().unwrap(), value.into()))
+        .collect()
+    }
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("public.pem");
+        let custom = dir.path().join("custom.pem");
+        std::fs::write(&public, "synthetic public bundle").unwrap();
+        std::fs::write(&custom, "synthetic custom bundle").unwrap();
+        (dir, public, custom)
+    }
+
+    #[test]
+    fn without_a_host_override_the_first_readable_public_bundle_is_selected() {
+        let (dir, public, custom) = fixture();
+        let missing = dir.path().join("missing.pem");
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(
+            select(&[], &[&missing, dir.path(), &empty, &public, &custom]),
+            [("SSL_CERT_FILE".to_owned(), public)]
+        );
+        assert!(select(&[], &[&missing, dir.path()]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_bundles_are_accepted_and_unreadable_ones_skipped() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (dir, public, custom) = fixture();
+        let link = dir.path().join("link.pem");
+        let dangling = dir.path().join("dangling.pem");
+        symlink(&public, &link).unwrap();
+        symlink(dir.path().join("gone"), &dangling).unwrap();
+        std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can open any mode, so only a real refusal is meaningful.
+        if std::fs::File::open(&custom).is_err() {
+            assert_eq!(
+                select(&[("SSL_CERT_FILE", &custom)], &[&custom, &dangling, &link]),
+                [("SSL_CERT_FILE".to_owned(), link)]
+            );
+        }
+    }
+
+    #[test]
+    fn overrides_codex_reads_are_forwarded_without_a_second_choice() {
+        let (_dir, public, custom) = fixture();
+        for key in ["CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"] {
+            assert_eq!(
+                select(&[(key, &custom)], &[&public]),
+                [(key.to_owned(), custom.clone())]
+            );
+        }
+    }
+
+    #[test]
+    fn other_host_bundles_are_forwarded_and_named_for_codex() {
+        let (_dir, public, custom) = fixture();
+        for key in [
+            "CODEX_CA_CERTIFICATES",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+        ] {
+            assert_eq!(
+                select(&[(key, &custom)], &[&public]),
+                [
+                    (key.to_owned(), custom.clone()),
+                    ("SSL_CERT_FILE".to_owned(), custom.clone())
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_certificate_directory_is_preserved() {
+        let (dir, public, _) = fixture();
+        assert_eq!(
+            select(&[("SSL_CERT_DIR", dir.path())], &[&public]),
+            [("SSL_CERT_DIR".to_owned(), dir.path().to_owned())]
+        );
+    }
+
+    #[test]
+    fn unusable_overrides_fall_back_to_a_public_bundle() {
+        let (dir, public, _) = fixture();
+        let missing = dir.path().join("missing");
+        for key in CA_FILE_VARS.into_iter().chain(["SSL_CERT_DIR"]) {
+            for bad in [missing.as_path(), Path::new(""), Path::new("relative.pem")] {
+                assert_eq!(
+                    select(&[(key, bad)], &[&public]),
+                    [("SSL_CERT_FILE".to_owned(), public.clone())],
+                    "{key}={}",
+                    bad.display()
+                );
             }
         }
     }

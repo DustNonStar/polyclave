@@ -749,9 +749,13 @@ impl MacosSeatbeltIsolation {
         } else {
             ""
         };
+        // The AF_SYSTEM control socket (protocol 2) is what macOS platform
+        // network services use; Codex's own network sandbox policy allows
+        // exactly this one. It opens no route to a host or port.
         let network_bind_and_inbound = if spec.allow_network {
             "(allow network-bind (local ip \"localhost:*\"))\n\
-             (allow network-inbound (local ip \"localhost:*\"))\n"
+             (allow network-inbound (local ip \"localhost:*\"))\n\
+             (allow system-socket (socket-domain AF_SYSTEM) (socket-protocol 2))\n"
         } else {
             ""
         };

@@ -4602,6 +4602,7 @@ fn worker_seatbelt_profile_text_remains_unchanged_after_shared_builder() {
          (deny file-read* (subpath \"/Library/Keychains\") (subpath \"/System/Library/Keychains\") (subpath \"{home}/.codex\") (subpath \"{home}/.gemini\") (subpath \"{home}/.dsh\") (subpath \"{home}/Library/Keychains\") (subpath \"{home}/.minimax\") (subpath \"{home}/.ssh\") (subpath \"{home}/.config/gh\") (subpath \"{home}/.aws\") (subpath \"{home}/.gnupg\") (subpath \"{home}/.kube\") (subpath \"{home}/.config/gcloud\") (subpath \"{home}/.config/op\") (subpath \"{home}/Library/Group Containers\") (subpath \"{home}/.zsh_sessions\") (subpath \"{home}/Library/Safari\") (subpath \"{home}/Library/Application Support/Google/Chrome\") (subpath \"{home}/Library/Application Support/Chromium\") (subpath \"{home}/Library/Application Support/Microsoft Edge\") (subpath \"{home}/Library/Application Support/BraveSoftware/Brave-Browser\") (subpath \"{home}/Library/Application Support/Arc\") (subpath \"{home}/Library/Application Support/Firefox\") (subpath \"{home}/Library/Cookies\") (subpath \"{home}/Library/Mail\") (subpath \"{home}/Library/Messages\") (literal \"{home}/.claude.json\") (literal \"{home}/.netrc\") (literal \"{home}/.docker/config.json\") (literal \"{home}/.config/git/credentials\") (literal \"{home}/.pypirc\") (literal \"{home}/.git-credentials\") (literal \"{home}/.zsh_history\") (literal \"{home}/.bash_history\"))\n\
          (allow network-bind (local ip \"localhost:*\"))\n\
          (allow network-inbound (local ip \"localhost:*\"))\n\
+         (allow system-socket (socket-domain AF_SYSTEM) (socket-protocol 2))\n\
          (deny file-read* (regex #\"^/dev/ttys[0-9]+$\"))\n\
          (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (subpath \"{work}\") (subpath \"{claude_tmp}\") (subpath \"{turn_home}\") (subpath \"{project}\"))\n\
          (allow network-outbound{expected_ports}\n\
@@ -7185,4 +7186,103 @@ build "$1"
         std::fs::read_to_string(target.join("artifact")).unwrap(),
         "built\n"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_system_socket_is_narrow_and_only_in_network_profiles() {
+    use polyclave_adapters::{HostCheckSandboxPaths, MacosSeatbeltIsolation};
+
+    const CLAUSE: &str = "(allow system-socket (socket-domain AF_SYSTEM) (socket-protocol 2))";
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let staging = root.join("staging");
+    let scratch = state.join("tmp/worker-1");
+    let home = root.join("home");
+    for d in [&work, &staging, &scratch, &home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(home.clone())
+        .with_dsh_home(home.join(".dsh"))
+        .with_proxy_urls(Vec::new());
+
+    let (_, args) = iso
+        .verified_reviewer_command_for(
+            Vendor::Codex,
+            Path::new("/usr/bin/true"),
+            &[],
+            &[work.clone(), staging.clone(), scratch.clone()],
+            None,
+            "http://127.0.0.1:4310/mcp",
+        )
+        .unwrap();
+    let profile = args[1].to_str().unwrap();
+    assert_eq!(profile.lines().filter(|l| *l == CLAUSE).count(), 1);
+    assert_eq!(profile.matches("system-socket").count(), 1);
+
+    // The worktree is not a write root, and `.git` keeps its explicit denial.
+    assert!(profile.contains("(deny default)"));
+    let write_rules: Vec<_> = profile
+        .lines()
+        .filter(|l| l.starts_with("(allow file-write*"))
+        .collect();
+    let codex_home = state.join("isolated-homes/codex");
+    assert_eq!(
+        write_rules,
+        [format!(
+            "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") \
+             (subpath \"{}\") (subpath \"{}\") (subpath \"{}\"))",
+            codex_home.display(),
+            staging.join("polyclave-tmp").display(),
+            scratch.display()
+        )]
+    );
+    assert!(profile.contains(&format!(
+        "(deny file-write* (subpath \"{}\"))",
+        work.join(".git").display()
+    )));
+
+    let sensitive = profile
+        .lines()
+        .find(|l| l.starts_with("(deny file-read* (subpath \"/Library/Keychains\")"))
+        .expect("credential denial");
+    assert!(sensitive.contains("(subpath \"/System/Library/Keychains\")"));
+    for rel in ["Library/Keychains", ".ssh", ".aws", ".config/gh", ".claude"] {
+        let clause = format!("(subpath \"{}\")", home.join(rel).display());
+        assert!(sensitive.contains(&clause), "missing {clause}");
+    }
+    for rel in [".netrc", ".git-credentials"] {
+        let clause = format!("(literal \"{}\")", home.join(rel).display());
+        assert!(sensitive.contains(&clause), "missing {clause}");
+    }
+
+    // The whole outbound rule: one MCP port, DNS, and non-local 80/443/53.
+    let outbound = profile.split_once("(allow network-outbound").unwrap().1;
+    let outbound = outbound.split_once("\n(deny ").unwrap().0;
+    assert_eq!(
+        outbound.split_whitespace().collect::<Vec<_>>().join(" "),
+        "(remote tcp \"localhost:4310\") \
+         (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")) \
+         (require-all (remote tcp \"*:80\") (require-not (remote ip \"localhost:*\"))) \
+         (require-all (remote tcp \"*:443\") (require-not (remote ip \"localhost:*\"))) \
+         (require-all (remote udp \"*:53\") (require-not (remote ip \"localhost:*\"))))"
+    );
+    assert_eq!(profile.matches("(allow network-").count(), 3);
+
+    let host_check = iso
+        .build_host_check_profile(&HostCheckSandboxPaths {
+            worktree: work,
+            cargo_target_dir: None,
+            scratch_home: scratch.join("home"),
+            scratch_tmpdir: scratch.join("tmp"),
+            read_only_paths: Vec::new(),
+            denied_read_paths: Vec::new(),
+        })
+        .unwrap();
+    assert!(!host_check.contains("system-socket"));
+    assert!(!host_check.contains("(allow network-"));
 }

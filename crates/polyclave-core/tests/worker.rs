@@ -2770,6 +2770,189 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     assert!(state.join("tmp").read_dir().unwrap().next().is_none());
 }
 
+/// Runs a fake Codex through the real runner in a child test process, so the
+/// host CA variables can be controlled without changing this process's env.
+/// The real Seatbelt profile is rendered and recorded but not entered.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn codex_review_only_runner_carries_a_ca_bundle_and_the_network_profile() {
+    use polyclave_adapters::{MacosSeatbeltIsolation, WorkerIsolation};
+    use polyclave_proto::Vendor;
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    const NAME: &str = "codex_review_only_runner_carries_a_ca_bundle_and_the_network_profile";
+    const EXPECTED: &str = "POLYCLAVE_TEST_EXPECTED_CA";
+    const CA_VARS: [&str; 6] = [
+        "CODEX_CA_CERTIFICATE",
+        "CODEX_CA_CERTIFICATES",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_DIR",
+    ];
+
+    let Some(expected) = std::env::var_os(EXPECTED) else {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("custom-ca.pem");
+        std::fs::write(&custom, "synthetic CA fixture\n").unwrap();
+        let missing = dir.path().join("missing.pem");
+        for (host, expected) in [
+            (Some(&custom), custom.as_path()),
+            (Some(&missing), Path::new("/etc/ssl/cert.pem")),
+            (None, Path::new("/etc/ssl/cert.pem")),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            for var in CA_VARS {
+                child.env_remove(var);
+            }
+            if let Some(host) = host {
+                child.env("SSL_CERT_FILE", host);
+            }
+            let out = child
+                .env(EXPECTED, expected)
+                .args(["--exact", NAME, "--nocapture"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "host {host:?}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        return;
+    };
+    let expected = PathBuf::from(expected);
+
+    struct RecordingSeatbelt {
+        inner: MacosSeatbeltIsolation,
+        profiles: Arc<Mutex<Vec<String>>>,
+    }
+    impl WorkerIsolation for RecordingSeatbelt {
+        fn verified_command(
+            &self,
+            _worker: &Path,
+            _args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> std::result::Result<(PathBuf, Vec<OsString>), polyclave_adapters::Error> {
+            Err(polyclave_adapters::Error::Invalid)
+        }
+
+        fn verified_reviewer_command_for(
+            &self,
+            vendor: Vendor,
+            worker: &Path,
+            args: &[OsString],
+            roots: &[PathBuf],
+            config: Option<&Path>,
+            mcp_url: &str,
+        ) -> std::result::Result<(PathBuf, Vec<OsString>), polyclave_adapters::Error> {
+            let (_, wrapped) = self
+                .inner
+                .verified_reviewer_command_for(vendor, worker, args, roots, config, mcp_url)?;
+            self.profiles
+                .lock()
+                .unwrap()
+                .push(wrapped[1].to_string_lossy().into_owned());
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let f = fixture().await;
+    let root = polyclave_os::canonical_real_path(f._temp.path()).unwrap();
+    let state = root.join("state");
+    let home = root.join("fake-home");
+    let codex_home = root.join("user-codex");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&codex_home).unwrap();
+    let env_file = root.join("codex-env");
+    let args_file = root.join("codex-args");
+    let fake_codex = root.join("fake-codex");
+    std::fs::write(
+        &fake_codex,
+        format!(
+            "#!/bin/sh\n/usr/bin/env > '{}'\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+            env_file.display(),
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let profiles = Arc::new(Mutex::new(Vec::new()));
+    let runner = TurnRunner::new(
+        f.manager.clone(),
+        &state,
+        "codex-ca".into(),
+        RunnerConfig {
+            supervisor: PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            codex: fake_codex,
+            claude: "unavailable".into(),
+            worker_isolation: Some(Arc::new(RecordingSeatbelt {
+                inner: MacosSeatbeltIsolation::detect(&state)
+                    .unwrap()
+                    .with_home_dir(home),
+                profiles: profiles.clone(),
+            })),
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_codex_user_home(codex_home);
+
+    let mut req = f.request.clone();
+    req.request_id = "codex-ca".into();
+    req.vendor = Vendor::Codex;
+    req.review_only = true;
+    req.instructions = "Review only: check CA".into();
+    let (admitted, _) = f.manager.accept(req).unwrap();
+    let job = runner
+        .schedule(
+            &admitted.id,
+            TurnMode::Start,
+            "Review only: check CA".into(),
+        )
+        .unwrap();
+    let _ = finished(job).await;
+
+    let env = std::fs::read_to_string(&env_file).expect("fake Codex must have run");
+    let value = |key: &str| {
+        env.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .map(str::to_owned)
+    };
+    assert_eq!(value("SSL_CERT_FILE").map(PathBuf::from), Some(expected));
+    let tmpdir = PathBuf::from(value("TMPDIR").unwrap());
+    assert!(tmpdir.starts_with(state.join("tmp")));
+    assert_eq!(
+        value("CARGO_TARGET_DIR").map(PathBuf::from),
+        Some(tmpdir.join("cargo-target"))
+    );
+    assert_eq!(
+        value("CODEX_HOME").map(PathBuf::from),
+        Some(state.join("isolated-homes/codex"))
+    );
+    let token = value("POLYCLAVE_MCP_TOKEN").unwrap();
+    assert!(!token.is_empty());
+
+    let args = std::fs::read_to_string(&args_file).unwrap();
+    assert!(args.lines().any(|l| l == "sandbox_mode=\"read-only\""));
+    assert!(!args.contains(&token));
+    assert!(!args.contains("SSL_CERT_FILE"));
+
+    let profiles = profiles.lock().unwrap();
+    assert!(!profiles.is_empty());
+    for profile in profiles.iter() {
+        assert!(profile
+            .lines()
+            .any(|l| l == "(allow system-socket (socket-domain AF_SYSTEM) (socket-protocol 2))"));
+        assert!(!profile.contains(&token));
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn dsh_legacy_medium_effort_fails_loudly_before_launch() {
