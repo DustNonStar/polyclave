@@ -152,13 +152,16 @@ fn step_markdown_fence(active: &mut Option<(char, usize)>, line: &str) -> bool {
     true
 }
 
-fn normalized_heading_name(line: &str) -> Option<&str> {
+/// Heading level (number of leading `#`s) and normalized name.
+fn normalized_heading(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim();
-    if !trimmed.starts_with('#') {
+    let rest = trimmed.trim_start_matches('#');
+    let level = trimmed.len() - rest.len();
+    if level == 0 {
         return None;
     }
-    let inner = trimmed.trim_start_matches('#').trim();
-    Some(inner.strip_suffix(':').unwrap_or(inner).trim())
+    let inner = rest.trim();
+    Some((level, inner.strip_suffix(':').unwrap_or(inner).trim()))
 }
 
 fn is_verdict_line(line: &str) -> bool {
@@ -258,27 +261,34 @@ pub fn check_review_chunk(outcome: ReviewOutcome) -> Result<ReviewOutcome> {
 ///
 /// Headings are matched after stripping leading `#`s, surrounding whitespace,
 /// and an optional trailing `:` (case-insensitively), require at least one
-/// non-empty body line before the next heading, and ignore lines inside
-/// fenced code blocks (` ``` ` or `~~~`).
+/// non-empty body line, and ignore lines inside fenced code blocks (` ``` `
+/// or `~~~`). A section ends at the next required heading, or at any heading
+/// of the same or a shallower level. Deeper headings stay inside the section
+/// but are not body lines themselves.
 pub fn missing_review_sections(report: &str) -> Vec<&'static str> {
     let mut has_body = [false; REVIEW_REQUIRED_HEADINGS.len()];
-    let mut current: Option<usize> = None;
+    // Index and heading level of the required section being read.
+    let mut current: Option<(usize, usize)> = None;
     let mut active_fence = None;
 
     for line in report.lines() {
         if !step_markdown_fence(&mut active_fence, line) {
             continue;
         }
-        if let Some(name) = normalized_heading_name(line) {
-            current = REVIEW_REQUIRED_HEADINGS.iter().position(|heading| {
+        if let Some((level, name)) = normalized_heading(line) {
+            let required = REVIEW_REQUIRED_HEADINGS.iter().position(|heading| {
                 let target = heading.trim_start_matches('#').trim();
                 name.eq_ignore_ascii_case(target)
             });
+            current = match required {
+                Some(idx) => Some((idx, level)),
+                None => current.filter(|&(_, section_level)| level > section_level),
+            };
             continue;
         }
         let trimmed = line.trim();
         if !trimmed.is_empty() && !is_verdict_line(trimmed) {
-            if let Some(idx) = current {
+            if let Some((idx, _)) = current {
                 has_body[idx] = true;
             }
         }
