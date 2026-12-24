@@ -1339,6 +1339,13 @@ struct CliOutputCollector {
     saw_activity: bool,
     saw_stream_delta: bool,
     size: usize,
+    /// Raw DSH text already streamed, and where each `text` event starts in it.
+    dsh_streamed: String,
+    dsh_text_starts: Vec<usize>,
+    /// DSH cut answer text at its per-string cap and flagged the event.
+    dsh_text_truncated: bool,
+    /// The redacted answer of a completed DSH `final`, which DSH never caps.
+    dsh_final: Option<String>,
 }
 
 impl CliOutputCollector {
@@ -1353,6 +1360,40 @@ impl CliOutputCollector {
             saw_activity: false,
             saw_stream_delta: false,
             size: 0,
+            dsh_streamed: String::new(),
+            dsh_text_starts: Vec::new(),
+            dsh_text_truncated: false,
+            dsh_final: None,
+        }
+    }
+
+    /// Take the terminal DSH answer as the reply. DSH caps every other string at
+    /// 8 KiB, so the streamed text may be a prefix; only the rest is streamed now.
+    fn accept_dsh_final(
+        &mut self,
+        text: &str,
+        secrets: &[String],
+        events: &broadcast::Sender<ProviderEvent>,
+    ) {
+        let mut whole = Redactor::default();
+        let mut safe = whole.push(text, secrets);
+        safe.push_str(&whole.finish(secrets));
+        self.dsh_final = Some(safe);
+
+        // `final` repeats the last message; earlier ones were only commentary.
+        let rest = if self.dsh_streamed.is_empty() {
+            Some(text)
+        } else {
+            self.dsh_text_starts
+                .iter()
+                .find_map(|&start| text.strip_prefix(&self.dsh_streamed[start..]))
+        };
+        if let Some(rest) = rest {
+            let safe = self.text.push(rest, secrets);
+            self.publish(safe, false, events);
+        } else {
+            // A capped event can end inside a credential. Never release that part.
+            self.text = Redactor::default();
         }
     }
 
@@ -1439,6 +1480,13 @@ impl CliOutputCollector {
             ) {
                 self.saw_activity = true;
             }
+            let truncated = v["truncated"] == true;
+            if self.vendor == Vendor::Dsh
+                && truncated
+                && matches!(v["type"].as_str(), Some("text" | "final"))
+            {
+                self.dsh_text_truncated = true;
+            }
             if self.vendor == Vendor::Dsh && v["type"] == "final" {
                 dsh_final_session = v["sessionId"]
                     .as_str()
@@ -1447,7 +1495,7 @@ impl CliOutputCollector {
                     .map(str::to_owned);
                 dsh_final_text = v["text"]
                     .as_str()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !truncated)
                     .map(str::to_owned);
             }
             if v["type"] == "result"
@@ -1487,6 +1535,10 @@ impl CliOutputCollector {
             }
             Some(AgentEvent::TextDelta { text }) => {
                 self.saw_activity = true;
+                if self.vendor == Vendor::Dsh {
+                    self.dsh_text_starts.push(self.dsh_streamed.len());
+                    self.dsh_streamed.push_str(&text);
+                }
                 if !(is_assistant_line && self.saw_stream_delta) {
                     let safe = self.text.push(&text, secrets);
                     self.publish(safe, false, events);
@@ -1511,11 +1563,8 @@ impl CliOutputCollector {
                             self.result.native_thread = Some(id);
                         }
                     }
-                    if self.result.text.is_empty() && !self.text.has_pending() {
-                        if let Some(text) = dsh_final_text {
-                            let safe = self.text.push(&text, secrets);
-                            self.publish(safe, false, events);
-                        }
+                    if let Some(text) = dsh_final_text {
+                        self.accept_dsh_final(&text, secrets, events);
                     }
                     if let Some(handle) = self.result.native_thread.as_deref() {
                         if confirms_native_input(self.vendor, line, handle) {
@@ -1560,6 +1609,13 @@ impl CliOutputCollector {
             }
             return Err(Error::Transport);
         }
+        if self.dsh_text_truncated && self.dsh_final.is_none() {
+            // Same rule as an API reply cut by `finish_reason: length`.
+            return Err(Error::Refused(
+                "provider truncated the response (DSH capped its text and sent no full final answer)"
+                    .into(),
+            ));
+        }
         if self.result.native_thread.is_none() {
             self.result.native_thread = fallback_thread;
         }
@@ -1567,6 +1623,9 @@ impl CliOutputCollector {
         let thought = self.reasoning.finish(secrets);
         self.publish(text, false, events);
         self.publish(thought, true, events);
+        if let Some(text) = self.dsh_final {
+            self.result.text = text;
+        }
         let _ = events.send(ProviderEvent::Finished);
         Ok(self.result)
     }
@@ -4742,6 +4801,296 @@ for i in range(12):
             assert!(!overlay_path.exists());
             assert_eq!(std::fs::read_to_string(&user_patch).unwrap(), bad_yaml);
         }
+    }
+
+    const DSH_STRING_CAP: usize = 8 * 1024;
+    const DSH_TAIL: &str = "\n尾部标记：完整结束 ✅ END-OF-REPLY";
+
+    /// More than 10752 bytes, with a multibyte character across the 8 KiB cap.
+    fn long_dsh_answer() -> String {
+        let mut text = String::new();
+        while text.len() <= 10_752 {
+            text.push_str("中文回复不可截断。");
+        }
+        // 8192 is not a multiple of three, so the cap falls inside a character.
+        assert!(!text.is_char_boundary(DSH_STRING_CAP));
+        text.push_str(DSH_TAIL);
+        text
+    }
+
+    /// The line DSH `--json` writes for a non-final string: cut at a character
+    /// boundary and flagged when it is over the cap.
+    fn dsh_capped(kind: &str, text: &str) -> String {
+        if text.len() <= DSH_STRING_CAP {
+            return json!({"type":kind,"text":text}).to_string();
+        }
+        let cut = &text[..text.floor_char_boundary(DSH_STRING_CAP)];
+        json!({"type":kind,"text":cut,"truncated":true}).to_string()
+    }
+
+    fn dsh_final(text: &str) -> String {
+        json!({"type":"final","sessionId":"dsh-thread","reason":{"kind":"completed"},"text":text})
+            .to_string()
+    }
+
+    /// Feeds decoded lines to a collector and returns the reply with the live text.
+    fn collect_reply(
+        vendor: Vendor,
+        lines: &[String],
+        secrets: &[String],
+    ) -> (Result<HubReply>, String, bool) {
+        let (_dir, store, _) = fixture();
+        store.hub_enqueue("s", "once", "question").unwrap();
+        let turn = claim(&store);
+        store.hub_authorize(turn.id, None).unwrap();
+        let mut collector = CliOutputCollector::new(vendor);
+        let (tx, mut rx) = broadcast::channel(64);
+        for line in lines {
+            collector
+                .push_line(line, secrets, &store, &turn, &tx)
+                .unwrap();
+        }
+        let reply = collector.finish(0, "", secrets, &turn, None, &tx);
+        let (mut live, mut finished) = (String::new(), false);
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                ProviderEvent::Text(text) => live.push_str(&text),
+                ProviderEvent::Finished => finished = true,
+                _ => {}
+            }
+        }
+        (reply, live, finished)
+    }
+
+    #[test]
+    fn dsh_final_replaces_capped_text_without_loss_or_duplication() {
+        let full = long_dsh_answer();
+        let lines = [
+            dsh_capped("thinking", &full),
+            dsh_capped("text", &full),
+            dsh_final(&full),
+        ];
+        let (reply, live, finished) = collect_reply(Vendor::Dsh, &lines, &[]);
+        let reply = reply.unwrap();
+        assert_eq!(reply.text.len(), full.len());
+        assert_eq!(reply.text, full);
+        assert_eq!(reply.text.matches(DSH_TAIL).count(), 1);
+        assert_eq!(reply.native_thread.as_deref(), Some("dsh-thread"));
+        assert_eq!(live, full, "the live stream gets only the missing tail");
+        assert!(finished);
+
+        // Commentary before a tool call streams live but is not the answer.
+        let lines = [
+            dsh_capped("text", "先看一下。"),
+            json!({"type":"tool_call","callId":"1","tool":"t","input":{}}).to_string(),
+            dsh_capped("text", &full),
+            dsh_final(&full),
+        ];
+        let (reply, live, _) = collect_reply(Vendor::Dsh, &lines, &[]);
+        assert_eq!(reply.unwrap().text, full);
+        assert_eq!(live, format!("先看一下。{full}"));
+
+        // Several blocks of one message, the first of them capped: `final` joins
+        // them, so what was streamed is no prefix of it. The reply is still whole.
+        let joined = format!("{full}second block");
+        let lines = [
+            dsh_capped("text", &full),
+            dsh_capped("text", "second block"),
+            dsh_final(&joined),
+        ];
+        let (reply, _, _) = collect_reply(Vendor::Dsh, &lines, &[]);
+        assert_eq!(reply.unwrap().text, joined);
+
+        // Only `final` carries text.
+        let (reply, live, _) = collect_reply(Vendor::Dsh, &[dsh_final(&full)], &[]);
+        assert_eq!(reply.unwrap().text, full);
+        assert_eq!(live, full);
+    }
+
+    #[test]
+    fn dsh_final_redacts_a_credential_cut_by_the_text_cap() {
+        let secret = "marker-redaction".to_owned();
+        let head = "x".repeat(DSH_STRING_CAP - 7);
+        let full = format!("{head}{secret} 中文 {secret}{DSH_TAIL}");
+        let clean = format!("{head}[redacted] 中文 [redacted]{DSH_TAIL}");
+        let secrets = [secret];
+        let lines = [dsh_capped("text", &full), dsh_final(&full)];
+        let (reply, live, _) = collect_reply(Vendor::Dsh, &lines, &secrets);
+        assert_eq!(reply.unwrap().text, clean);
+        assert_eq!(live, clean);
+
+        // When the final answer does not continue the stream, the held part of
+        // the credential is dropped, not released.
+        let lines = [dsh_capped("text", &full), dsh_final("short 答案")];
+        let (reply, live, _) = collect_reply(Vendor::Dsh, &lines, &secrets);
+        assert_eq!(reply.unwrap().text, "short 答案");
+        assert_eq!(live, head);
+    }
+
+    #[test]
+    fn dsh_truncated_text_without_a_full_final_fails_explicitly() {
+        let full = long_dsh_answer();
+        let mut capped_final: Value = serde_json::from_str(&dsh_final("cut")).unwrap();
+        capped_final["truncated"] = json!(true);
+        // DSH drops even the text of an event which is over its line cap.
+        let bare = json!({"type":"text","truncated":true}).to_string();
+        for lines in [
+            vec![dsh_capped("text", &full), dsh_final("")],
+            vec![bare, dsh_final("")],
+            vec![dsh_capped("text", "short"), capped_final.to_string()],
+        ] {
+            let (reply, _, finished) = collect_reply(Vendor::Dsh, &lines, &[]);
+            let error = reply.unwrap_err();
+            assert!(
+                matches!(&error, Error::Refused(why) if why.contains("truncated the response")),
+                "{error:?}"
+            );
+            assert!(!finished);
+        }
+
+        // Text which was not cut still stands in for an empty `final`, even
+        // when some other event was cut.
+        let lines = [
+            dsh_capped("thinking", &full),
+            dsh_capped("text", "完整"),
+            dsh_final(""),
+        ];
+        let (reply, _, _) = collect_reply(Vendor::Dsh, &lines, &[]);
+        assert_eq!(reply.unwrap().text, "完整");
+    }
+
+    #[test]
+    fn dsh_final_rules_do_not_change_other_vendors() {
+        let long = long_dsh_answer();
+        for (vendor, lines) in [
+            (
+                Vendor::Codex,
+                vec![
+                    json!({"type":"thread.started","thread_id":"t"}),
+                    json!({"type":"item.completed","truncated":true,"item":{"type":"agent_message","text":long}}),
+                    json!({"type":"turn.completed"}),
+                ],
+            ),
+            (
+                Vendor::Claude,
+                vec![
+                    json!({"type":"stream_event","truncated":true,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":long}}}),
+                    json!({"type":"result","subtype":"success","session_id":"t","result":"not the stream"}),
+                ],
+            ),
+        ] {
+            let lines: Vec<_> = lines.iter().map(Value::to_string).collect();
+            let (reply, live, finished) = collect_reply(vendor, &lines, &[]);
+            assert_eq!(reply.unwrap().text, long, "{vendor:?}");
+            assert_eq!(live, long, "{vendor:?}");
+            assert!(finished);
+        }
+    }
+
+    /// Spawns a fake DSH through `SupervisedCli` and returns the reply with the
+    /// agent messages stored for the session.
+    #[cfg(unix)]
+    fn supervised_dsh_turn(lines: &[String]) -> (Result<HubReply>, Vec<String>) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut cli, claim) = dsh_hub_mcp_fixture(false);
+        let events = dir.path().join("events.jsonl");
+        std::fs::write(&events, lines.join("\n") + "\n").unwrap();
+        std::fs::write(
+            &cli.executable,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nexec cat '{}'\n",
+                events.display()
+            ),
+        )
+        .unwrap();
+        let (pid_fifo, start_fifo) = (dir.path().join("pid"), dir.path().join("start"));
+        for fifo in [&pid_fifo, &start_fifo] {
+            assert!(std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .unwrap()
+                .success());
+        }
+        cli.supervisor = dir.path().join("fake-supervisor");
+        std::fs::write(
+            &cli.supervisor,
+            format!(
+                r#"#!/usr/bin/env python3
+import os, subprocess, sys
+assert sys.argv[1] == '--supervisor-exec', sys.argv
+with open({pid_fifo:?}, 'w') as f:
+    f.write(f'{{os.getpid()}}\n')
+with open({start_fifo:?}) as f:
+    print('ready\t' + f.readline().strip(), flush=True)
+control = sys.stdin.buffer
+assert control.readline() == b'go\n'
+prompt = control.read(int(control.readline()))
+with open(sys.argv[2], 'wb') as marker:
+    marker.write(b'released\n')
+sys.exit(subprocess.run(sys.argv[3:], input=prompt).returncode)
+"#
+            ),
+        )
+        .unwrap();
+        for path in [&cli.supervisor, &cli.executable] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // Held open both ways, so neither side blocks on opening a FIFO.
+        let open = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap()
+        };
+        let mut pids = std::io::BufReader::new(open(&pid_fifo));
+        let mut start = open(&start_fifo);
+        let mut done = open(&pid_fifo);
+
+        let (store, session) = (cli.store.clone(), claim.session.clone());
+        let provider = CliHubProvider::new(store.clone(), Arc::new(cli));
+        let turn = std::thread::spawn(move || {
+            let reply = provider.reply(claim, "system", &[], broadcast::channel(64).0);
+            // Ends the wait below if the supervisor never started.
+            writeln!(done, "done").unwrap();
+            reply
+        });
+        let mut line = String::new();
+        pids.read_line(&mut line).unwrap();
+        if let Ok(pid) = line.trim().parse() {
+            let identity = polyclave_os::process_identity(pid).unwrap().unwrap();
+            writeln!(start, "{}", identity.started_at).unwrap();
+        }
+        let reply = turn.join().unwrap();
+        let stored = store
+            .read(move |db| {
+                Ok(db
+                    .prepare("SELECT text FROM messages WHERE session_id=?1 AND source='agent' ORDER BY id")?
+                    .query_map([session], |row| row.get(0))?
+                    .collect::<std::result::Result<Vec<String>, _>>()?)
+            })
+            .unwrap();
+        (reply, stored)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervised_dsh_turn_stores_the_full_final_answer_or_nothing() {
+        let full = long_dsh_answer();
+        let session = json!({"type":"session","sessionId":"dsh-thread"}).to_string();
+        let capped = dsh_capped("text", &full);
+
+        let (reply, stored) =
+            supervised_dsh_turn(&[session.clone(), capped.clone(), dsh_final(&full)]);
+        assert_eq!(reply.unwrap().text, full);
+        assert_eq!(stored, [full]);
+
+        let (reply, stored) = supervised_dsh_turn(&[session, capped, dsh_final("")]);
+        let error = reply.unwrap_err();
+        assert!(matches!(error, Error::Refused(_)), "{error:?}");
+        assert!(stored.is_empty(), "a cut reply must not be stored");
     }
 
     #[cfg(unix)]
