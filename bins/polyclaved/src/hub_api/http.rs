@@ -9,7 +9,10 @@ use polyclave_hub::{
         notification_channel_kind_str, test_notification_channels, validate_notification_channel,
         validate_private_endpoint, HttpPrivateNotifier,
     },
-    pr_gate::{resume_all as pr_gate_resume_all, ReviewerSpec, StageCombinationError},
+    pr_gate::{
+        preflight_saved_seats, resume_all as pr_gate_resume_all, ReviewerSpec,
+        StageCombinationError,
+    },
     stage_delivery::{DeliveryTarget, StageTicketCandidate},
 };
 use polyclave_proto::{
@@ -387,6 +390,24 @@ async fn role_presets(State(hub): State<Hub>) -> Reply {
     Ok(Json(json!(presets)))
 }
 
+/// Refuses to save a seat that no gate could launch as configured. A CLI, an
+/// isolation or a sign-in that is missing today is left to the gate's own
+/// preflight, because it can change without editing the setting.
+fn refuse_invalid_seats(hub: &Hub, seats: &[RolePresetDto]) -> Result<(), HttpError> {
+    let seats: Vec<ReviewerSpec> = seats.iter().cloned().map(preset_reviewer).collect();
+    let reviewer = hub.stage2.reviewer.lock().unwrap().clone();
+    let failures = preflight_saved_seats(reviewer.as_ref(), &seats);
+    if failures.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = failures.iter().map(ToString::to_string).collect();
+    Err(HttpError(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        format!("Reviewer settings were not saved: {}", lines.join(" | ")),
+    ))
+}
+
 async fn save_role_preset(State(hub): State<Hub>, Json(preset): Json<RolePresetDto>) -> Reply {
     if preset
         .model
@@ -400,6 +421,9 @@ async fn save_role_preset(State(hub): State<Hub>, Json(preset): Json<RolePresetD
         ));
     }
     let saved = run_blocking(move || {
+        if preset.role == AgentRole::Reviewer {
+            refuse_invalid_seats(&hub, std::slice::from_ref(&preset))?;
+        }
         hub.store
             .upsert_role_preset(preset)
             .map_err(HttpError::from)
@@ -988,6 +1012,7 @@ async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolic
         ));
     }
     let policy = run_blocking(move || {
+        refuse_invalid_seats(&hub, &body.blind_seats)?;
         let auto_gate = match body.auto_gate_on_done {
             Some(value) => value,
             None => {
