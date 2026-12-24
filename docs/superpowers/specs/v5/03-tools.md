@@ -99,3 +99,7 @@ mcp/project.memory     搜索项目已确认决定          已加载
 - 参考 [CC Switch Skills](https://github.com/farion1231/cc-switch/blob/main/docs/user-manual/en/3-extensions/3.3-skills.md)、[MCP 配置](https://github.com/farion1231/cc-switch/blob/main/docs/user-manual/en/3-extensions/3.1-mcp.md)、[Agent Skills](https://github.com/agentskills/agentskills/blob/main/docs/client-implementation/adding-skills-support.mdx)、[FastMCP Tool Search](https://github.com/PrefectHQ/fastmcp/blob/main/docs/v3/servers/transforms/tool-search.mdx) 和 [Docker MCP Gateway](https://github.com/docker/docs/blob/main/content/manuals/ai/sandboxes/mcp-gateway.md)。
 
 [返回设计目录](README.md)
+
+## Hub 和圆桌的沟通辅助（M12，待实现）
+
+[D02](02-roundtable.md) 的 Reframe 和 Sharpen 采用按需加载。项目支持自然语言和显式命令，宿主按能力与来源识别内置方法和本机安装项。保留原技能手动触发限制，模型可以建议但不能擅自调用手动技能。用户要求的意图不明确时不隐式执行同名第三方代码。对同一轮同一目的只选择一种实现，记录来源和版本；外部技能不可用时可按内置方法继续讨论，并如实标明未调用外部技能。不会因为装在所有 Agent 上就在所有角色常驻加载。不得把新增工具权限、联网或资料外发与技能选择捆绑。面向用户的说明随界面语言，原始发言保持原文。
