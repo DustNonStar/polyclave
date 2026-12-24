@@ -19,7 +19,8 @@ use polyclave_hub::{
     pr_gate::{
         admit_pr_gate, execute_admitted_pr_gate, pause_all as pr_gate_pause_all, review_file_path,
         valid_escalation_report, EscalationReportRequest, GitMirrorPusher, HostCheckRunner,
-        MirrorPusher, PrGateDeps, ReviewOutcome, ReviewWorktreeRequest, ReviewerExecutor,
+        MirrorPusher, PrGateDeps, RemoteCapability, ReviewOutcome, ReviewWorktreeRequest,
+        ReviewerExecutor, ReviewerPreflight, ReviewerPreflightCategory, ReviewerPreflightFailure,
         ReviewerSpec, RunPrGateRequest, WorkerReviseExecutor,
     },
     provider::{
@@ -102,6 +103,8 @@ mod project_delete_tests;
 mod reviewer_sender_tests;
 #[cfg(test)]
 mod shutdown_tests;
+#[cfg(all(test, unix))]
+mod stage25_reviewer_preflight_tests;
 #[cfg(test)]
 mod tests;
 
@@ -392,6 +395,37 @@ fn one_shot_isolation_for(
         }
     }
     polyclave_adapters::acp::one_shot_isolation(state_dir)
+}
+
+/// Test-only: the user's headless DSH patch for a state directory, so that a
+/// test neither reads nor depends on the real profile of the machine.
+#[cfg(test)]
+static DSH_USER_PATCH_OVERRIDES: Mutex<Option<HashMap<PathBuf, Option<PathBuf>>>> =
+    Mutex::new(None);
+
+#[cfg(all(test, unix))]
+fn set_dsh_user_patch_for_tests(state: &FsPath, patch: Option<PathBuf>) {
+    DSH_USER_PATCH_OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(state.to_path_buf(), patch);
+}
+
+/// The user's headless DSH patch. A one-shot launch and its preflight both read
+/// it here, so they judge the same file.
+fn dsh_user_patch_for(state: &FsPath) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(patch) = DSH_USER_PATCH_OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(state))
+    {
+        return patch.clone();
+    }
+    let _ = state;
+    polyclave_adapters::dsh_user_headless_patch()
 }
 
 async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
@@ -1105,10 +1139,10 @@ impl OneShotCliModelProvider {
                 #[cfg(test)]
                 let resolved = match dsh_user_patch_override {
                     Some(override_patch) => override_patch,
-                    None => polyclave_adapters::dsh_user_headless_patch(),
+                    None => dsh_user_patch_for(&state),
                 };
                 #[cfg(not(test))]
-                let resolved = polyclave_adapters::dsh_user_headless_patch();
+                let resolved = dsh_user_patch_for(&state);
                 resolved
             } else {
                 None
@@ -1366,18 +1400,10 @@ impl HostReviewerExecutor {
         polyclave_os::resolve_cli_binary(candidate).ok()
     }
 
-    /// The id of a configured API profile serving `vendor` and listing `model`
-    /// in its `models_json`, if any: an `openai_compat` profile with an
-    /// endpoint and a keyring account that `ApiHubProvider` accepts.
-    /// (`Store::hub_profiles` carries neither field, so this reads
-    /// `provider_profiles` directly.)
-    fn api_profile_for(&self, vendor: Vendor, model: &str) -> HubResult<Option<String>> {
-        let model = model.trim();
-        if model.is_empty() || model == "default" {
-            return Ok(None);
-        }
-        let rows: Vec<(String, String, String)> = self
-            .store
+    /// `(id, base_url, models_json)` of every API profile with an endpoint and a
+    /// keyring account.
+    fn api_profiles(&self) -> HubResult<Vec<(String, String, String)>> {
+        self.store
             .read(|db| {
                 let mut q = db.prepare(
                     "SELECT id, base_url, models_json FROM provider_profiles
@@ -1390,7 +1416,20 @@ impl HostReviewerExecutor {
                     .collect::<rusqlite::Result<_>>()?;
                 Ok(rows)
             })
-            .map_err(|_| Error::Store)?;
+            .map_err(|_| Error::Store)
+    }
+
+    /// The id of a configured API profile serving `vendor` and listing `model`
+    /// in its `models_json`, if any: an `openai_compat` profile with an
+    /// endpoint and a keyring account that `ApiHubProvider` accepts.
+    /// (`Store::hub_profiles` carries neither field, so this reads
+    /// `provider_profiles` directly.)
+    fn api_profile_for(&self, vendor: Vendor, model: &str) -> HubResult<Option<String>> {
+        let model = model.trim();
+        if model.is_empty() || model == "default" {
+            return Ok(None);
+        }
+        let rows = self.api_profiles()?;
         Ok(rows
             .into_iter()
             .find(|(id, base_url, models_json)| {
@@ -1400,6 +1439,264 @@ impl HostReviewerExecutor {
                     && ApiHubProvider::from_registered(&self.store, id).is_ok()
             })
             .map(|(id, _, _)| id))
+    }
+
+    /// The legal-combination part of the preflight, for the path that
+    /// `resolve_provider_with` would take. `true` means an API profile serves the
+    /// seat, so no CLI condition applies.
+    fn checked_combination(&self, spec: &ReviewerSpec) -> Result<bool, ReviewerPreflightFailure> {
+        use ReviewerPreflightCategory::{Configuration, InvalidCombination};
+        let refuse = |category, field, reason, allowed: &[&str], detail| {
+            Err(ReviewerPreflightFailure::new(
+                spec, category, field, reason, allowed, detail,
+            ))
+        };
+        let model = spec.model.trim();
+        // The value becomes one CLI argument: it must not read as an option.
+        if model.starts_with('-') || model.chars().any(char::is_control) {
+            return refuse(
+                InvalidCombination,
+                "model",
+                "malformed_model",
+                &["default", "a model name"],
+                "the model name cannot be passed to the reviewer",
+            );
+        }
+        let store_failed = |_| {
+            ReviewerPreflightFailure::new(
+                spec,
+                Configuration,
+                "api_profile",
+                "profile_store_unreadable",
+                &["a readable profile store"],
+                "the configured API profiles could not be read",
+            )
+        };
+        if self
+            .api_profile_for(spec.vendor, model)
+            .map_err(store_failed)?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        if self.resolve_cli(spec.vendor).is_none() {
+            let models: Vec<String> = self
+                .api_profiles()
+                .map_err(store_failed)?
+                .into_iter()
+                .filter(|(id, base_url, _)| infer_vendor(None, id, base_url) == spec.vendor)
+                .flat_map(|(_, _, models)| {
+                    serde_json::from_str::<Vec<String>>(&models).unwrap_or_default()
+                })
+                .collect();
+            let listed: Vec<&str> = models.iter().map(String::as_str).collect();
+            if listed.contains(&model) {
+                return refuse(
+                    Configuration,
+                    "api_profile",
+                    "api_profile_invalid",
+                    &["a valid HTTPS endpoint"],
+                    "the API profile that lists this model is not usable",
+                );
+            }
+            if !listed.is_empty() {
+                return refuse(
+                    InvalidCombination,
+                    "model",
+                    "model_not_listed",
+                    &listed,
+                    "the vendor's API profile does not list this model and no CLI is installed",
+                );
+            }
+        }
+        match spec.vendor {
+            Vendor::Dsh => self.checked_dsh_combination(spec)?,
+            Vendor::Codex | Vendor::Claude => {
+                if one_shot_cli_args_with_patch_and_profile(
+                    spec.vendor,
+                    model,
+                    spec.reasoning_effort,
+                    None,
+                    None,
+                )
+                .is_err()
+                {
+                    return refuse(
+                        InvalidCombination,
+                        "reasoning_effort",
+                        "unsupported_arguments",
+                        &["default"],
+                        "the reviewer command cannot be built for this seat",
+                    );
+                }
+            }
+            // The agent itself judges its model over ACP; nothing local can.
+            Vendor::Agy | Vendor::Mcode => {}
+        }
+        Ok(false)
+    }
+
+    /// Renders the overlay the launch would write, and discards it.
+    fn checked_dsh_combination(&self, spec: &ReviewerSpec) -> Result<(), ReviewerPreflightFailure> {
+        use polyclave_adapters::Error as AdapterError;
+        use ReviewerPreflightCategory::{Configuration, InvalidCombination};
+        let model = polyclave_adapters::dsh_model_override(Some(&spec.model));
+        if model.is_some_and(|m| polyclave_adapters::dsh_split_provider_model(m).is_none()) {
+            return Err(ReviewerPreflightFailure::new(
+                spec,
+                InvalidCombination,
+                "model",
+                "malformed_model",
+                &["default", "model", "provider/model"],
+                "the DSH model needs a provider and a model name",
+            ));
+        }
+        let Err(error) = polyclave_adapters::render_dsh_patch_yaml_for_profile(
+            None,
+            model,
+            spec.reasoning_effort,
+            dsh_user_patch_for(&self.state).as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let profile = |reason, detail| {
+            ReviewerPreflightFailure::new(
+                spec,
+                Configuration,
+                "headless_profile",
+                reason,
+                &["a readable headless profile with literal values"],
+                detail,
+            )
+        };
+        Err(match error {
+            AdapterError::UnsupportedReasoningEffort { .. } if spec.reasoning_effort.is_some() => {
+                ReviewerPreflightFailure::new(
+                    spec,
+                    InvalidCombination,
+                    "reasoning_effort",
+                    "unsupported_reasoning_effort",
+                    &["low", "high", "max"],
+                    "the native DeepSeek provider does not support this effort",
+                )
+            }
+            AdapterError::UnsupportedReasoningEffort { .. } => ReviewerPreflightFailure::new(
+                spec,
+                Configuration,
+                "reasoning_effort",
+                "unsupported_profile_effort",
+                &["off", "low", "high", "max"],
+                "the DSH headless profile stores an unsupported effort for this model",
+            ),
+            AdapterError::DshProfileUnreadable => profile(
+                "profile_unreadable",
+                "the DSH headless profile could not be read",
+            ),
+            AdapterError::DshProfileUnparsable => profile(
+                "profile_unparsable",
+                "the DSH headless profile could not be parsed",
+            ),
+            AdapterError::DshModelConfigUnresolved => profile(
+                "profile_model_unresolved",
+                "the DSH headless profile sets its default model dynamically",
+            ),
+            _ => profile(
+                "profile_invalid",
+                "the DSH overlay cannot be built from the headless profile and this seat",
+            ),
+        })
+    }
+
+    /// The conditions of this host that a CLI launch of `spec` needs, in the
+    /// order the launch meets them.
+    fn checked_cli_launch(&self, spec: &ReviewerSpec) -> Result<(), ReviewerPreflightFailure> {
+        use ReviewerPreflightCategory::{
+            CliUnavailable, Configuration, Credential, IsolationUnavailable,
+        };
+        let refusal = |category, field, reason, allowed: &[&str], detail| {
+            ReviewerPreflightFailure::new(spec, category, field, reason, allowed, detail)
+        };
+        let Some(executable) = self.resolve_cli(spec.vendor) else {
+            return Err(refusal(
+                CliUnavailable,
+                "cli",
+                "cli_not_found",
+                &["an installed CLI", "an API profile listing the model"],
+                "the reviewer CLI does not resolve on this host",
+            ));
+        };
+        if matches!(spec.vendor, Vendor::Agy | Vendor::Mcode)
+            && one_shot_isolation_for(&self.state).is_none()
+        {
+            return Err(refusal(
+                IsolationUnavailable,
+                "isolation",
+                "isolation_unavailable",
+                &["Seatbelt isolation"],
+                "this vendor never runs without the host's isolation",
+            ));
+        }
+        let home_unusable = || {
+            refusal(
+                Configuration,
+                "isolated_home",
+                "isolated_home_unusable",
+                &["a private directory"],
+                "the reviewer's isolated home is not usable",
+            )
+        };
+        if spec.vendor == Vendor::Mcode {
+            let home = polyclave_adapters::mcode_reviewer_data_dir(&self.state)
+                .map_err(|_| home_unusable())?;
+            if !polyclave_adapters::is_mcode_signed_in(&home) {
+                return Err(refusal(
+                    Credential,
+                    "sign_in",
+                    "reviewer_not_signed_in",
+                    &["a signed-in mcode reviewer directory"],
+                    "the mcode reviewer directory is not signed in",
+                ));
+            }
+            return polyclave_adapters::ensure_mcode_reviewer_config(&home, Some(&executable))
+                .map_err(|_| {
+                    refusal(
+                        Configuration,
+                        "reviewer_config",
+                        "reviewer_config_unwritable",
+                        &["a writable reviewer configuration"],
+                        "the mcode reviewer configuration could not be prepared",
+                    )
+                });
+        }
+        if cfg!(windows) {
+            // There `prepare_hub_home` copies the login, so preflight only looks
+            // at what already exists. A missing home is created by the launch.
+            let homes = self.state.join("hub-homes");
+            let name = reviewer_cli_name(spec.vendor).ok_or_else(home_unusable)?;
+            for dir in [homes.join(name), homes] {
+                match std::fs::symlink_metadata(&dir) {
+                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(home_unusable()),
+                }
+            }
+            return Ok(());
+        }
+        // The launch's own step: it links the login and never reads its content.
+        match polyclave_adapters::prepare_hub_home(&self.state, spec.vendor) {
+            Ok(_) => Ok(()),
+            Err(
+                polyclave_adapters::Error::LoginNeedsRelink
+                | polyclave_adapters::Error::LoginUnavailable,
+            ) => Err(refusal(
+                Credential,
+                "login",
+                "login_unusable",
+                &["a linked reviewer login"],
+                "the reviewer's isolated login is unavailable or must be relinked",
+            )),
+            Err(_) => Err(home_unusable()),
+        }
     }
 
     fn resolve_provider(
@@ -1756,6 +2053,23 @@ impl ReviewerExecutor for HostReviewerExecutor {
         } else {
             Err(Error::Credential)
         }
+    }
+
+    fn preflight_combination(&self, spec: &ReviewerSpec) -> Result<(), ReviewerPreflightFailure> {
+        self.checked_combination(spec).map(|_| ())
+    }
+
+    fn preflight_reviewer(
+        &self,
+        spec: &ReviewerSpec,
+    ) -> Result<ReviewerPreflight, ReviewerPreflightFailure> {
+        let served_by_api = self.checked_combination(spec)?;
+        if !served_by_api {
+            self.checked_cli_launch(spec)?;
+        }
+        Ok(ReviewerPreflight {
+            remote_capability: RemoteCapability::NotChecked,
+        })
     }
 
     fn run_review<'a>(
@@ -5411,14 +5725,7 @@ impl Hub {
                     .blind_seats
                     .iter()
                     .cloned()
-                    .map(|p| ReviewerSpec {
-                        vendor: p.vendor,
-                        model: p
-                            .model
-                            .filter(|m| !m.trim().is_empty())
-                            .unwrap_or_else(|| "default".to_owned()),
-                        reasoning_effort: p.reasoning_effort,
-                    })
+                    .map(preset_reviewer)
                     .collect())
             }
             None => {
@@ -5429,14 +5736,7 @@ impl Hub {
                     .into_iter()
                     .find(|p| p.role == AgentRole::Reviewer);
                 if let Some(p) = preset {
-                    return Ok(vec![ReviewerSpec {
-                        vendor: p.vendor,
-                        model: p
-                            .model
-                            .filter(|m| !m.trim().is_empty())
-                            .unwrap_or_else(|| "default".to_owned()),
-                        reasoning_effort: p.reasoning_effort,
-                    }]);
+                    return Ok(vec![preset_reviewer(p)]);
                 }
                 let mut reviewers = self.resolve_default_reviewers(&run.repo_cwd)?;
                 if reviewers.is_empty() {
@@ -6367,6 +6667,18 @@ fn derive_job_work_list(
         }
     }
     parts.join("\n\n")
+}
+
+/// The seat a gate runs for a saved preset.
+fn preset_reviewer(preset: polyclave_proto::RolePresetDto) -> ReviewerSpec {
+    ReviewerSpec {
+        vendor: preset.vendor,
+        model: preset
+            .model
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "default".to_owned()),
+        reasoning_effort: preset.reasoning_effort,
+    }
 }
 
 fn suggested_pr_gate_reviewer(author: Vendor) -> polyclave_proto::PrGateReviewerDto {
