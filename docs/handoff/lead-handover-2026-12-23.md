@@ -1,5 +1,7 @@
 # Handover to the new external lead · AGY Neon · 2026-12-23 UTC
 
+> 2026-12-24 更新：本页保留历史操作清单。当前角色、模型、语言和范围以 [NEXT](../../NEXT.md) 为准。DeepSeek Flash Max 为唯一内部 Hub，Neon 外部监督，旧的外部主控接管步骤和合并权限不自动恢复。
+
 The user moves the external lead from Claude to `gemini-4-neon-medium` in agy (2026-12-22, local date). Reasons: save the Claude quota for Workers, and see how higher-tier Workers do against the former ones. Development is **paused** until the user tells the new lead to start.
 
 Read in this order: this file, [AGENTS.md](../../AGENTS.md), [NEXT.md](../../NEXT.md), the [stage 1 work list](../superpowers/plans/2026-12-23-stage1-single-repo-delivery.md), the end of [HANDOFF.md](../../HANDOFF.md). Reply to the user in Chinese. Repository docs, commit messages and Run instructions stay in English.

@@ -124,7 +124,11 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | Stage 0: notification recovery, build cache reclaim, CI speed, maintenance effect, weekly suggestions, worktree reclaim, disk limit, CI split, Chrome updater. [Stage 0 report](docs/handoff/stage0-report-2026-12-22.md) | 2026-12-22 | [Stage 0](docs/handoff/stage0-2026-12-22.md) |
 | Stage 1: wake of the external lead | 2026-12-23 | [Stage 1](docs/handoff/stage1-2026-12-23.md) |
 
-## Current state (2026-12-23 UTC)
+## Current state (2026-12-24 UTC)
+
+阶段 2.5 代码头 7fea0d19，验收待整改。按 [NEXT](NEXT.md) 和 [七票对账](#stage-25-closeout) 接手。唯一内部 Hub 为 DeepSeek Flash Max，Neon 只做外部监督。下方旧记录保留当时的角色和版本，旧指令不续期。
+
+## Historical state (2026-12-23 UTC)
 
 **Paused — Stage 2 (`autonomous stage progression`) code, rework, independent re-reviews, live daemon rebuild, and D15 retrospective are complete on `main` (`aefeb0e9` code / `14e5c596` lessons); awaiting user confirmation before entering Stage 3.**
 
@@ -200,3 +204,23 @@ MERGED (fast-forward to `ab058924`, conflict-free cherry-pick of `6e435f59` onto
 | F11 blind-view route filter, F13 `DurableAlert`, lazy 6h archive / 15m compaction, live SQLite stage report caller, `run_telemetry.rs` | **Engine Ready** | Implemented and unit-tested (`143+` hub tests), production callers deferred to Stage 3 |
 | F15 5 consecutive real `JobBranch` deliveries without manual merge | **Open EvidenceGap (`0/5`)** | High-risk 2-seat heterogeneity blocked by Codex `review_only` offline; never faked |
 | F16/F17 live rebuilt daemon & migration | **F16 Verified / F17 Partially Open** | Rebuilt signed `aefeb0e9` (PID `91137`) live-verified for migrations, MCP control mode, checks, memory-brief, and stage-control auth; live multi-ticket autonomous stage run deferred to supervised Stage 3 |
+
+## Stage 2.5 closeout
+
+2026-12-24 UTC · 63b938d1..7fea0d19 · 两轮独立评审均为 REQUEST CHANGES。首轮接触过部分 Hub 转述，盲审独立性受限；第二轮确认现有 Owner 结算入口和按候选检查 CI 的路径。补充 S25-16，stage_delivery.rs 中固定提交者用于生产 cherry-pick。详见 [路线](docs/superpowers/plans/v5/58-roadmap.md) 与 [D28](docs/superpowers/specs/v5/28-review-sampling.md)。
+
+| 票 | 已合入内容 | 合入 SHA | 现场核对方式 |
+|---|---|---|---|
+| ta9cc16d9 | 一次性门禁审查与唤醒 | 755f679e | 外部快进，Owner 对账 |
+| t41940479 | 宿主准备和重放 | eb407011 | 外部快进，Owner 对账 |
+| t95db87e0 | 重放身份与结算 | 8ee33241 | 外部快进，Owner 对账 |
+| tff26e53d | 基础设施故障分类 | f4fdee92 | PR #3，待修复后正常结算 |
+| tc1fa154b | DSH 完整回复 | 5ce2da35 | 外部快进，Owner 对账 |
+| t2b4f2dd4 | Codex 只读连接 | 3d3d3ca1 | 外部快进，Owner 对账 |
+| t0d01e28c | Run 用量落库 | 7fea0d19 | 外部快进，Owner 对账 |
+
+- 文档更新前七票均 active，无 pending/running Run。六张快进票逐一核对实际身份、完整 SHA、Run 和 main 祖先关系，再通过 POST /api/tickets/{id}/settle-lead-merge 结算并读回。此处只记录待办，未执行。遇新阻塞保留证据。
+- 首票原始分支有外部建分支介入。rfef754ab → 重放 e3ae7fb6 → r09c97188 → g32baab9c，候选 3e26fe57 由宿主合入。检查旧 g26f6fe5f、gb302387c、gd8afc845、g99d071e9，最后一个在旧 PR #2 关闭后仍待批准，禁止直接批准。按 D40 针对可证明已被取代的记录处理，保留失败原貌。不能直接改库或取消顶替完成。
+- 历史宿主合并一次，首票未结，之后三次外部快进，F15 连续 0/5。F16 按版本核对；F17 的 Manager 隔离、线程丢失重建、多票终点和进程恢复各自待证。没有真实阶段授权数据时不能把对话暂停当作硬停止。
+- 运行快照为 internal_hub、epoch 5、DeepSeek Flash Max。原守护进程来自开发目录，须在切换前复核。Run 遥测已接入，快照时零行，部署后没有新 Run。真实长回复、联网审查、故障分类和遥测留待获批真实任务取证。监督消息数不直接代表干预次数。
+- 收尾后交接实际新基线、各票与门禁终态、增量审查、实机验收和回退点、D15 复盘、外部干预和剩余缺口。没有阶段 3 授权。

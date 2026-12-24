@@ -1,5 +1,7 @@
 # Polyclave v5　架构与执行优化设计集
 
+2026-12-24 · 阶段 2.5 待收尾 · [六项决定](11-decisions.md) · [结算](40-delivery-recovery.md) · [事件与运行版本](50-durable-execution.md) · [审查与验证](28-review-sampling.md) · [外部干预统计](52-evidence-and-efficiency.md) · [路线与验收](../../plans/v5/58-roadmap.md)。以下保留历史设计记录。
+
 2026-12-22 04:00-05:00 · 第四轮评审结束 · [用户决定](11-decisions.md#第四轮评审后的决定) · [首版代码健康](28-review-sampling.md) · [分账预算](19-budget.md) · [维护效果与通知](43-resource-management.md) · [构建缓存](13-storage.md) · [逐张集成](08-merge.md) · [验收触发](34-manager-acceptance.md) · [路线](../../plans/v5/58-roadmap.md)。集中设计评审结束，恢复按阶段开发。
 
 2026-12-22 03:02-05:00 · 基线 `f377dee7` · [阶段交付](08-merge.md) · [磁盘上限](13-storage.md) · [阶段授权](17-authorization.md) · [共享预算](19-budget.md) · [无人值守](43-resource-management.md) · [职责与回执](50-durable-execution.md) · [阶段简报](54-project-documents.md)（设计目标，新增能力待实现和验证）。
