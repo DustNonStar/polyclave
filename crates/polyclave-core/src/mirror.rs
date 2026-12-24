@@ -129,6 +129,8 @@ pub struct JobBranchUpdate<'a> {
 /// See [`MirrorManager::job_branch_scratch`].
 pub struct JobBranchScratch {
     path: PathBuf,
+    /// The committer set in the user's repository, if it is a noreply identity.
+    repo_committer: Option<GitIdentity>,
 }
 
 impl JobBranchScratch {
@@ -141,6 +143,30 @@ impl Drop for JobBranchScratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// Name and email.
+type GitIdentity = (String, String);
+
+/// Written when neither the source commit nor the repository has a usable one.
+const FALLBACK_COMMITTER: (&str, &str) = ("Polyclave Hub", "noreply@github.com");
+
+/// The identity, if `scripts/privacy-scan.sh` accepts it in a commit header and
+/// it shows no other address: `…@users.noreply.github.com` or exactly
+/// `noreply@github.com`, and no `@` in the name.
+fn noreply_identity(name: &str, email: &str) -> Option<GitIdentity> {
+    let allowed = email == "noreply@github.com"
+        || email
+            .strip_suffix("@users.noreply.github.com")
+            .is_some_and(|user| {
+                !user.is_empty()
+                    && user
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._%+-[]".contains(&b))
+            });
+    // Git refuses a name made only of punctuation.
+    let named = name.chars().any(char::is_alphanumeric) && !name.contains('@');
+    (allowed && named).then(|| (name.to_owned(), email.to_owned()))
 }
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -993,13 +1019,17 @@ impl MirrorManager {
             alternates.push_str(&objects);
             alternates.push('\n');
         }
+        let repo_committer = self.configured_noreply_committer(&repo)?;
         let path = self
             .root
             .join("commit-stage")
             .join(format!("job-{}", uuid::Uuid::new_v4().simple()));
         create_private_dir(&path)?;
         // Owned from here on, so every early return removes the directory.
-        let scratch = JobBranchScratch { path };
+        let scratch = JobBranchScratch {
+            path,
+            repo_committer,
+        };
         self.require(
             &scratch.path,
             ["init", "-q", "--template=", "--initial-branch=scratch"],
@@ -1042,6 +1072,23 @@ impl MirrorManager {
         Ok(scratch)
     }
 
+    /// The committer in the repository's own Git settings (`committer.*` before
+    /// `user.*`, as Git does), if it is a noreply identity. The user's global
+    /// settings are not read.
+    fn configured_noreply_committer(&self, repo: &Path) -> Result<Option<GitIdentity>> {
+        let setting = |field: &str| -> Result<String> {
+            for section in ["committer", "user"] {
+                let key = format!("{section}.{field}");
+                let out = self.git(repo, ["config", "--local", "--get", key.as_str()])?;
+                if out.status.success() {
+                    return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+                }
+            }
+            Ok(String::new())
+        };
+        Ok(noreply_identity(&setting("name")?, &setting("email")?))
+    }
+
     /// Where `source_sha` left the history of `base_sha`: `base_sha` itself when
     /// the source already descends from it. Refuses a source with nothing ahead
     /// of the base, and histories without one single fork point.
@@ -1077,8 +1124,11 @@ impl MirrorManager {
     /// Cherry-picks `commits` (the complete linear range after `fork_sha`,
     /// oldest first) onto `base_sha` inside the scratch and returns the new head.
     ///
-    /// Each commit keeps its author and message. The committer is fixed and
-    /// keeps the original commit time, so the same replay gives the same SHA.
+    /// Each commit keeps its author, message and commit time, and its committer
+    /// if that is a noreply identity. Otherwise the committer is the noreply
+    /// identity set in the repository, or else [`FALLBACK_COMMITTER`]: a replay
+    /// never writes a personal committer address. Nothing depends on the clock,
+    /// so the same replay with the same settings gives the same SHA.
     pub fn replay_job_commits(
         &self,
         scratch: &JobBranchScratch,
@@ -1091,22 +1141,31 @@ impl MirrorManager {
             return Err(GitError::Invalid("no commits to replay"));
         }
         let dir = scratch.path.as_path();
-        let mut times = Vec::with_capacity(commits.len());
+        let mut committers = Vec::with_capacity(commits.len());
         let mut parent = fork_sha;
         for sha in commits {
             validate_oid(sha)?;
-            let line = self.require(
+            let text = self.require(
                 dir,
-                ["show", "-s", "--format=%ct %P", sha.as_str()],
+                ["show", "-s", "--format=%ct %P%n%cn%n%ce", sha.as_str()],
                 "read source commit",
             )?;
-            let (time, parents) = line
+            // An empty name or email may be missing at the end.
+            let mut lines = text.lines();
+            let mut line = || lines.next().unwrap_or_default();
+            let (time, parents) = line()
                 .split_once(' ')
                 .ok_or(GitError::Invalid("source range is not linear"))?;
             if parents != parent {
                 return Err(GitError::Invalid("source range is not linear"));
             }
-            times.push(time.to_owned());
+            let (name, email) = noreply_identity(line(), line())
+                .or_else(|| scratch.repo_committer.clone())
+                .unwrap_or_else(|| {
+                    let (name, email) = FALLBACK_COMMITTER;
+                    (name.to_owned(), email.to_owned())
+                });
+            committers.push((name, email, format!("@{time} +0000")));
             parent = sha;
         }
         let no_system = ("GIT_ATTR_NOSYSTEM", "1");
@@ -1118,15 +1177,14 @@ impl MirrorManager {
         if !checkout.status.success() {
             return Err(GitError::Command("check out the base commit"));
         }
-        for (sha, time) in commits.iter().zip(&times) {
-            let date = format!("@{time} +0000");
+        for (sha, (name, email, date)) in commits.iter().zip(&committers) {
             let picked = self.git_with_env(
                 dir,
                 &[
                     no_system,
-                    ("GIT_COMMITTER_NAME", "Polyclave Hub"),
-                    ("GIT_COMMITTER_EMAIL", "hub@example.invalid"),
-                    ("GIT_COMMITTER_DATE", &date),
+                    ("GIT_COMMITTER_NAME", name),
+                    ("GIT_COMMITTER_EMAIL", email),
+                    ("GIT_COMMITTER_DATE", date),
                 ],
                 [
                     "cherry-pick",
@@ -3160,15 +3218,26 @@ exec "{}" "$@"
         assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Interrupted);
     }
 
-    /// The mirror alone holds two commits on top of `fork`; `main` moved on by
-    /// one unrelated commit. Returns fork, first, source and main.
-    fn replay_fixture() -> (
+    type ReplayFixture = (
         tempfile::TempDir,
         super::MirrorManager,
         std::path::PathBuf,
         std::path::PathBuf,
         [String; 4],
-    ) {
+    );
+
+    /// The mirror alone holds two commits on top of `fork`; `main` moved on by
+    /// one unrelated commit. Returns fork, first, source and main.
+    fn replay_fixture() -> ReplayFixture {
+        replay_fixture_with(&[], &[])
+    }
+
+    /// [`replay_fixture`] with extra local Git settings for the user's
+    /// repository and for the one that writes the source commits.
+    fn replay_fixture_with(
+        repo_config: &[(&str, &str)],
+        source_config: &[(&str, &str)],
+    ) -> ReplayFixture {
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let mgr = super::MirrorManager::new(temp.path()).unwrap();
@@ -3186,13 +3255,16 @@ exec "{}" "$@"
             git(dir, &["rev-parse", "HEAD"])
         };
         git(mirror, &["init", "--bare", "--template="]);
-        for dir in [&*repo, &*work] {
+        for (dir, extra) in [(&*repo, repo_config), (&*work, source_config)] {
             git(dir, &["init", "-b", "main", "--template="]);
             for (key, value) in [
                 ("core.autocrlf", "false"),
                 ("user.name", "Test"),
                 ("user.email", "test@example.invalid"),
-            ] {
+            ]
+            .iter()
+            .chain(extra)
+            {
                 git(dir, &["config", key, value]);
             }
         }
@@ -3294,6 +3366,151 @@ exec "{}" "$@"
         )
         .unwrap();
         assert_eq!(residue(&mgr, &repo), before);
+    }
+
+    /// Replays source commits with this committer twice and returns the
+    /// committer of the new commits. All else about them must match the source.
+    fn replayed_committer(
+        repo_config: &[(&str, &str)],
+        (name, email): (&str, &str),
+    ) -> (String, ReplayFixture, super::JobBranchScratch, String) {
+        let fixture = replay_fixture_with(
+            repo_config,
+            &[
+                ("author.name", "Source Author"),
+                ("author.email", "7+author@users.noreply.github.com"),
+                ("committer.name", name),
+                ("committer.email", email),
+            ],
+        );
+        let (_, mgr, repo, mirror, [fork, first, source, main]) = &fixture;
+        let commits = [first.clone(), source.clone()];
+        let replay = || {
+            let scratch = mgr.job_branch_scratch(repo, mirror).unwrap();
+            let head = mgr
+                .replay_job_commits(&scratch, main, fork, &commits)
+                .unwrap();
+            (scratch, head)
+        };
+        let (scratch, head) = replay();
+        assert_eq!(replay().1, head, "the same replay gives the same SHA");
+        let git = |args: &[&str]| {
+            let out = mgr.git(scratch.path(), args).unwrap();
+            assert!(out.status.success() && !out.stdout.is_empty(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let committer = "--format=%cn <%ce>";
+        let replayed = [format!("{head}^"), head.clone()];
+        for (old, new) in commits.iter().zip(&replayed) {
+            // Author with date, commit time, message and the change itself.
+            for format in ["--format=%an <%ae> %ad", "--format=%ct", "--format=%B"] {
+                assert_eq!(
+                    git(&["show", "-s", format, new]),
+                    git(&["show", "-s", format, old])
+                );
+            }
+            assert_eq!(
+                git(&["diff", &format!("{new}^"), new, "--"]),
+                git(&["diff", &format!("{old}^"), old, "--"])
+            );
+        }
+        let identity = git(&["show", "-s", committer, &head]);
+        assert_eq!(git(&["show", "-s", committer, &replayed[0]]), identity);
+        (identity.trim_end().to_owned(), fixture, scratch, head)
+    }
+
+    const SOURCE_NOREPLY: (&str, &str) = ("Source Bot", "42+bot[bot]@users.noreply.github.com");
+    const PERSONAL: (&str, &str) = ("Person", "person@example.com");
+    const REPO_NOREPLY_ID: (&str, &str) = ("Repo Owner", "9+owner@users.noreply.github.com");
+    const REPO_NOREPLY: [(&str, &str); 2] = [
+        ("user.name", REPO_NOREPLY_ID.0),
+        ("user.email", REPO_NOREPLY_ID.1),
+    ];
+
+    #[test]
+    fn job_branch_replay_keeps_a_noreply_source_committer() {
+        for (name, email) in [SOURCE_NOREPLY, ("GitHub", "noreply@github.com")] {
+            let (identity, ..) = replayed_committer(&REPO_NOREPLY, (name, email));
+            assert_eq!(identity, format!("{name} <{email}>"));
+        }
+    }
+
+    #[test]
+    fn job_branch_replay_never_writes_a_personal_committer_email() {
+        let owner = "Repo Owner <9+owner@users.noreply.github.com>";
+        let fallback = "Polyclave Hub <noreply@github.com>";
+        // Git prefers `committer.*` to `user.*`, so a personal one there counts.
+        let personal_repo = [
+            REPO_NOREPLY[0],
+            REPO_NOREPLY[1],
+            ("committer.email", PERSONAL.1),
+        ];
+        for (repo, source, expected) in [
+            (&REPO_NOREPLY[..], PERSONAL, owner),
+            // The address may also hide in the name.
+            (&REPO_NOREPLY[..], (PERSONAL.1, SOURCE_NOREPLY.1), owner),
+            (&[][..], PERSONAL, fallback),
+            (&personal_repo[..], PERSONAL, fallback),
+        ] {
+            let (identity, ..) = replayed_committer(repo, source);
+            assert_eq!(identity, expected, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn job_branch_committer_must_be_a_real_noreply_identity() {
+        use super::noreply_identity;
+        let (name, email) = super::FALLBACK_COMMITTER;
+        for (name, email) in [SOURCE_NOREPLY, REPO_NOREPLY_ID, (name, email)] {
+            let kept = Some((name.to_owned(), email.to_owned()));
+            assert_eq!(noreply_identity(name, email), kept);
+        }
+        // Built here, since the scanner refuses lookalikes in this file as well.
+        let (prefixed, suffixed) = (format!("other-{email}"), format!("{email}.example.com"));
+        for email in [
+            "",
+            "hub@example.invalid",
+            &prefixed,
+            &suffixed,
+            &email.to_uppercase(),
+            "@users.noreply.github.com",
+            "person@example.com@users.noreply.github.com",
+            "person example@users.noreply.github.com",
+        ] {
+            assert_eq!(noreply_identity("Person", email), None, "{email}");
+        }
+        for name in ["", " ", "...", PERSONAL.1] {
+            assert_eq!(noreply_identity(name, email), None, "{name}");
+        }
+    }
+
+    /// The real scanner, which must pass before a push, judges the new commits.
+    #[cfg(unix)]
+    #[test]
+    fn job_branch_replay_passes_the_privacy_scan() {
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/privacy-scan.sh");
+        for committer in [SOURCE_NOREPLY, PERSONAL] {
+            let (_, fixture, scratch, head) = replayed_committer(&[], committer);
+            let [fork, _, source, main] = &fixture.4;
+            let scan = |base: &str, head: &str| {
+                std::process::Command::new("sh")
+                    .arg(&script)
+                    .args([base, head])
+                    .current_dir(scratch.path())
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .output()
+                    .unwrap()
+            };
+            let replay = scan(main, &head);
+            let errors = String::from_utf8_lossy(&replay.stderr);
+            assert!(replay.status.success(), "{errors}");
+            assert!(String::from_utf8_lossy(&replay.stdout).contains("privacy-scan: clean"));
+            // Control: the source range itself is judged by its own committer.
+            let expected = i32::from(committer == PERSONAL);
+            assert_eq!(scan(fork, source).status.code(), Some(expected));
+        }
     }
 
     #[test]

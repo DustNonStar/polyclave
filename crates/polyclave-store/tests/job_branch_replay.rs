@@ -1,5 +1,6 @@
 //! Registration of host-replayed job branch commits.
-use polyclave_store::{Error, Store};
+use polyclave_proto::{PrGateDto, PrGateStatus, ScmPolicy};
+use polyclave_store::{Delivery, Error, GateSettlement, NewJobBranchPrGate, Store};
 
 fn sha(c: char) -> String {
     c.to_string().repeat(40)
@@ -148,4 +149,157 @@ fn an_older_ledger_gains_the_table_and_reopening_keeps_its_rows() {
     drop(store);
     let store = Store::open(&path).unwrap();
     assert_eq!(store.ticket_replays("ta").unwrap(), before);
+}
+
+/// The source `aaa…` of `ta` was replayed as `111…` on `000…`, and a job branch
+/// gate of that head was approved. With `merge` it is also merged: locally by
+/// fast-forward, or by a hosted PR that GitHub squashed. `change` runs last.
+fn replayed_gate(
+    policy: ScmPolicy,
+    merge: bool,
+    change: &str,
+) -> (tempfile::TempDir, Store, PrGateDto) {
+    let (dir, store) = setup();
+    let (base, head) = (sha('0'), sha('1'));
+    assert!(store
+        .register_ticket_replay("ta", "ra", &sha('a'), &base, &head)
+        .unwrap());
+    let gate = store
+        .create_job_branch_pr_gate(
+            NewJobBranchPrGate {
+                run_id: "ra".into(),
+                ticket_id: "ta".into(),
+                repo_slug: "org/repo".into(),
+                job_branch: "lead/job".into(),
+                base_branch: "main".into(),
+                base_sha: base,
+                head_sha: head.clone(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(policy),
+            None,
+        )
+        .unwrap();
+    let hosted = policy != ScmPolicy::LocalOnly;
+    if hosted {
+        store
+            .record_pr_opened(&gate.id, 42, "https://example.invalid/42")
+            .unwrap();
+    }
+    let mut gate = store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+        .unwrap();
+    if hosted {
+        gate = store.approve_pr_gate(&gate.id, &head).unwrap();
+    }
+    if merge && hosted {
+        let delivery = Delivery::Hosted {
+            repo_slug: "org/repo".into(),
+            pr: 42,
+            merger: None,
+            observed: false,
+        };
+        let settlement = GateSettlement::new(&gate, delivery, None);
+        let (merged, anomaly) = store
+            .checkpoint_delivery(&gate, settlement, Some(&sha('5')), None)
+            .unwrap();
+        assert_eq!(anomaly, None);
+        gate = merged;
+    } else if merge {
+        gate = store
+            .record_local_job_branch_merged(&gate.id, &head, &head, "local")
+            .unwrap();
+    }
+    assert_eq!(gate.status == PrGateStatus::Merged, merge);
+    let change = change.to_owned();
+    store
+        .write(move |db| Ok(db.execute_batch(&change)?))
+        .unwrap();
+    (dir, store, gate)
+}
+
+fn ticket_status(store: &Store, ticket: &'static str) -> String {
+    store
+        .read(move |db| {
+            Ok(
+                db.query_row("SELECT status FROM tickets WHERE id=?1", [ticket], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap()
+}
+
+const POLICIES: [ScmPolicy; 2] = [ScmPolicy::LocalOnly, ScmPolicy::SingleAccount];
+
+#[test]
+fn a_merged_replay_closes_its_ticket() {
+    for policy in POLICIES {
+        for change in [
+            "",
+            // An earlier Run that the source was built on landed with it.
+            "UPDATE runs SET ticket_id='ta', result_sha='base', base_sha='older' WHERE id='rb'",
+        ] {
+            let (_dir, store, _) = replayed_gate(policy, true, change);
+            assert_eq!(store.close_ticket("ta", "done").unwrap().status, "done");
+
+            let (_dir, store, gate) = replayed_gate(policy, true, change);
+            store.auto_close_ticket_for_gate(&gate).unwrap();
+            assert_eq!(ticket_status(&store, "ta"), "done", "{policy:?} {change}");
+            assert_eq!(ticket_status(&store, "tb"), "active");
+        }
+    }
+}
+
+#[test]
+fn a_replay_without_its_exact_merged_delivery_keeps_the_ticket_open() {
+    let blocked = |policy, merge, change: &str| {
+        let (_dir, store, gate) = replayed_gate(policy, merge, change);
+        store.auto_close_ticket_for_gate(&gate).unwrap();
+        let refused = store.close_ticket("ta", "done");
+        assert!(
+            matches!(refused, Err(Error::Refused(_))),
+            "{policy:?} {change}: {refused:?}"
+        );
+        assert_eq!(ticket_status(&store, "ta"), "active");
+    };
+    let (b, c) = (sha('b'), sha('c'));
+    for policy in POLICIES {
+        blocked(policy, false, "");
+        for change in [
+            "DELETE FROM ticket_replay_commits",
+            // Registered for another Ticket, alone or with that Ticket's source.
+            "UPDATE ticket_replay_commits SET ticket_id='tb'",
+            &format!(
+                "UPDATE ticket_replay_commits
+                 SET ticket_id='tb', source_run_id='rb', source_sha='{b}'"
+            ),
+            &format!("UPDATE ticket_replay_commits SET replay_sha='{c}'"),
+            "UPDATE ticket_replay_commits SET source_run_id='rb'",
+            &format!("UPDATE ticket_replay_commits SET source_sha='{c}'"),
+            // The Run has another result than the replayed one.
+            &format!("UPDATE runs SET result_sha='{c}' WHERE id='ra'"),
+            "UPDATE runs SET base_branch='release' WHERE id='ra'",
+            "UPDATE runs SET result_source='user', resolution='accept' WHERE id='ra'",
+            "UPDATE pr_gates SET merger_anomaly='held'",
+            "UPDATE pr_gates SET merged_sha=NULL",
+            // Other work of this Ticket that the replay does not contain.
+            "UPDATE runs SET ticket_id='ta' WHERE id='rb'",
+            "UPDATE runs SET ticket_id='ta', status='needs_review' WHERE id='rb'",
+            "UPDATE runs SET ticket_id='ta', status='running' WHERE id='rb'",
+        ] {
+            blocked(policy, true, change);
+        }
+    }
+    // A local merge must land the replay itself; a hosted one needs its journal.
+    let moved = format!("UPDATE pr_gates SET merged_sha='{c}'");
+    blocked(ScmPolicy::LocalOnly, true, &moved);
+    for change in [
+        "UPDATE pr_gates SET settlement_json=NULL",
+        "UPDATE pr_gates SET settlement_json=json_set(settlement_json,'$.head','other')",
+        "UPDATE pr_gates SET pr_number=43",
+    ] {
+        blocked(ScmPolicy::SingleAccount, true, change);
+    }
 }

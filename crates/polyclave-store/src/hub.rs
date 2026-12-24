@@ -1387,6 +1387,7 @@ impl Store {
         // A manual acceptance, or a sibling's merge, cannot vouch for a candidate.
         // A local job merge must land the reviewed head itself. GitHub may squash,
         // so there the settlement journal of that PR and head is the proof.
+        // A head that the host replayed stands for its registered source result.
         let unresolved: bool = db.query_row(
             "WITH RECURSIVE settled_job_runs(ticket_id, run_id, base_branch, job_branch, base_sha) AS (
                 SELECT g.ticket_id, r.id, g.base_branch, COALESCE(g.job_branch, g.branch), r.base_sha
@@ -1394,7 +1395,10 @@ impl Store {
                 JOIN runs r ON r.ticket_id=g.ticket_id
                 WHERE g.ticket_id=?1 AND g.kind='job_branch' AND g.status='merged'
                   AND g.merger_anomaly IS NULL
-                  AND r.result_sha=g.head_sha
+                  AND (r.result_sha=g.head_sha OR EXISTS (
+                      SELECT 1 FROM ticket_replay_commits p
+                      WHERE p.ticket_id=g.ticket_id AND p.replay_sha=g.head_sha
+                        AND p.source_run_id=r.id AND p.source_sha=r.result_sha))
                   AND (g.merged_sha=g.head_sha OR (
                       g.scm_policy IS NOT 'local_only' AND g.merged_sha IS NOT NULL
                       AND CASE WHEN json_valid(g.settlement_json) THEN
