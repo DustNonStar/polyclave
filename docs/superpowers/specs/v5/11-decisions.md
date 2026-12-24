@@ -147,3 +147,16 @@ S4-C66 选 A。先恢复指定流程，再按现有策略批准。暂停期间�
 ## 2026-12-24　Agent CLI 运行版本与配置变化
 
 用户确认将 CLI 版本记录及异常前后配置比较扩展到各模型调用入口，复用 [D52 §15](52-evidence-and-efficiency.md) 与 [D50 §15](50-durable-execution.md)。区分安装变化和实际调用版本，不把时间相关性当作故障根因。与 Hub、圆桌沟通设计同分支保存，阶段 2.5 收尾后一起合入，不增加当前整改范围。
+
+## 2026-12-24　pstack 调研的八项决定（设计已确认，实施待验）
+
+参考 pstack v0.15.51（调研快照 3f7f415a），按能力吸收。产品不依赖全套安装。以下决定与此前沟通辅助和 CLI 诊断在同一独立分支保存，阶段 2.5 收尾后再一起合入。见[实施顺序](../../plans/v5/58-roadmap.md)。
+
+1. [D02](02-roundtable.md) 按需澄清，明确需求直接继续。
+2. [D02](02-roundtable.md) 固定每轮共同材料，独立提案与采纳分开。
+3. [D03](03-tools.md) 独立安装、记录来源与触发范围。取代原本机 Skill 自动导入约定，仅用户主动接入 CC Switch 才处理外部管理。MCP 规则不变。
+4. [D41](41-timeline-and-feedback.md) 宿主生成离开期间摘要，允许追溯决定。
+5. [D15](15-memory-curation.md) 优先将重复经验落实为工程约束并验证反例。
+6. [D28](28-review-sampling.md) 现有角色复核失败前提与影响范围，后接 [D38](38-code-intelligence.md)。
+7. [D34](34-manager-acceptance.md) 关联候选、产物、运行版本、真实操作和独立结果。
+8. [D39](39-workflows-and-mail.md) 复用现有预设，选择排查、缺陷和复杂功能步骤。按 [D52](52-evidence-and-efficiency.md) 实测收益。
