@@ -287,6 +287,7 @@ impl Store {
                 "DELETE FROM pr_reviews WHERE pr_gate_id IN (SELECT id FROM pd_gates)",
                 "DELETE FROM pr_gate_checks WHERE pr_gate_id IN (SELECT id FROM pd_gates)",
                 "DELETE FROM pr_gate_fix_commits WHERE pr_gate_id IN (SELECT id FROM pd_gates)",
+                "DELETE FROM ticket_replay_commits WHERE ticket_id IN (SELECT id FROM pd_tickets)",
                 "DELETE FROM council_proposals WHERE council_id IN (SELECT id FROM pd_councils)",
                 "DELETE FROM council_checkpoints WHERE council_id IN (SELECT id FROM pd_councils)",
                 "DELETE FROM councils WHERE id IN (SELECT id FROM pd_councils)",

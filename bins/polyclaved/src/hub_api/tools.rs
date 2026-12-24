@@ -2,6 +2,7 @@
 use super::host_grants::checked_tool_list;
 use super::host_grants::HostRole;
 use super::*;
+use polyclave_core::mirror::{JobBranchUpdate, MirrorManager};
 use polyclave_hub::{
     council::{start_council as run_start_council, CouncilOptions},
     pr_gate::ReviewerSpec,
@@ -16,6 +17,7 @@ fn is_hub_control_write_tool(name: &str) -> bool {
         "create_or_update_ticket"
             | "dispatch_task"
             | "start_council"
+            | "prepare_job_branch"
             | "run_pr_gate"
             | "dispatch_remote"
     )
@@ -662,6 +664,11 @@ impl Hub {
                 }
                 Ok(out)
             }
+            "prepare_job_branch" => self.prepare_job_branch(
+                caller,
+                &scope,
+                serde_json::from_value(args).map_err(|_| Error::Policy)?,
+            ),
             "memory_commit" | "memory_supersede" | "memory_archive" => {
                 let curate =
                     MemoryCurator::for_host(self.store.clone(), repo.to_owned(), Curator::Hub);
@@ -674,6 +681,200 @@ impl Hub {
             }
             _ => Err(Error::Policy),
         }
+    }
+
+    /// The Run's exact R1-verified commit, if this Hub session may turn it into
+    /// a job branch now. Ids that belong to another session, project or Ticket
+    /// all read the same, so that a caller cannot probe for them.
+    fn job_branch_source(
+        &self,
+        caller: &ToolScope,
+        scope: &RepoScope,
+        req: &PrepareJobBranchTool,
+    ) -> HubResult<(polyclave_proto::RunDto, String)> {
+        self.check_external_hub_write_guard_sync(caller, "prepare_job_branch")?;
+        if self.store.pause_state().map_err(|_| Error::Store)?.paused {
+            return Err(Error::Refused("the host is paused".into()));
+        }
+        let unknown = || Error::Refused(UNKNOWN_JOB_SOURCE.into());
+        let missing = |err| match err {
+            StoreError::NotFound => unknown(),
+            _ => Error::Store,
+        };
+        let (role, session_repo, _) = self.store.hub_scope(&caller.session).map_err(missing)?;
+        let (ticket, _) = self
+            .store
+            .hub_ticket_mandate(&req.ticket_id)
+            .map_err(missing)?;
+        let run = self.runs.get(&req.run_id).map_err(missing)?;
+        if role != "hub"
+            || ticket.hub != caller.session
+            || run.hub_session_id != caller.session
+            || run.ticket_id != ticket.id
+            || [&session_repo, &ticket.repo, &run.repo_cwd]
+                .into_iter()
+                .any(|repo| scope.matches_requested(FsPath::new(repo)).is_err())
+        {
+            return Err(unknown());
+        }
+        if ticket.status != "active" {
+            return Err(Error::Refused(format!(
+                "the ticket is not active (status: {})",
+                ticket.status
+            )));
+        }
+        let source = verified_result_sha(&self.runs, &run).map_err(|_| {
+            Error::Refused(
+                "the run has no R1-verified result: the host must have accepted a receipt for this exact commit (a hand accept is not a receipt)".into(),
+            )
+        })?;
+        Ok((run, source))
+    }
+
+    fn prepare_job_branch(
+        &self,
+        caller: &ToolScope,
+        scope: &RepoScope,
+        req: PrepareJobBranchTool,
+    ) -> HubResult<Value> {
+        let refused = |err: polyclave_core::GitError| Error::Refused(err.to_string());
+        let (git, repo) = (&self.runs.git, scope.root());
+        let (run, source) = self.job_branch_source(caller, scope, &req)?;
+        git.validate_job_branch_name(repo, &req.job_branch)
+            .map_err(refused)?;
+        let base_branch = self
+            .resolve_job_branch_base(&run.ticket_id, repo, None)
+            .map_err(|_| Error::Refused("could not determine the base branch".into()))?;
+        let base = MirrorManager::branch_tip_oid(repo, &base_branch)
+            .map_err(refused)?
+            .ok_or_else(|| {
+                Error::Refused(format!("base branch {base_branch} does not exist locally"))
+            })?;
+
+        let mirror = git.mirror_path(repo);
+        let scratch = git.job_branch_scratch(repo, &mirror).map_err(refused)?;
+        let fork = git
+            .job_source_fork_point(&scratch, &base, &source)
+            .map_err(refused)?;
+        // Everything the Run itself reported, and everything that would land. The
+        // second range is longer when the Run started on an unmerged job branch.
+        let owned = |from: &str| {
+            polyclave_hub::pr_gate::verified_job_branch_commits(
+                &self.store,
+                &run.ticket_id,
+                scratch.path(),
+                Some(&mirror),
+                from,
+                &source,
+            )
+            .map_err(Error::Refused)
+        };
+        owned(&run.base_sha)?;
+        let commits = owned(&fork)?;
+        let replayed = fork != base;
+        let head = if replayed {
+            git.replay_job_commits(&scratch, &base, &fork, &commits)
+                .map_err(refused)?
+        } else {
+            source.clone()
+        };
+
+        // Set when a check under the repository lock refuses, to keep its reason.
+        let mut refusal = None;
+        let recorded = std::cell::Cell::new(false);
+        let mut previous = None;
+        let updated = git
+            .publish_job_branch(
+                repo,
+                &scratch,
+                JobBranchUpdate {
+                    base_branch: &base_branch,
+                    base_sha: &base,
+                    job_branch: &req.job_branch,
+                    head_sha: &head,
+                },
+                |tip| {
+                    previous = tip.map(str::to_owned);
+                    self.admit_job_branch(caller, scope, &req, tip, &source, &base, &head)
+                        .map(|new| recorded.set(new))
+                        .map_err(|err| {
+                            refusal = Some(err);
+                            polyclave_core::GitError::Invalid("job branch update refused")
+                        })
+                },
+                || {
+                    if recorded.get() {
+                        // On a dead store the record stays: it only names commits
+                        // the host made, and the same request completes it.
+                        let _ = self.store.remove_ticket_replay(&run.ticket_id, &head);
+                    }
+                },
+            )
+            .map_err(|err| refusal.take().unwrap_or_else(|| refused(err)))?;
+        let replay = self
+            .store
+            .ticket_replays(&run.ticket_id)
+            .map_err(|_| Error::Store)?
+            .into_iter()
+            .find(|record| record.replay_sha == head);
+        Ok(json!({
+            "ticket_id": run.ticket_id,
+            "run_id": run.id,
+            "source_run_id": run.id,
+            "source_sha": source,
+            "base_branch": base_branch,
+            "base_sha": base,
+            "job_branch": req.job_branch,
+            "head_sha": head,
+            "previous_sha": previous,
+            "replayed": replayed,
+            "updated": updated,
+            "replay": replay,
+        }))
+    }
+
+    /// Under the repository lock, right before the branch moves: may this tip be
+    /// replaced, and does everything still hold? Registers a replayed head and
+    /// returns whether that record is new.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_job_branch(
+        &self,
+        caller: &ToolScope,
+        scope: &RepoScope,
+        req: &PrepareJobBranchTool,
+        tip: Option<&str>,
+        source: &str,
+        base: &str,
+        head: &str,
+    ) -> HubResult<bool> {
+        if self.job_branch_source(caller, scope, req)?.1 != source {
+            return Err(Error::Refused("the run's result changed; try again".into()));
+        }
+        if let Some(tip) = tip.filter(|tip| *tip != source && *tip != head) {
+            let ours = self
+                .store
+                .ticket_replays(&req.ticket_id)
+                .map_err(|_| Error::Store)?
+                .iter()
+                .any(|record| record.replay_sha == tip);
+            if !ours {
+                return Err(Error::Refused(format!(
+                    "{} already points to {tip}, which this ticket did not prepare from this run; choose another branch name",
+                    req.job_branch
+                )));
+            }
+        }
+        if head == source {
+            return Ok(false);
+        }
+        self.store
+            .register_ticket_replay(&req.ticket_id, &req.run_id, source, base, head)
+            .map_err(|err| match err {
+                StoreError::ConflictError => Error::Refused(
+                    "the replayed commits could not be registered for this ticket".into(),
+                ),
+                _ => Error::Store,
+            })
     }
 
     fn ticket_tool(&self, caller: &ToolScope, req: TicketTool) -> HubResult<Value> {
@@ -787,6 +988,15 @@ struct RunPrGateTool {
     work_list: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareJobBranchTool {
+    ticket_id: String,
+    run_id: String,
+    job_branch: String,
+}
+
+const UNKNOWN_JOB_SOURCE: &str = "unknown run or ticket for this session and repo_cwd";
 const UNKNOWN_GATE_TARGET: &str = "unknown run, ticket or gate for this session and repo_cwd";
 
 /// Resolve only ownership metadata before preparation can produce detailed
@@ -1024,6 +1234,17 @@ pub(super) fn raw_tool_declarations(role: HostRole) -> Vec<Value> {
                     "repo_cwd": string
                 }),
                 &["prompt"],
+            ),
+            tool(
+                "prepare_job_branch",
+                "Create or update the local lead/<job> branch of a Ticket from the R1-verified result of one of its completed Runs, ready for run_pr_gate with kind job_branch. The host reads the commit from the Run's receipt. If the base branch moved on, the host replays only this Ticket's verified commits onto it and records the new commits; a conflict or a commit of another Ticket refuses the call and changes nothing. It never changes the base branch, pushes, reviews or merges.",
+                json!({
+                    "ticket_id": string,
+                    "run_id": string,
+                    "job_branch": string,
+                    "repo_cwd": string
+                }),
+                &["ticket_id", "run_id", "job_branch"],
             ),
             tool(
                 "run_pr_gate",

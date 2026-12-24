@@ -117,6 +117,34 @@ pub struct LocalMerge<'a> {
     pub head_sha: &'a str,
 }
 
+/// One prepared move of a local `lead/<job>` branch.
+#[derive(Clone, Copy)]
+pub struct JobBranchUpdate<'a> {
+    pub base_branch: &'a str,
+    pub base_sha: &'a str,
+    pub job_branch: &'a str,
+    pub head_sha: &'a str,
+}
+
+/// See [`MirrorManager::job_branch_scratch`].
+pub struct JobBranchScratch {
+    path: PathBuf,
+}
+
+impl JobBranchScratch {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for JobBranchScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
 pub struct MirrorManager {
     pub(crate) root: PathBuf,
     git: PathBuf,
@@ -297,8 +325,16 @@ impl MirrorManager {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.git_with_env(dir, &[], args)
+    }
+
+    fn git_with_env<I, S>(&self, dir: &Path, env: &[(&str, &str)], args: I) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let mut cmd = self.base_git_command(dir, true);
-        cmd.args(args);
+        cmd.envs(env.iter().copied()).args(args);
         if let Some(output) = &self.output {
             return output(cmd);
         }
@@ -931,6 +967,294 @@ impl MirrorManager {
         })
     }
 
+    /// Opens a private scratch repository that can read every commit of `repo`
+    /// and `mirror` through Git alternates. Nothing done in it reaches either
+    /// repository until [`Self::publish_job_branch`], and dropping it removes
+    /// the directory.
+    pub fn job_branch_scratch(&self, repo: &Path, mirror: &Path) -> Result<JobBranchScratch> {
+        let repo = canonical_real_path(repo)?;
+        ensure_real(mirror)?;
+        let mut alternates = String::new();
+        for dir in [repo.as_path(), mirror] {
+            let objects = self.require(
+                dir,
+                [
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "objects",
+                ],
+                "locate Git objects",
+            )?;
+            // One path per line; a leading quote or hash has its own meaning.
+            if objects.contains(['\n', '\r']) || objects.starts_with(['"', '#']) {
+                return Err(GitError::Invalid("unsupported Git object directory"));
+            }
+            alternates.push_str(&objects);
+            alternates.push('\n');
+        }
+        let path = self
+            .root
+            .join("commit-stage")
+            .join(format!("job-{}", uuid::Uuid::new_v4().simple()));
+        create_private_dir(&path)?;
+        // Owned from here on, so every early return removes the directory.
+        let scratch = JobBranchScratch { path };
+        self.require(
+            &scratch.path,
+            ["init", "-q", "--template=", "--initial-branch=scratch"],
+            "create job branch scratch",
+        )?;
+        let info = scratch.path.join(".git/info");
+        std::fs::create_dir_all(&info)?;
+        std::fs::create_dir_all(scratch.path.join(".git/objects/info"))?;
+        std::fs::write(
+            scratch.path.join(".git/objects/info/alternates"),
+            alternates,
+        )?;
+        // Files are checked out byte for byte. A user's attributes, line-ending
+        // settings or filters must not change what is replayed.
+        std::fs::write(
+            info.join("attributes"),
+            "* -text !eol !filter !ident !working-tree-encoding\n",
+        )?;
+        let no_attributes = info.join("no-user-attributes");
+        std::fs::write(&no_attributes, "")?;
+        for (key, value) in [
+            ("core.attributesFile", no_attributes.as_os_str()),
+            ("core.autocrlf", OsStr::new("false")),
+            ("core.longpaths", OsStr::new("true")),
+            // No background process may outlive the call and race the cleanup.
+            ("gc.auto", OsStr::new("0")),
+            ("maintenance.auto", OsStr::new("false")),
+        ] {
+            self.require(
+                &scratch.path,
+                [
+                    OsStr::new("config"),
+                    OsStr::new("--local"),
+                    OsStr::new(key),
+                    value,
+                ],
+                "configure job branch scratch",
+            )?;
+        }
+        Ok(scratch)
+    }
+
+    /// Where `source_sha` left the history of `base_sha`: `base_sha` itself when
+    /// the source already descends from it. Refuses a source with nothing ahead
+    /// of the base, and histories without one single fork point.
+    pub fn job_source_fork_point(
+        &self,
+        scratch: &JobBranchScratch,
+        base_sha: &str,
+        source_sha: &str,
+    ) -> Result<String> {
+        for sha in [base_sha, source_sha] {
+            validate_oid(sha)?;
+            if self.oid(&scratch.path, &format!("{sha}^{{commit}}"))? != sha {
+                return Err(GitError::Invalid("expected a commit"));
+            }
+        }
+        let out = self.git(&scratch.path, ["merge-base", "--all", base_sha, source_sha])?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut forks = text.lines();
+        let (Some(fork), None, Some(0)) = (forks.next(), forks.next(), out.status.code()) else {
+            return Err(GitError::Invalid(
+                "source commit has no single fork point from the base branch",
+            ));
+        };
+        validate_oid(fork)?;
+        if fork == source_sha {
+            return Err(GitError::Invalid(
+                "source commit has no commits ahead of the base branch",
+            ));
+        }
+        Ok(fork.to_owned())
+    }
+
+    /// Cherry-picks `commits` (the complete linear range after `fork_sha`,
+    /// oldest first) onto `base_sha` inside the scratch and returns the new head.
+    ///
+    /// Each commit keeps its author and message. The committer is fixed and
+    /// keeps the original commit time, so the same replay gives the same SHA.
+    pub fn replay_job_commits(
+        &self,
+        scratch: &JobBranchScratch,
+        base_sha: &str,
+        fork_sha: &str,
+        commits: &[String],
+    ) -> Result<String> {
+        validate_oid(base_sha)?;
+        if commits.is_empty() {
+            return Err(GitError::Invalid("no commits to replay"));
+        }
+        let dir = scratch.path.as_path();
+        let mut times = Vec::with_capacity(commits.len());
+        let mut parent = fork_sha;
+        for sha in commits {
+            validate_oid(sha)?;
+            let line = self.require(
+                dir,
+                ["show", "-s", "--format=%ct %P", sha.as_str()],
+                "read source commit",
+            )?;
+            let (time, parents) = line
+                .split_once(' ')
+                .ok_or(GitError::Invalid("source range is not linear"))?;
+            if parents != parent {
+                return Err(GitError::Invalid("source range is not linear"));
+            }
+            times.push(time.to_owned());
+            parent = sha;
+        }
+        let no_system = ("GIT_ATTR_NOSYSTEM", "1");
+        let checkout = self.git_with_env(
+            dir,
+            &[no_system],
+            ["checkout", "-q", "--detach", base_sha, "--"],
+        )?;
+        if !checkout.status.success() {
+            return Err(GitError::Command("check out the base commit"));
+        }
+        for (sha, time) in commits.iter().zip(&times) {
+            let date = format!("@{time} +0000");
+            let picked = self.git_with_env(
+                dir,
+                &[
+                    no_system,
+                    ("GIT_COMMITTER_NAME", "Polyclave Hub"),
+                    ("GIT_COMMITTER_EMAIL", "hub@example.invalid"),
+                    ("GIT_COMMITTER_DATE", &date),
+                ],
+                [
+                    "cherry-pick",
+                    "--allow-empty",
+                    "--allow-empty-message",
+                    sha.as_str(),
+                ],
+            )?;
+            if !picked.status.success() {
+                let unmerged = self.require(
+                    dir,
+                    ["diff", "--name-only", "--diff-filter=U"],
+                    "inspect replay conflict",
+                )?;
+                return Err(GitError::Invalid(if unmerged.is_empty() {
+                    "a source commit could not be applied or adds nothing to the base branch"
+                } else {
+                    "source commits conflict with the base branch"
+                }));
+            }
+        }
+        self.check_worktree_clean(dir, &[], "replay left uncommitted changes")?;
+        let head = self.oid(dir, "HEAD")?;
+        if Self::commit_range_hashes_in_dir(dir, base_sha, &head)?.len() != commits.len() {
+            return Err(GitError::Invalid("replay changed the number of commits"));
+        }
+        Ok(head)
+    }
+
+    /// Creates or moves the local `refs/heads/lead/<job>` to `update.head_sha`,
+    /// a commit prepared in `scratch`, and returns whether the ref changed.
+    ///
+    /// `admit` runs under the repository lock with the current tip, before the
+    /// ref changes; it decides whether that tip may be replaced and may record
+    /// the new head. `undo` takes that record back if the ref then cannot be
+    /// moved. The move is a compare-and-swap from the admitted tip. No other
+    /// branch changes, and a branch that is checked out is never moved.
+    pub fn publish_job_branch(
+        &self,
+        repo: &Path,
+        scratch: &JobBranchScratch,
+        update: JobBranchUpdate<'_>,
+        admit: impl FnOnce(Option<&str>) -> Result<()>,
+        undo: impl FnOnce(),
+    ) -> Result<bool> {
+        let JobBranchUpdate {
+            base_branch,
+            base_sha,
+            job_branch,
+            head_sha,
+        } = update;
+        self.validate_job_branch_name(repo, job_branch)?;
+        validate_oid(base_sha)?;
+        validate_oid(head_sha)?;
+        self.verify_is_ancestor(
+            &scratch.path,
+            base_sha,
+            head_sha,
+            "prepared head does not descend from the base branch",
+            "verify prepared head ancestry",
+        )?;
+        self.with_repo(repo, |repo| {
+            let base_ref = format!("refs/heads/{base_branch}");
+            let job_ref = format!("refs/heads/{job_branch}");
+            if self.ref_tip(repo, &base_ref)?.as_deref() != Some(base_sha) {
+                return Err(GitError::Invalid(
+                    "base branch moved while the job branch was prepared",
+                ));
+            }
+            if self
+                .git(repo, ["symbolic-ref", "--quiet", &job_ref])?
+                .status
+                .code()
+                != Some(1)
+            {
+                return Err(GitError::Invalid("target is not a direct branch ref"));
+            }
+            let old = self.ref_tip(repo, &job_ref)?;
+            if old.as_deref() == Some(head_sha) {
+                admit(old.as_deref())?;
+                return Ok(false);
+            }
+            if self
+                .checked_out_worktree_for_branch(repo, &job_ref)?
+                .is_some()
+            {
+                return Err(GitError::Invalid(
+                    "job branch is checked out; switch that worktree to another branch first",
+                ));
+            }
+            // Bring the objects in under a private ref first, so that nothing is
+            // recorded for a head the repository cannot hold.
+            let staged = format!("refs/polyclave-prepare/{head_sha}");
+            self.require(
+                &scratch.path,
+                ["update-ref", "--no-deref", &staged, head_sha],
+                "stage prepared head",
+            )?;
+            let outcome = (|| -> Result<()> {
+                self.fetch(repo, &scratch.path, &format!("{staged}:{staged}"))?;
+                admit(old.as_deref())?;
+                let moved = self.require(
+                    repo,
+                    [
+                        "update-ref",
+                        "--no-deref",
+                        &job_ref,
+                        head_sha,
+                        old.as_deref().unwrap_or(ZERO_OID),
+                    ],
+                    "compare-and-swap job branch",
+                );
+                // A failed command may still have moved the ref, so look again.
+                match self.ref_tip(repo, &job_ref) {
+                    Ok(Some(tip)) if tip == head_sha => Ok(()),
+                    observed => {
+                        undo();
+                        moved?;
+                        observed?;
+                        Err(GitError::Invalid("job branch moved during the update"))
+                    }
+                }
+            })();
+            let _ = self.git(repo, ["update-ref", "--no-deref", "-d", &staged, head_sha]);
+            outcome.map(|()| true)
+        })
+    }
+
     /// Resolves `base_branch` and `job_branch` in `repo`, validates `base_sha != head_sha`
     /// with `base_sha` an ancestor of `head_sha`, and ensures both commits are present
     /// in `mirror` under immutable SHA-keyed `refs/polyclave-job/<sha>` refs.
@@ -1396,9 +1720,7 @@ impl MirrorManager {
                 BASE_FF_MESSAGES,
             )?;
             if move_job {
-                let old_job = job_tip
-                    .as_deref()
-                    .unwrap_or("0000000000000000000000000000000000000000");
+                let old_job = job_tip.as_deref().unwrap_or(ZERO_OID);
                 self.apply_fast_forward_ref(FastForwardTarget {
                     repo,
                     dest_ref: &job_ref,
@@ -2836,5 +3158,275 @@ exec "{}" "$@"
         job.join().unwrap();
         assert!(runner.wait_idle(Duration::from_secs(5)));
         assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Interrupted);
+    }
+
+    /// The mirror alone holds two commits on top of `fork`; `main` moved on by
+    /// one unrelated commit. Returns fork, first, source and main.
+    fn replay_fixture() -> (
+        tempfile::TempDir,
+        super::MirrorManager,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        [String; 4],
+    ) {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = super::MirrorManager::new(temp.path()).unwrap();
+        let mut dirs = ["repo with space", "work", "mirror.git"].map(|name| {
+            let path = temp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            polyclave_os::canonical_real_path(&path).unwrap()
+        });
+        let [repo, work, mirror] = &mut dirs;
+        let git = |dir: &std::path::Path, args: &[&str]| mgr.require(dir, args, "fixture").unwrap();
+        let commit = |dir: &std::path::Path, file: &str, text: &str| {
+            fs::write(dir.join(file), text).unwrap();
+            git(dir, &["add", "."]);
+            git(dir, &["commit", "-m", file]);
+            git(dir, &["rev-parse", "HEAD"])
+        };
+        git(mirror, &["init", "--bare", "--template="]);
+        for dir in [&*repo, &*work] {
+            git(dir, &["init", "-b", "main", "--template="]);
+            for (key, value) in [
+                ("core.autocrlf", "false"),
+                ("user.name", "Test"),
+                ("user.email", "test@example.invalid"),
+            ] {
+                git(dir, &["config", key, value]);
+            }
+        }
+        let fork = commit(repo, "shared", "base\n");
+        git(work, &["fetch", repo.to_str().unwrap(), "main"]);
+        git(work, &["reset", "--hard", &fork]);
+        let first = commit(work, "one", "1\r\n");
+        let source = commit(work, "two", "2\n");
+        git(
+            work,
+            &["push", mirror.to_str().unwrap(), "HEAD:refs/heads/source"],
+        );
+        let main = commit(repo, "unrelated", "main\n");
+        let [repo, _, mirror] = dirs;
+        (temp, mgr, repo, mirror, [fork, first, source, main])
+    }
+
+    /// Every ref, plus anything a prepared branch could leave behind.
+    fn residue(mgr: &super::MirrorManager, repo: &std::path::Path) -> (String, String, usize) {
+        (
+            mgr.require(repo, ["for-each-ref"], "refs").unwrap(),
+            mgr.require(repo, ["status", "--porcelain"], "status")
+                .unwrap(),
+            std::fs::read_dir(mgr.root.join("commit-stage"))
+                .unwrap()
+                .count(),
+        )
+    }
+
+    #[test]
+    fn job_branch_replay_is_reproducible_and_changes_only_the_job_ref() {
+        use super::JobBranchUpdate;
+        let (_tmp, mgr, repo, mirror, [fork, first, source, main]) = replay_fixture();
+        let commits = [first, source.clone()];
+        let before = residue(&mgr, &repo);
+        let scratch = mgr.job_branch_scratch(&repo, &mirror).unwrap();
+        assert_eq!(
+            mgr.job_source_fork_point(&scratch, &main, &source).unwrap(),
+            fork
+        );
+        let head = mgr
+            .replay_job_commits(&scratch, &main, &fork, &commits)
+            .unwrap();
+        let again = mgr.job_branch_scratch(&repo, &mirror).unwrap();
+        assert_eq!(
+            mgr.replay_job_commits(&again, &main, &fork, &commits)
+                .unwrap(),
+            head
+        );
+        drop(again);
+        let update = JobBranchUpdate {
+            base_branch: "main",
+            base_sha: &main,
+            job_branch: "lead/work",
+            head_sha: &head,
+        };
+        let mut seen = None;
+        assert!(mgr
+            .publish_job_branch(
+                &repo,
+                &scratch,
+                update,
+                |tip| {
+                    seen = Some(tip.map(str::to_owned));
+                    Ok(())
+                },
+                || panic!("nothing to undo"),
+            )
+            .unwrap());
+        assert_eq!(seen, Some(None));
+        // The same head again is admitted but moves nothing.
+        assert!(!mgr
+            .publish_job_branch(&repo, &scratch, update, |_| Ok(()), || ())
+            .unwrap());
+        drop(scratch);
+        assert_eq!(mgr.oid(&repo, "main").unwrap(), main);
+        assert_eq!(
+            super::MirrorManager::commit_range_hashes_in_dir(&repo, &main, &head)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            mgr.require(
+                &repo,
+                ["show", "-s", "--format=%an/%cn/%s", &head],
+                "identity"
+            )
+            .unwrap(),
+            "Test/Polyclave Hub/two"
+        );
+        // Bytes survive, including the carriage return.
+        let blob = mgr.git(&repo, ["show", &format!("{head}:one")]).unwrap();
+        assert_eq!(blob.stdout, b"1\r\n");
+        mgr.require(
+            &repo,
+            ["update-ref", "-d", "refs/heads/lead/work"],
+            "drop job",
+        )
+        .unwrap();
+        assert_eq!(residue(&mgr, &repo), before);
+    }
+
+    #[test]
+    fn job_branch_replay_refuses_conflicts_gaps_and_contained_sources() {
+        let (_tmp, mgr, repo, mirror, [fork, first, source, main]) = replay_fixture();
+        let git = |args: &[&str]| mgr.require(&repo, args, "fixture").unwrap();
+        std::fs::write(repo.join("two"), "other\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "conflicting main"]);
+        let conflicting = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("one"), "1\r\n").unwrap();
+        std::fs::remove_file(repo.join("two")).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "same change as the first source commit"]);
+        let redundant = git(&["rev-parse", "HEAD"]);
+        let before = residue(&mgr, &repo);
+        let scratch = mgr.job_branch_scratch(&repo, &mirror).unwrap();
+        let replay = |base: &str, commits: &[String]| {
+            let scratch = mgr.job_branch_scratch(&repo, &mirror).unwrap();
+            mgr.replay_job_commits(&scratch, base, &fork, commits)
+                .unwrap_err()
+                .to_string()
+        };
+        let all = [first.clone(), source.clone()];
+        assert!(replay(&conflicting, &all).contains("conflict with the base"));
+        assert!(replay(&redundant, &all).contains("adds nothing"));
+        // A gap in the range is not silently skipped.
+        assert!(replay(&main, &all[1..]).contains("not linear"));
+        for contained in [&fork, &main] {
+            assert!(mgr
+                .job_source_fork_point(&scratch, &main, contained)
+                .unwrap_err()
+                .to_string()
+                .contains("no commits ahead"));
+        }
+        // A source that already descends from the base forks at the base.
+        assert_eq!(
+            mgr.job_source_fork_point(&scratch, &first, &source)
+                .unwrap(),
+            first
+        );
+        assert!(mgr
+            .job_source_fork_point(&scratch, &main, &"d".repeat(40))
+            .is_err());
+        drop(scratch);
+        assert_eq!(residue(&mgr, &repo), before);
+    }
+
+    #[test]
+    fn job_branch_publish_refuses_moved_checked_out_and_unadmitted_targets() {
+        use super::{GitError, JobBranchUpdate};
+        use std::cell::Cell;
+        let (tmp, mgr, repo, mirror, [fork, first, source, main]) = replay_fixture();
+        let git = |args: &[&str]| mgr.require(&repo, args, "fixture").unwrap();
+        let scratch = mgr.job_branch_scratch(&repo, &mirror).unwrap();
+        let head = mgr
+            .replay_job_commits(&scratch, &main, &fork, &[first, source])
+            .unwrap();
+        let update = JobBranchUpdate {
+            base_branch: "main",
+            base_sha: &main,
+            job_branch: "lead/work",
+            head_sha: &head,
+        };
+        git(&["branch", "lead/work", &fork]);
+        let before = residue(&mgr, &repo);
+
+        let refused = mgr.publish_job_branch(
+            &repo,
+            &scratch,
+            update,
+            |tip| {
+                assert_eq!(tip, Some(fork.as_str()));
+                Err(GitError::Invalid("foreign tip"))
+            },
+            || panic!("nothing was recorded"),
+        );
+        assert!(refused.unwrap_err().to_string().contains("foreign tip"));
+        assert_eq!(residue(&mgr, &repo), before);
+
+        // An external writer moves the ref between the admission and the swap.
+        let undone = Cell::new(false);
+        let external = super::MirrorManager::new(tmp.path()).unwrap();
+        let moved = mgr.publish_job_branch(
+            &repo,
+            &scratch,
+            update,
+            |_| {
+                external.require(
+                    &repo,
+                    ["update-ref", "refs/heads/lead/work", &main],
+                    "external move",
+                )?;
+                Ok(())
+            },
+            || undone.set(true),
+        );
+        assert!(moved.is_err());
+        assert!(undone.get(), "the record is taken back");
+        assert_eq!(mgr.oid(&repo, "lead/work").unwrap(), main);
+        git(&["update-ref", "refs/heads/lead/work", &fork]);
+        assert_eq!(residue(&mgr, &repo), before);
+
+        let publish = |update| {
+            mgr.publish_job_branch(
+                &repo,
+                &scratch,
+                update,
+                |_| panic!("refused before admission"),
+                || panic!("nothing was recorded"),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let linked = tmp.path().join("linked");
+        git(&["worktree", "add", linked.to_str().unwrap(), "lead/work"]);
+        assert!(publish(update).contains("checked out"));
+        assert_eq!(mgr.oid(&linked, "HEAD").unwrap(), fork);
+        git(&["worktree", "remove", linked.to_str().unwrap()]);
+
+        git(&["symbolic-ref", "refs/heads/lead/alias", "refs/heads/main"]);
+        assert!(publish(JobBranchUpdate {
+            job_branch: "lead/alias",
+            ..update
+        })
+        .contains("direct branch ref"));
+        assert!(publish(JobBranchUpdate {
+            job_branch: "main",
+            ..update
+        })
+        .contains("lead/"));
+        git(&["commit", "--allow-empty", "-m", "main moved"]);
+        assert!(publish(update).contains("base branch moved"));
+        assert_eq!(mgr.oid(&repo, "lead/work").unwrap(), fork);
     }
 }

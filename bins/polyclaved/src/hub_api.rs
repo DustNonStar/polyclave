@@ -91,6 +91,8 @@ mod delivery_ci_tests;
 #[cfg(test)]
 mod gate_and_vendor_tests;
 #[cfg(test)]
+mod job_branch_prepare_tests;
+#[cfg(test)]
 mod lead_wait_tests;
 #[cfg(test)]
 mod project_delete_tests;
@@ -6207,7 +6209,10 @@ fn derive_job_work_list(
                    AND r.request_id NOT GLOB 'gate-revise-*'
                    AND r.request_id NOT GLOB 'gate-bounce-*'
                    AND r.status='done' AND r.result_source='agent' AND r.detail IS NULL
-                   AND r.result_sha IN (SELECT value FROM json_each(?3))
+                   AND (r.result_sha IN (SELECT value FROM json_each(?3))
+                        OR EXISTS (SELECT 1 FROM ticket_replay_commits p
+                                   WHERE p.ticket_id=r.ticket_id AND p.source_sha=r.result_sha
+                                     AND p.replay_sha IN (SELECT value FROM json_each(?3))))
                    AND EXISTS (SELECT 1 FROM results res
                                WHERE res.run_id=r.id AND res.attempt_id=r.accepted_attempt_id
                                  AND res.accepted=1 AND json_extract(res.payload_json, '$.sha')=r.result_sha)

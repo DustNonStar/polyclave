@@ -640,3 +640,67 @@ async fn hosted_job_branch_merge_path_still_refuses_a_local_gate() {
         PrGateStatus::AwaitingHumanApproval
     );
 }
+
+#[test]
+fn registered_replay_commits_are_owned_and_unregistered_ones_stay_foreign() {
+    let fix = setup_job_branch_scratch(JOB);
+    let (repo, store) = (&fix.repo, &fix.store);
+    let source = fix.c2_sha.clone();
+    store
+        .write(move |db| {
+            db.execute_batch(&format!(
+                r#"UPDATE runs SET result_source='agent', accepted_attempt_id=2 WHERE id='r00000002';
+                INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at) VALUES(2,'r00000002',1,'b','/w','completed','now');
+                INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(2,'w2','r00000002',2,'start','completed','authorized','h','b','tok-2','now');
+                INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at) VALUES('r00000002',2,2,1,'{{"sha":"{source}"}}','now');"#
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    std::fs::write(repo.join("moved.txt"), "main moved\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "main moved"]);
+    let main = git(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["checkout", "--detach"]);
+    git(
+        repo,
+        &["cherry-pick", &format!("{}..{}", fix.base_sha, fix.c2_sha)],
+    );
+    let replay = git(repo, &["rev-parse", "HEAD"]);
+    let verify = |base: &str, head: &str| {
+        verified_job_branch_commits(store, "t-job", repo, Some(&fix.mirror), base, head)
+    };
+
+    // The commit messages and Run-Id trailers are the same, and prove nothing.
+    assert!(verify(&main, &replay)
+        .unwrap_err()
+        .contains("does not belong to ticket t-job"));
+
+    // A record whose base is not an ancestor of the replay adds no trust.
+    let sibling = git(
+        repo,
+        &["commit-tree", "HEAD^{tree}", "-p", &fix.base_sha, "-m", "s"],
+    );
+    store
+        .register_ticket_replay("t-job", "r00000002", &fix.c2_sha, &sibling, &replay)
+        .unwrap();
+    assert!(verify(&main, &replay).is_err());
+    store.remove_ticket_replay("t-job", &replay).unwrap();
+
+    store
+        .register_ticket_replay("t-job", "r00000002", &fix.c2_sha, &main, &replay)
+        .unwrap();
+    let commits = verify(&main, &replay).unwrap();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits.last(), Some(&replay));
+    verify_job_branch_ticket_ownership(store, "t-job", repo, None, &main, &replay).unwrap();
+
+    // Neither the commits outside the recorded range nor another Ticket gain.
+    assert!(verify(&fix.base_sha, &replay).unwrap_err().contains(&main));
+    git(repo, &["commit", "--allow-empty", "-m", "added by hand"]);
+    let hand = git(repo, &["rev-parse", "HEAD"]);
+    assert!(verify(&main, &hand).unwrap_err().contains(&hand));
+    assert!(
+        verify_job_branch_ticket_ownership(store, "t-other", repo, None, &main, &replay).is_err()
+    );
+}

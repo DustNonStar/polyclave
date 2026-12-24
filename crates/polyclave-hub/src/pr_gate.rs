@@ -4422,13 +4422,31 @@ fn load_ticket_trusted_commits(
             }
         }
     }
+    // Commits the host created itself from this Ticket's verified results. The
+    // registration only counts with its recorded base, so an unreadable range
+    // (or a base that is not an ancestor) adds nothing.
+    let replays = store
+        .ticket_replays(ticket_id)
+        .map_err(|_| "could not read ticket replay records".to_owned())?;
+    for replay in replays {
+        let range = std::iter::once(git_dir).chain(mirror_dir).find_map(|dir| {
+            polyclave_core::mirror::MirrorManager::commit_range_hashes_in_dir(
+                dir,
+                &replay.base_sha,
+                &replay.replay_sha,
+            )
+            .ok()
+        });
+        trusted.extend(range.into_iter().flatten());
+    }
     Ok(trusted)
 }
 
 /// Verifies that every commit in `base_sha..head_sha` is accounted for by a
 /// trusted host record of `ticket_id` (an R1-verified Worker result and any
-/// accepted-Attempt commits reachable from it, or a commit created by a gate's
-/// fix rounds for `ticket_id`). Refuses with a message naming the first foreign
+/// accepted-Attempt commits reachable from it, a commit created by a gate's fix
+/// rounds for `ticket_id`, or a commit the host registered when it replayed such
+/// a result onto a newer base). Refuses with a message naming the first foreign
 /// commit.
 pub fn verify_job_branch_ticket_ownership(
     store: &Store,

@@ -431,6 +431,37 @@ mod tests {
     }
 
     #[test]
+    fn prepare_job_branch_is_granted_to_the_hub_only() {
+        const TOOL: &str = "prepare_job_branch";
+        let hub = checked_host_grant("hub").unwrap();
+        assert!(hub.allows_tool(TOOL));
+        let schema = &hub.tools().iter().find(|t| t["name"] == TOOL).unwrap()["inputSchema"];
+        assert_eq!(
+            schema["required"],
+            json!(["ticket_id", "run_id", "job_branch"])
+        );
+        assert_eq!(schema["additionalProperties"], false);
+        // The caller names a Run; it can never name a commit.
+        let fields: Vec<_> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["job_branch", "repo_cwd", "run_id", "ticket_id"]);
+
+        let manager = checked_host_grant("manager").unwrap();
+        assert!(!manager.allows_tool(TOOL));
+        assert!(manager.tools().iter().all(|t| t["name"] != TOOL));
+        for role in ["worker", "reviewer"] {
+            assert!(matches!(checked_host_grant(role), Err(Error::Policy)));
+        }
+        for (review, scoped, other) in [
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            let tools = polyclave_adapters::mcp::worker_tool_definitions(review, scoped, other);
+            assert!(!serde_json::to_string(&tools).unwrap().contains(TOOL));
+        }
+    }
+
+    #[test]
     fn rejects_corrupt_host_catalogs_before_exposing_tools() {
         let base_hub = raw_tool_declarations(HostRole::Hub);
         let base_mgr = raw_tool_declarations(HostRole::Manager);

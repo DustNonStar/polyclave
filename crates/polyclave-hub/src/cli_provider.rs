@@ -42,6 +42,7 @@ pub const CENTRAL_TOOLS: &[&str] = &[
     "memory_supersede",
     "memory_archive",
     "start_council",
+    "prepare_job_branch",
     "run_pr_gate",
     "dispatch_remote",
 ];

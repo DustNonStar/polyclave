@@ -169,6 +169,15 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
            PRIMARY KEY (pr_gate_id, sha)
          );
          CREATE INDEX IF NOT EXISTS pr_gate_fix_commits_by_ticket ON pr_gate_fix_commits(ticket_id, sha);
+         CREATE TABLE IF NOT EXISTS ticket_replay_commits (
+           replay_sha    TEXT PRIMARY KEY,
+           ticket_id     TEXT NOT NULL REFERENCES tickets(id),
+           source_run_id TEXT NOT NULL REFERENCES runs(id),
+           source_sha    TEXT NOT NULL,
+           base_sha      TEXT NOT NULL,
+           recorded_at   TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS ticket_replay_commits_by_ticket ON ticket_replay_commits(ticket_id);
          CREATE TABLE IF NOT EXISTS project_settings (
            repo_cwd                       TEXT PRIMARY KEY,
            job_branch_host_checks_enabled INTEGER NOT NULL DEFAULT 0 CHECK (job_branch_host_checks_enabled IN (0, 1)),
@@ -327,6 +336,18 @@ use polyclave_proto::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
+
+/// The audit record of one host replay: `replay_sha` is the new head after the
+/// verified `source_sha` of `source_run_id` was applied on top of `base_sha`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct TicketReplay {
+    pub ticket_id: String,
+    pub source_run_id: String,
+    pub source_sha: String,
+    pub base_sha: String,
+    pub replay_sha: String,
+    pub recorded_at: String,
+}
 
 /// Only the authentication middleware identifies a client. The shared
 /// loopback credential identifies neither a particular person nor a model.
@@ -2210,6 +2231,114 @@ impl Store {
             )?;
             let rows = stmt
                 .query_map([&ticket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Registers the commits the host itself created by replaying the R1-verified
+    /// result of `source_run_id` onto `base_sha`. Every commit in
+    /// `base_sha..replay_sha` then counts as this Ticket's work, and no other's.
+    ///
+    /// Returns `false` when this exact replay is already registered. The Run's
+    /// receipt is checked again here, in the same transaction.
+    pub fn register_ticket_replay(
+        &self,
+        ticket_id: &str,
+        source_run_id: &str,
+        source_sha: &str,
+        base_sha: &str,
+        replay_sha: &str,
+    ) -> Result<bool> {
+        for sha in [source_sha, base_sha, replay_sha] {
+            ensure(
+                sha.len() == 40
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "a replay needs full commit ids",
+            )?;
+        }
+        ensure(
+            replay_sha != source_sha && replay_sha != base_sha && source_sha != base_sha,
+            "a replay must create a new commit",
+        )?;
+        let [ticket, run, source, base, replay] =
+            [ticket_id, source_run_id, source_sha, base_sha, replay_sha].map(str::to_owned);
+        self.write(move |db| {
+            let verified: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs r
+                   JOIN tickets t ON t.id = r.ticket_id AND t.status = 'active'
+                   JOIN results res ON res.attempt_id = r.accepted_attempt_id AND res.accepted = 1
+                   WHERE r.id = ?1 AND r.ticket_id = ?2 AND r.result_sha = ?3
+                     AND r.status = 'done' AND r.result_source = 'agent' AND r.detail IS NULL
+                     AND json_extract(res.payload_json, '$.sha') = r.result_sha)",
+                params![run, ticket, source],
+                |r| r.get(0),
+            )?;
+            // Another Ticket's own commit can never become this Ticket's.
+            let claimed: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE result_sha = ?1 AND ticket_id != ?2
+                     UNION ALL SELECT 1 FROM pr_gate_fix_commits WHERE sha = ?1 AND ticket_id != ?2)",
+                params![replay, ticket],
+                |r| r.get(0),
+            )?;
+            if !verified || claimed {
+                return Err(Error::ConflictError);
+            }
+            let inserted = db.execute(
+                "INSERT INTO ticket_replay_commits(replay_sha, ticket_id, source_run_id, source_sha, base_sha, recorded_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(replay_sha) DO NOTHING",
+                params![replay, ticket, run, source, base, now(db)?],
+            )?;
+            if inserted == 1 {
+                return Ok(true);
+            }
+            let same: bool = db.query_row(
+                "SELECT ticket_id = ?2 AND source_sha = ?3 AND base_sha = ?4
+                 FROM ticket_replay_commits WHERE replay_sha = ?1",
+                params![replay, ticket, source, base],
+                |r| r.get(0),
+            )?;
+            if same {
+                Ok(false)
+            } else {
+                Err(Error::ConflictError)
+            }
+        })
+    }
+
+    /// Takes back a registration whose branch could not be created.
+    pub fn remove_ticket_replay(&self, ticket_id: &str, replay_sha: &str) -> Result<()> {
+        let (ticket, replay) = (ticket_id.to_owned(), replay_sha.to_owned());
+        self.write(move |db| {
+            db.execute(
+                "DELETE FROM ticket_replay_commits WHERE ticket_id = ?1 AND replay_sha = ?2",
+                params![ticket, replay],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every replay registered for `ticket_id`, oldest first.
+    pub fn ticket_replays(&self, ticket_id: &str) -> Result<Vec<TicketReplay>> {
+        let ticket = ticket_id.to_owned();
+        self.read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT ticket_id, source_run_id, source_sha, base_sha, replay_sha, recorded_at
+                 FROM ticket_replay_commits WHERE ticket_id = ?1 ORDER BY rowid",
+            )?;
+            let rows = stmt
+                .query_map([&ticket], |r| {
+                    Ok(TicketReplay {
+                        ticket_id: r.get(0)?,
+                        source_run_id: r.get(1)?,
+                        source_sha: r.get(2)?,
+                        base_sha: r.get(3)?,
+                        replay_sha: r.get(4)?,
+                        recorded_at: r.get(5)?,
+                    })
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })

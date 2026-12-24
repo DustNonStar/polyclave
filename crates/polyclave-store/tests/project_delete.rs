@@ -44,6 +44,7 @@ fn setup() -> (tempfile::TempDir, Store) {
                 INSERT INTO pr_reviews(id,pr_gate_id,reviewer_vendor,reviewer_model,reviewed_sha,verdict,comments,created_at) VALUES('review-{name}','gate-{name}','codex','model','sha','approve','comment','now');
                 INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,recorded_at) VALUES('check-{name}','gate-{name}','sha','check',0,'',1,'now');
                 INSERT INTO pr_gate_fix_commits VALUES('gate-{name}','ticket-{name}','sha','now');
+                INSERT INTO ticket_replay_commits VALUES('replay-{name}','ticket-{name}','run-{name}','source','base','now');
                 INSERT INTO ticket_lead_merges(ticket_id,run_id,result_sha,merged_sha,merger,verified_at) VALUES('ticket-{name}','run-{name}','result','merged','merge-reviewer','now');
                 INSERT INTO admission_policies(repo_cwd,updated_at) VALUES('{repo}','now');
                 INSERT INTO project_control_state(repo_cwd,updated_at) VALUES('{repo}','now');
@@ -96,6 +97,7 @@ const DELETED_TABLES: &[&str] = &[
     "pr_reviews",
     "pr_gate_checks",
     "pr_gate_fix_commits",
+    "ticket_replay_commits",
     "ticket_lead_merges",
     "admission_policies",
     "project_control_state",
@@ -230,6 +232,7 @@ fn all_project_tables_are_classified_and_deleted() {
                 ("pr_reviews", "pr_gate_id='gate-b'", 1),
                 ("pr_gate_checks", "pr_gate_id='gate-b'", 1),
                 ("pr_gate_fix_commits", "pr_gate_id='gate-b'", 1),
+                ("ticket_replay_commits", "ticket_id='ticket-b'", 1),
                 ("admission_policies", "repo_cwd='/b'", 1),
                 ("project_control_state", "repo_cwd='/b'", 1),
                 ("project_settings", "repo_cwd='/b'", 1),
