@@ -424,6 +424,7 @@ struct Fixture {
     request: RunRequest,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
     events: Arc<Mutex<Vec<AgentEvent>>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     mcp_url: String,
 }
 impl Drop for Fixture {
