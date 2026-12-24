@@ -776,6 +776,168 @@ pub fn valid_escalation_report(report: &EscalationReport) -> bool {
         })
 }
 
+/// What the host knows about the remote side of a reviewer seat. Preflight is
+/// local and never asks an endpoint, so there is deliberately no "verified" value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteCapability {
+    /// The executor cannot say what was or was not checked.
+    Unknown,
+    /// Only local conditions were checked; the remote was not contacted.
+    NotChecked,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerPreflightCategory {
+    /// The model and effort can never be launched together on this path.
+    InvalidCombination,
+    /// Local configuration the launch path reads is missing or unusable.
+    Configuration,
+    CliUnavailable,
+    IsolationUnavailable,
+    Credential,
+}
+
+/// A seat whose local launch conditions hold. It says nothing about whether the
+/// remote model currently answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ReviewerPreflight {
+    pub remote_capability: RemoteCapability,
+}
+
+/// Why one seat cannot start. All text is fixed or passed through
+/// [`preflight_label`]: never an upstream error, a path or a credential.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ReviewerPreflightFailure {
+    /// Zero-based position in the checked seats; set by the seat loop.
+    pub seat_index: usize,
+    pub vendor: Vendor,
+    pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub field: &'static str,
+    pub allowed: Vec<String>,
+    pub category: ReviewerPreflightCategory,
+    pub reason_code: &'static str,
+    pub detail: &'static str,
+    pub remote_capability: RemoteCapability,
+}
+
+impl ReviewerPreflightFailure {
+    pub fn new(
+        spec: &ReviewerSpec,
+        category: ReviewerPreflightCategory,
+        field: &'static str,
+        reason_code: &'static str,
+        allowed: &[&str],
+        detail: &'static str,
+    ) -> Self {
+        const MAX_ALLOWED: usize = 8;
+        Self {
+            seat_index: 0,
+            vendor: spec.vendor,
+            model: preflight_label(&normalize_reviewer_model(&spec.model)),
+            reasoning_effort: spec.reasoning_effort,
+            field,
+            allowed: allowed
+                .iter()
+                .take(MAX_ALLOWED)
+                .map(|value| preflight_label(value))
+                .collect(),
+            category,
+            reason_code,
+            detail,
+            remote_capability: RemoteCapability::NotChecked,
+        }
+    }
+}
+
+impl std::fmt::Display for ReviewerPreflightFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = |value: serde_json::Result<serde_json::Value>| {
+            value
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "default".to_owned())
+        };
+        write!(
+            f,
+            "seat_index={} vendor={} model={} effort={}: field={}; allowed={}; category={}; reason={} ({}); remote_capability={}",
+            self.seat_index,
+            vendor_slug(self.vendor),
+            self.model,
+            label(serde_json::to_value(self.reasoning_effort)),
+            self.field,
+            self.allowed.join(", "),
+            label(serde_json::to_value(self.category)),
+            self.reason_code,
+            self.detail,
+            label(serde_json::to_value(self.remote_capability)),
+        )
+    }
+}
+
+/// A configured name as it may appear in a diagnostic. Anything that does not
+/// look like a short model name, or looks like a path or a key, is withheld.
+fn preflight_label(raw: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let lower = raw.to_ascii_lowercase();
+    let plain = !raw.is_empty()
+        && raw.len() <= MAX_CHARS
+        && raw.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '/' | ':' | '[' | ']' | '(' | ')' | ' ')
+        });
+    let private = raw.starts_with(['/', '.'])
+        || raw.contains(":/")
+        || [
+            "users/", "home/", "sk-", "ghp_", "github_", "aiza", "akia", "bearer ",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if plain && !private {
+        raw.to_owned()
+    } else {
+        "[redacted]".to_owned()
+    }
+}
+
+/// Runs `check` for every seat, in order, and returns every failure. No seat is
+/// skipped or replaced, and nothing here starts a provider.
+fn failed_seats(
+    seats: &[ReviewerSpec],
+    check: impl Fn(&ReviewerSpec) -> std::result::Result<(), ReviewerPreflightFailure>,
+) -> Vec<ReviewerPreflightFailure> {
+    seats
+        .iter()
+        .enumerate()
+        .filter_map(|(seat_index, spec)| {
+            check(spec).err().map(|failure| ReviewerPreflightFailure {
+                seat_index,
+                ..failure
+            })
+        })
+        .collect()
+}
+
+/// The seats that cannot be launched now. The gate asks this for a whole panel
+/// before it calls the first seat of that panel.
+pub fn preflight_reviewer_seats(
+    reviewer: &dyn ReviewerExecutor,
+    seats: &[ReviewerSpec],
+) -> Vec<ReviewerPreflightFailure> {
+    failed_seats(seats, |spec| reviewer.preflight_reviewer(spec).map(|_| ()))
+}
+
+/// The seats a saved setting must not hold, because they stay invalid until the
+/// seat or the configuration it names is edited.
+pub fn preflight_saved_seats(
+    reviewer: &dyn ReviewerExecutor,
+    seats: &[ReviewerSpec],
+) -> Vec<ReviewerPreflightFailure> {
+    failed_seats(seats, |spec| reviewer.preflight_combination(spec))
+}
+
 pub trait ReviewerExecutor: Send + Sync {
     fn write_escalation_report<'a>(
         &'a self,
@@ -784,9 +946,40 @@ pub trait ReviewerExecutor: Send + Sync {
         Box::pin(async { Err(Error::Protocol) })
     }
     /// Cheap local check that `spec` can resolve a provider (a CLI binary found
-    /// or a configured API profile). The gate runs it for every selected
-    /// reviewer before anything is pushed or a PR is opened.
+    /// or a configured API profile).
     fn check_available(&self, spec: &ReviewerSpec) -> Result<()>;
+
+    /// Checks whether `spec` is a legal combination for its launch path, without
+    /// side effects. It does not ask whether this host can launch it right now.
+    fn preflight_combination(
+        &self,
+        _spec: &ReviewerSpec,
+    ) -> std::result::Result<(), ReviewerPreflightFailure> {
+        Ok(())
+    }
+
+    /// Checks everything local that a launch of `spec` needs. It must not start
+    /// a CLI, contact an endpoint or read a credential. The gate runs it for
+    /// every seat before the first seat is called and before anything is pushed.
+    fn preflight_reviewer(
+        &self,
+        spec: &ReviewerSpec,
+    ) -> std::result::Result<ReviewerPreflight, ReviewerPreflightFailure> {
+        self.preflight_combination(spec)?;
+        self.check_available(spec).map_err(|_| {
+            ReviewerPreflightFailure::new(
+                spec,
+                ReviewerPreflightCategory::Credential,
+                "provider",
+                "provider_unavailable",
+                &["an installed CLI", "a configured API profile"],
+                "no local provider resolves for this seat",
+            )
+        })?;
+        Ok(ReviewerPreflight {
+            remote_capability: RemoteCapability::Unknown,
+        })
+    }
 
     fn run_review<'a>(&'a self, req: ReviewWorktreeRequest)
         -> BoxFuture<'a, Result<ReviewOutcome>>;
@@ -3015,6 +3208,45 @@ fn escalate_with_receipt(
     Ok(escalated)
 }
 
+/// Escalates the gate when any seat of `seats` fails preflight. The caller must
+/// not have called a seat of this panel yet.
+fn refuse_unlaunchable_seats(
+    deps: &PrGateDeps,
+    gate_id: &str,
+    hub_session_id: Option<&str>,
+    seats: &[ReviewerSpec],
+) -> Result<Option<PrGateDto>> {
+    let failures = preflight_reviewer_seats(deps.reviewer.as_ref(), seats);
+    if failures.is_empty() {
+        return Ok(None);
+    }
+    let lines: Vec<String> = failures.iter().map(ToString::to_string).collect();
+    let detail = format!(
+        "reviewer preflight refused {} of {} seat(s), so no seat of this panel was called and nothing was pushed: {}",
+        failures.len(),
+        seats.len(),
+        lines.join(" | ")
+    );
+    let mut receipt = escalation_receipt(gate_id, "reviewer_unavailable", &detail);
+    receipt.next_action =
+        "Correct the named field of each refused seat, then run the gate again".into();
+    for failure in &failures {
+        let record = serde_json::to_string(failure).map_err(|_| Error::Protocol)?;
+        receipt
+            .evidence_refs
+            .push(format!("reviewer_preflight:{record}"));
+    }
+    escalate_with_receipt(
+        deps,
+        gate_id,
+        hub_session_id,
+        "reviewer_unavailable",
+        &detail,
+        &receipt,
+    )
+    .map(Some)
+}
+
 /// Reviewers read the whole PR range, so an oversized diff must never reach the
 /// remote: a pushed, opened PR that no reviewer may read is worse than a
 /// refusal. Returns the escalated gate, or `None` when the range is reviewable.
@@ -3198,20 +3430,9 @@ fn select_reviewers_for_gate(store: &Store, req: &RunPrGateRequest) -> Result<Ve
     select_for_risk(store, req, is_high_risk)
 }
 
-fn select_for_risk(
-    store: &Store,
-    req: &RunPrGateRequest,
-    is_high_risk: bool,
-) -> Result<Vec<ReviewerSpec>> {
-    let (author_cli, author_model, _) = lookup_author_launch(store, &req.run_id)?;
-    let author_vendor = model_vendor(author_cli, author_model.as_deref().unwrap_or("default"));
-    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
-    if req.kind == PrGateKind::JobBranch && mode == ReviewMode::Off {
-        return Err(Error::Policy);
-    }
-    if mode == ReviewMode::Off {
-        return Ok(Vec::new());
-    }
+/// Every seat a panel of this request can be chosen from: the request's own
+/// reviewers, or the saved Reviewer preset when it names none.
+fn configured_reviewers(store: &Store, req: &RunPrGateRequest) -> Result<Vec<ReviewerSpec>> {
     let mut configured: Vec<ReviewerSpec> = req
         .reviewers
         .iter()
@@ -3235,6 +3456,24 @@ fn select_for_risk(
             });
         }
     }
+    Ok(configured)
+}
+
+fn select_for_risk(
+    store: &Store,
+    req: &RunPrGateRequest,
+    is_high_risk: bool,
+) -> Result<Vec<ReviewerSpec>> {
+    let (author_cli, author_model, _) = lookup_author_launch(store, &req.run_id)?;
+    let author_vendor = model_vendor(author_cli, author_model.as_deref().unwrap_or("default"));
+    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+    if req.kind == PrGateKind::JobBranch && mode == ReviewMode::Off {
+        return Err(Error::Policy);
+    }
+    if mode == ReviewMode::Off {
+        return Ok(Vec::new());
+    }
+    let configured = configured_reviewers(store, req)?;
     if configured.is_empty() {
         return Err(Error::Policy);
     }
@@ -3590,22 +3829,13 @@ async fn execute_per_run_pr_gate(
     };
 
     // Reviewer preflight: never push or open a PR that no reviewer can review.
-    let unavailable: Vec<String> = selected_reviewers
-        .iter()
-        .filter(|spec| deps.reviewer.check_available(spec).is_err())
-        .map(|spec| format!("{}/{}", vendor_slug(spec.vendor), spec.model))
-        .collect();
-    if !unavailable.is_empty() {
-        return escalate(
-            deps,
-            &gate.id,
-            req.hub_session_id.as_deref(),
-            "reviewer_unavailable",
-            &format!(
-                "no provider resolves for reviewer(s) {}; nothing was pushed",
-                unavailable.join(", ")
-            ),
-        );
+    if let Some(escalated) = refuse_unlaunchable_seats(
+        deps,
+        &gate.id,
+        req.hub_session_id.as_deref(),
+        &selected_reviewers,
+    )? {
+        return Ok(escalated);
     }
 
     if let Some(target) = target.as_ref() {
@@ -3755,7 +3985,10 @@ async fn execute_per_run_pr_gate(
         }
 
         let mut revise_comments = Vec::new();
-        let candidate = match CandidateReview::prepare(deps, &req, &gate, &selected_reviewers, anchor.as_ref()) {
+        // The final panel is checked below with its seat details, so `prepare`
+        // need not probe a seat that the candidate's risk adds.
+        let configured = configured_reviewers(&deps.store, &req).unwrap_or_default();
+        let candidate = match CandidateReview::prepare(deps, &req, &gate, &configured, anchor.as_ref()) {
             Ok(candidate) => candidate,
             Err(Error::ReviewCoverage) => return escalate(
                 deps, &gate.id, req.hub_session_id.as_deref(), "review_coverage",
@@ -3767,6 +4000,14 @@ async fn execute_per_run_pr_gate(
             ),
         };
         let selected_reviewers = &candidate.seats;
+        if let Some(escalated) = refuse_unlaunchable_seats(
+            deps,
+            &gate.id,
+            req.hub_session_id.as_deref(),
+            selected_reviewers,
+        )? {
+            return Ok(escalated);
+        }
         let rounds = if mode == ReviewMode::MilestoneCrossReview {
             2
         } else {
@@ -4748,22 +4989,10 @@ async fn execute_job_branch_gate(
     let mut current_head = gate.head_sha.clone();
 
     if !resuming_awaiting_checks && mode != ReviewMode::Off {
-        let unavailable: Vec<String> = selected_reviewers
-            .iter()
-            .filter(|spec| deps.reviewer.check_available(spec).is_err())
-            .map(|spec| format!("{}/{}", vendor_slug(spec.vendor), spec.model))
-            .collect();
-        if !unavailable.is_empty() {
-            return escalate(
-                deps,
-                &gate.id,
-                notice_hub.as_deref(),
-                "reviewer_unavailable",
-                &format!(
-                    "no provider resolves for reviewer(s) {}; nothing was pushed",
-                    unavailable.join(", ")
-                ),
-            );
+        if let Some(escalated) =
+            refuse_unlaunchable_seats(deps, &gate.id, notice_hub.as_deref(), &selected_reviewers)?
+        {
+            return Ok(escalated);
         }
     }
 
@@ -4954,11 +5183,13 @@ async fn execute_job_branch_gate(
             let mut revise_comments = Vec::new();
             let mut last_overview = String::new();
             let mut already_in_revise_round = false;
+            // As in a per-Run gate, the final panel is checked below.
+            let configured = configured_reviewers(&deps.store, &req).unwrap_or_default();
             let candidate = match CandidateReview::prepare(
                 deps,
                 &req,
                 &gate,
-                &selected_reviewers,
+                &configured,
                 anchor.as_ref(),
             ) {
                 Ok(candidate) => candidate,
@@ -4980,6 +5211,14 @@ async fn execute_job_branch_gate(
                 ),
             };
             let selected_reviewers = &candidate.seats;
+            if let Some(escalated) = refuse_unlaunchable_seats(
+                deps,
+                &gate.id,
+                notice_hub.as_deref(),
+                selected_reviewers,
+            )? {
+                return Ok(escalated);
+            }
 
             if resuming_revise {
                 resuming_revise = false;
