@@ -173,6 +173,7 @@ impl Store {
         crate::lead_wait::upgrade(&migration)?;
         crate::scm_cursors::upgrade(&migration)?;
         crate::test_results::upgrade(&migration)?;
+        crate::run_telemetry::upgrade(&migration)?;
         crate::maintenance::upgrade(&migration)?;
         crate::stage3::upgrade_device_access(&migration)?;
         crate::stage3::upgrade_notification_progress(&migration)?;

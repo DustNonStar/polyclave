@@ -284,6 +284,7 @@ impl Store {
                 "DELETE FROM mesh_admissions WHERE run_id IN (SELECT id FROM pd_runs)",
                 "DELETE FROM run_publish_origins WHERE run_id IN (SELECT id FROM pd_runs)",
                 "DELETE FROM test_results WHERE run_id IN (SELECT id FROM pd_runs)",
+                "DELETE FROM run_usage_telemetry WHERE run_id IN (SELECT id FROM pd_runs)",
                 "DELETE FROM pr_reviews WHERE pr_gate_id IN (SELECT id FROM pd_gates)",
                 "DELETE FROM pr_gate_checks WHERE pr_gate_id IN (SELECT id FROM pd_gates)",
                 "DELETE FROM pr_gate_fix_commits WHERE pr_gate_id IN (SELECT id FROM pd_gates)",

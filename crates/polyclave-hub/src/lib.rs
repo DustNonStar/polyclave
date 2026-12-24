@@ -12,7 +12,6 @@ pub mod provider;
 pub mod publish_origin;
 pub mod repo_tools;
 pub mod routing;
-pub mod run_telemetry;
 pub mod scm;
 pub mod scm_observer;
 pub mod settlement;
@@ -21,6 +20,8 @@ pub mod stage_report;
 pub mod stage_review;
 pub mod triage;
 pub mod usage;
+/// Shared with the runner, which records it; see `polyclave_store`.
+pub use polyclave_store::run_telemetry;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

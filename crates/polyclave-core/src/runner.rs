@@ -21,6 +21,9 @@ use polyclave_proto::{
     TurnStatus, Vendor, WriterCheck,
 };
 use polyclave_store::maintenance::MaintenanceResult;
+use polyclave_store::run_telemetry::{
+    InvocationSurface, Label, RunTelemetry, TelemetryContext, TelemetryError, TelemetryObserver,
+};
 use polyclave_store::{decode_enum, enum_value, now, Error, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
@@ -862,6 +865,8 @@ impl TurnRunner {
         })
     }
 
+    /// Runs the turn's process and then stores its usage telemetry. Telemetry
+    /// reads the finished outcome and cannot change it.
     fn run_process(
         &self,
         work: &RunWork,
@@ -869,6 +874,35 @@ impl TurnRunner {
         token: &str,
         prompt: String,
         cancel: &AtomicBool,
+    ) -> Exit {
+        let mut telemetry = None;
+        let outcome = self.supervise(work, turn, token, prompt, cancel, &mut telemetry);
+        // Without a release marker no vendor process ran.
+        let ran = outcome.unconfirmed || !matches!(self.release_present(turn), Ok(false));
+        if let Some(telemetry) = telemetry.filter(|_| ran) {
+            let telemetry = telemetry.finish(&outcome);
+            let stored = self.runs.store.record_run_usage_telemetry(
+                &work.run.id,
+                work.attempt.attempt_no,
+                turn,
+                work.run.vendor,
+                &telemetry,
+            );
+            if stored.is_err() {
+                eprintln!("warning: usage telemetry of turn {turn} was not stored");
+            }
+        }
+        outcome
+    }
+
+    fn supervise(
+        &self,
+        work: &RunWork,
+        turn: i64,
+        token: &str,
+        prompt: String,
+        cancel: &AtomicBool,
+        telemetry: &mut Option<TurnTelemetry>,
     ) -> Exit {
         if cancel.load(Ordering::Acquire) || self.runs.ensure_accepting().is_err() {
             return Exit::cancelled();
@@ -985,6 +1019,7 @@ impl TurnRunner {
             return Exit::cancelled();
         }
         let stdin_input = prompt.as_bytes();
+        let started = Instant::now();
         if wrapper.go(stdin_input).is_err() {
             wrapper.kill_and_wait();
             return Exit::unconfirmed("could not confirm worker release or stop");
@@ -993,6 +1028,18 @@ impl TurnRunner {
         let stderr = wrapper.take_stderr();
         let (events, receiver) = std::sync::mpsc::sync_channel(256);
         let vendor = work.run.vendor;
+        let (telemetry, reader_open) = {
+            let (reader_open, reader_done) = std::sync::mpsc::channel::<()>();
+            let telemetry = telemetry.insert(TurnTelemetry {
+                observer: Arc::new(Mutex::new(telemetry_observer(work))),
+                reader_done,
+                started,
+                ended: None,
+                secrets: secrets.clone(),
+            });
+            (telemetry, reader_open)
+        };
+        let observer = telemetry.observer.clone();
         let stdout_secrets = secrets.clone();
         let stall_secrets = secrets.clone();
         let output_seq = Arc::new(AtomicU64::new(0));
@@ -1015,6 +1062,8 @@ impl TurnRunner {
         let reader_denied = reported_denied_tools.clone();
         let reader_thread = if let Some(mut stdout) = stdout {
             Some(std::thread::spawn(move || {
+                // Closed when this thread ends, whichever way it ends.
+                let _reader_open = reader_open;
                 let mut text = String::new();
                 let mut answer = Redactor::default();
                 let mut reasoning = Redactor::default();
@@ -1044,6 +1093,9 @@ impl TurnRunner {
                     }
                     if stdout_secrets.iter().any(|s| text.contains(s)) {
                         continue;
+                    }
+                    if let Ok(mut observer) = observer.lock() {
+                        observer.observe_line(&text, unix_ms());
                     }
                     let reported = reported_worker_error(&text);
                     if vendor == Vendor::Codex {
@@ -1178,6 +1230,7 @@ impl TurnRunner {
             }
             match wrapper.try_wait() {
                 Ok(Some(code)) => {
+                    telemetry.ended = Some(Instant::now());
                     // A full queue can block the reader. Keep receiving until
                     // it closes its sender, but do not wait indefinitely for a
                     // descendant that still holds the stdout pipe open.
@@ -1543,6 +1596,79 @@ impl TurnRunner {
         self.remove_turn_overlays(turn)?;
         remove(&self.marker(turn))
     }
+}
+
+/// The usage telemetry of one turn whose process was released.
+struct TurnTelemetry {
+    observer: Arc<Mutex<TelemetryObserver>>,
+    /// Disconnects when the stdout reader ends.
+    reader_done: std::sync::mpsc::Receiver<()>,
+    started: Instant,
+    ended: Option<Instant>,
+    secrets: Arc<[String]>,
+}
+
+impl TurnTelemetry {
+    /// How long a stopped turn waits for output that its process had already
+    /// written. A descendant can hold the pipe open for longer.
+    const DRAIN: Duration = Duration::from_millis(250);
+
+    fn finish(self, outcome: &Exit) -> RunTelemetry {
+        let ended = self.ended.unwrap_or_else(Instant::now);
+        let _ = self.reader_done.recv_timeout(Self::DRAIN);
+        // After an unconfirmed stop the process may still be running.
+        let duration = (!outcome.unconfirmed)
+            .then(|| u64::try_from(ended.saturating_duration_since(self.started).as_millis()).ok())
+            .flatten();
+        let telemetry = match self.observer.lock() {
+            Ok(observer) => observer.snapshot(duration),
+            Err(poisoned) => poisoned.into_inner().snapshot(duration),
+        };
+        // The reader drops lines that contain a credential as plain text. JSON
+        // can also spell one with escapes, which only the parsed value shows.
+        let clean = serde_json::to_value(&telemetry)
+            .is_ok_and(|value| !contains_secret(&value, &self.secrets));
+        if clean {
+            telemetry
+        } else {
+            RunTelemetry {
+                duration_ms: telemetry.duration_ms,
+                collection_error: Some(TelemetryError::SourceUnavailable),
+                ..RunTelemetry::default()
+            }
+        }
+    }
+}
+
+fn telemetry_observer(work: &RunWork) -> TelemetryObserver {
+    let vendor = work.run.vendor;
+    let effort = worker_effort(vendor, work.reasoning_effort);
+    let context = TelemetryContext {
+        run_id: Label::new(&work.run.id),
+        attempt_no: Some(work.attempt.attempt_no),
+        requested_model: work.run.model.as_deref().and_then(Label::new),
+        requested_reasoning_effort: effort
+            .and_then(|effort| enum_value(effort).ok())
+            .and_then(|effort| Label::new(&effort)),
+        requested_fast_mode: None,
+        surface: match vendor {
+            Vendor::Claude => InvocationSurface::SdkCli,
+            Vendor::Agy => InvocationSurface::Agy,
+            Vendor::Codex | Vendor::Dsh | Vendor::Mcode => InvocationSurface::Cli,
+        },
+        pre_run_quota: None,
+        collected_at: unix_ms(),
+        concurrent_run_ids: None,
+    };
+    TelemetryObserver::new(vendor, context, work.attempt.agent_thread_id.is_some())
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|time| i64::try_from(time.as_millis()).ok())
+        .unwrap_or_default()
 }
 
 struct Slot {

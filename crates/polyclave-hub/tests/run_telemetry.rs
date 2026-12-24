@@ -347,3 +347,176 @@ fn the_structures_fit_other_providers() {
         round_trip(&telemetry);
     }
 }
+
+// ---------------------------------------------------------------------------
+// From a real turn to `get_run`
+
+#[cfg(unix)]
+mod get_run {
+    use super::*;
+    use polyclave_core::{
+        mirror::MirrorManager,
+        runner::{RunnerConfig, TurnRunner},
+        runs::{RunManager, RunRequest},
+    };
+    use polyclave_hub::repo_tools::RepoScope;
+    use polyclave_proto::{TurnMode, Vendor};
+    use polyclave_store::Store;
+    use std::{
+        ffi::OsString,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::Arc,
+    };
+
+    const ARGS: &str = "TELEMETRY_TEST_SUPERVISOR_ARGS";
+
+    struct PassThroughIsolation;
+    impl polyclave_adapters::WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), polyclave_adapters::Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    /// Not a test by itself: the supervisor process of the test below. This
+    /// crate has no binary that could be it.
+    #[test]
+    fn supervisor_helper() {
+        extern "C" {
+            fn dup2(from: i32, to: i32) -> i32;
+        }
+        let Some(file) = std::env::var_os(ARGS) else {
+            return;
+        };
+        let args = std::fs::read_to_string(file).unwrap();
+        let args: Vec<OsString> = args.lines().skip(1).map(OsString::from).collect();
+        // The launcher put the real stdout on 3 and this harness on /dev/null.
+        println!();
+        // SAFETY: both descriptors are open and nothing else uses them.
+        assert_eq!(unsafe { dup2(3, 1) }, 1);
+        std::process::exit(polyclave_os::supervisor_exec_entry(&args).unwrap_or(125));
+    }
+
+    fn script(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn get_run_returns_what_a_real_turn_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = polyclave_os::canonical_real_path(tmp.path()).unwrap();
+        let (repo, state, home) = (root.join("repo"), root.join("state"), root.join("home"));
+        for dir in [&repo, &state, &home] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        // An empty login. No other test of this binary reads these.
+        polyclave_adapters::set_claude_keychain_disabled(true);
+        std::env::set_var("CLAUDE_CONFIG_DIR", &home);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
+        for args in [
+            &["init", "-b", "main", "--template="][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "test@example.invalid"],
+            &["commit", "--allow-empty", "-m", "base"],
+        ] {
+            let git = Command::new("git").arg("-C").arg(&repo).args(args).output();
+            assert!(git.unwrap().status.success(), "{args:?}");
+        }
+        let store = Store::open(state.join("test.sqlite")).unwrap();
+        let (hub, _) = store.project_hub(&repo.to_string_lossy(), "repo").unwrap();
+        let runs = RunManager::new(store, Arc::new(MirrorManager::new(&state).unwrap()));
+
+        std::fs::write(
+            root.join("events"),
+            stream(&[
+                init(),
+                assistant("claude-opus-5-6", None),
+                limit("five_hour", "allowed", 0.5, false),
+                result(),
+            ]),
+        )
+        .unwrap();
+        // `init()` names a session that is no UUID, so nothing may resume it.
+        script(
+            &root.join("cli"),
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\nexec sed 's/\"session_id\":\"s\",*//' '{}'\n",
+                root.join("events").display()
+            ),
+        );
+        script(
+            &root.join("supervisor"),
+            &format!(
+                "#!/bin/sh\nexport {ARGS}=\"$0.$$\"\nprintf '%s\\n' \"$@\" >\"${ARGS}\"\nexec '{}' --exact get_run::supervisor_helper --nocapture 3>&1 >/dev/null\n",
+                std::env::current_exe().unwrap().display()
+            ),
+        );
+        let runner = TurnRunner::new(
+            runs.clone(),
+            &state,
+            "telemetry".into(),
+            RunnerConfig {
+                supervisor: root.join("supervisor"),
+                mcp_url: "http://127.0.0.1:1/mcp".into(),
+                codex: "unavailable".into(),
+                claude: root.join("cli"),
+                worker_isolation: Some(Arc::new(PassThroughIsolation)),
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let request = RunRequest {
+            hub_session_id: hub.clone(),
+            request_id: "create".into(),
+            vendor: Vendor::Claude,
+            model: Some("opus".into()),
+            reasoning_effort: None,
+            repo_cwd: repo.clone(),
+            instructions: "fixture".into(),
+            base_branch: "main".into(),
+            ticket_id: None,
+            review_only: false,
+        };
+        let (run, _) = runs.accept(request).unwrap();
+        let job = runner.schedule(&run.id, TurnMode::Start, "fixture".into());
+        let run = job.unwrap().join().unwrap().unwrap();
+
+        let scope = RepoScope::from_registered(&repo).unwrap();
+        let view = scope.get_run(&runs, &hub, "hub", &run.id).unwrap();
+        let view = serde_json::to_value(&view).unwrap();
+        // The turn and the two corrections that ask for a missing result.
+        let turns = view["usage"]["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 3, "{view}");
+        for turn in turns {
+            let telemetry = &turn["telemetry"];
+            let reported = |value: Value| json!({"value": value, "source": "vendor_reported"});
+            assert_eq!(telemetry["usage"]["input_tokens"], reported(json!(12)));
+            assert_eq!(telemetry["usage"]["cost_usd"], reported(json!(0.25)));
+            assert_eq!(telemetry["duration_ms"]["source"], "host_observed");
+            assert_eq!(
+                telemetry["invocation"]["effective_model"],
+                "claude-opus-5-6"
+            );
+            assert_eq!(
+                telemetry["quota"]["post_run"]["five_hour_utilization_pct"],
+                50.0
+            );
+        }
+        let total = &view["usage"]["total"];
+        assert_eq!(total["complete"], true);
+        assert_eq!(total["usage"]["input_tokens"]["value"], 36);
+        assert_eq!(
+            total["usage"]["reasoning_output_tokens"],
+            json!({"value": null, "source": "unknown"})
+        );
+        assert!(!view.to_string().contains("private words"));
+    }
+}

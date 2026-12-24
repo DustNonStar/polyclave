@@ -1,7 +1,7 @@
 use crate::{Error, Result};
 use polyclave_core::runs::RunManager;
 use polyclave_proto::{AttemptStatus, EndReason, RunStatus, StuckCommandRecordDto};
-use polyclave_store::parse_review_report_verdict;
+use polyclave_store::{parse_review_report_verdict, run_telemetry::RunUsage};
 use serde::Serialize;
 use std::{
     fs,
@@ -12,6 +12,8 @@ use std::{
 const MAX_FILE: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 10_000;
 pub const MAX_RUN_REPORT_BYTES: usize = 32 * 1024;
+/// The newest turns `get_run` lists. The total always covers every turn.
+pub const MAX_RUN_USAGE_TURNS: usize = 20;
 
 #[derive(Debug, Serialize)]
 pub struct RunReportView {
@@ -34,6 +36,9 @@ pub struct RunReportView {
     pub valid_review: Option<bool>,
     pub worker_claim: Option<String>,
     pub stuck_commands: Vec<StuckCommandRecordDto>,
+    /// What the vendor reported and the host measured, numbers and labels
+    /// only. `None` if it could not be read, which never fails the call.
+    pub usage: Option<RunUsage>,
 }
 
 pub struct RepoScope(PathBuf);
@@ -286,6 +291,16 @@ impl RepoScope {
             None => (None, false),
         };
 
+        let usage = runs
+            .store
+            .run_usage_telemetry(&run.id)
+            .ok()
+            .map(|mut usage| {
+                let older = usage.turns.len().saturating_sub(MAX_RUN_USAGE_TURNS);
+                usage.turns.drain(..older);
+                usage
+            });
+
         Ok(RunReportView {
             run_id: run.id,
             ticket_id: run.ticket_id,
@@ -306,6 +321,7 @@ impl RepoScope {
             valid_review,
             worker_claim: redact_opt(evidence.worker_claim),
             stuck_commands: run.stuck_commands,
+            usage,
         })
     }
 }
@@ -583,6 +599,17 @@ mod tests {
         assert!(view.report_truncated);
         assert!(view.report.as_ref().unwrap().len() <= MAX_RUN_REPORT_BYTES);
         assert_eq!(view.ticket_id, "t-a");
+        // A Run from before usage was recorded: its turn is missing, not free.
+        let usage = view.usage.as_ref().unwrap();
+        assert!(usage.turns.is_empty());
+        assert_eq!(
+            (usage.total.missing_turns, usage.total.complete),
+            (1, false)
+        );
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["usage"]["total"]["usage"]["input_tokens"],
+            serde_json::json!({"value": null, "source": "unknown"})
+        );
         assert_eq!(view.result_sha, None);
 
         // Short report with secrets verifies redaction directly.

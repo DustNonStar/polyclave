@@ -13,6 +13,7 @@ mod publish;
 pub mod remote_dispatch;
 mod repo_scm;
 pub mod role_presets;
+pub mod run_telemetry;
 mod scm_cursors;
 pub mod test_results;
 pub use control_mode::{ControlMode, ProjectControlState};
