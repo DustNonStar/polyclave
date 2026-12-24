@@ -120,15 +120,6 @@ pub fn free_space(path: &Path) -> std::io::Result<u64> {
     Ok(available)
 }
 
-#[cfg(test)]
-mod free_space_tests {
-    #[test]
-    fn probes_real_volume_and_reports_missing_path() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(super::free_space(dir.path()).unwrap() > 0);
-        assert!(super::free_space(&dir.path().join("missing")).is_err());
-    }
-}
 #[derive(Clone)]
 pub struct TurnRunner {
     pub runs: RunManager,
@@ -1950,6 +1941,16 @@ fn usable_codex_service_tier(result: polyclave_store::Result<Option<String>>) ->
             None
         }
         Ok(None) => None,
+    }
+}
+
+#[cfg(test)]
+mod free_space_tests {
+    #[test]
+    fn probes_real_volume_and_reports_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::free_space(dir.path()).unwrap() > 0);
+        assert!(super::free_space(&dir.path().join("missing")).is_err());
     }
 }
 

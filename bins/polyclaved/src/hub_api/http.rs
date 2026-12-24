@@ -21,114 +21,6 @@ use polyclave_store::stage3::{NewMeshNode, NewNotificationChannel};
 use polyclave_store::stage4::{NewLocalSkill, SkillChange};
 use polyclave_store::{memory_digest, MemoryApproval};
 
-#[cfg(test)]
-mod model_discovery_tests {
-    use super::*;
-
-    #[test]
-    fn parses_agy_tabular_models() {
-        assert_eq!(
-            parse_agy_models_output("Fetching...\n a \t A\na\tAgain\n\tbad\nb\t B\n"),
-            vec!["a", "b"]
-        );
-    }
-
-    #[test]
-    fn parses_dsh_config_models() {
-        let input = "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: 'deepseek/chat'\n- id: other\n    providers:\n      nvidia:\n        models:\n          - id: google/gemma-3-12b-it\n          - id: \"other\"\n      deepseek-official:\n        models:\n          - id: deepseek-chat\n";
-        assert_eq!(
-            parse_dsh_dump_config_models(input),
-            vec![
-                "deepseek-official/deepseek/chat",
-                "nvidia/google/gemma-3-12b-it",
-                "nvidia/other",
-                "deepseek-official/deepseek-chat"
-            ]
-        );
-        for model in parse_dsh_dump_config_models(input) {
-            let (provider, id) = polyclave_adapters::dsh_split_provider_model(&model).unwrap();
-            let overlay = polyclave_adapters::render_dsh_patch_yaml(None, Some(&model)).unwrap();
-            assert!(overlay.contains(&format!("    provider: {provider}\n")));
-            assert!(overlay.contains(&format!("    model: \"{id}\"\n")));
-        }
-    }
-
-    #[tokio::test]
-    async fn discovery_falls_back_for_missing_binary() {
-        assert_eq!(
-            discover_models("polyclave-no-such-executable", &[], parse_agy_models_output).await,
-            vec!["default"]
-        );
-    }
-}
-
-#[cfg(all(test, unix))]
-pub(super) mod model_discovery_fixture_helpers {
-    use std::os::unix::fs::PermissionsExt;
-
-    pub(in crate::hub_api) fn run_cli_model_discovery_parent(child_test_filter: &str) {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let patch = dir
-            .path()
-            .join("profiles")
-            .join("headless")
-            .join("cordis.patch.yml");
-        std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
-        let user_patch_yaml = "\
-- id: agent-default-model
-  config:
-    provider: alpha
-    model: first
-- id: providers
-  config:
-    providers:
-      alpha:
-        models:
-          - id: first
-      beta:
-        models:
-          - id: second
-- insert:
-    - id: synthetic-unapproved-mcp
-      name: '@deepseek-ai/dsh-mcp-client'
-      config:
-        serverName: synthetic-unapproved
-";
-        std::fs::write(&patch, user_patch_yaml).unwrap();
-        for (name, script) in [
-            ("agy", "#!/bin/sh\nprintf 'agy-model\\tAgy model\\n'\n"),
-            ("dsh", "#!/bin/sh\n[ \"$#\" -eq 7 ] && [ \"$1\" = --profile ] && [ \"$2\" = headless ] && [ \"$3\" = --patch ] && [ \"$5\" = --patch ] && [ \"$7\" = --dump-config ] || exit 1\norig=\"$DSH_HOME/profiles/headless/cordis.patch.yml\"\n[ \"$4\" != \"$orig\" ] && [ \"$6\" != \"$orig\" ] && [ \"$6\" != \"$4\" ] || exit 2\ncmp -s \"$4\" \"$orig\" || exit 3\ngrep -q 'provider: alpha' \"$4\" && grep -q 'alpha:' \"$4\" && grep -q 'beta:' \"$4\" && grep -q 'id: second' \"$4\" || exit 4\nawk '\n  $0 == \"- id: synthetic-unapproved-mcp\" { saw = 1; next }\n  saw && $0 == \"  disabled: true\" { ok = 1; saw = 0; next }\n  { saw = 0 }\n  END { exit(ok ? 0 : 1) }\n' \"$6\" || exit 5\n! grep -q 'mcp-polyclave' \"$6\" && ! grep -q 'agent-default-model' \"$6\" && ! grep -q 'reasoningEffort' \"$6\" || exit 6\nprintf '%s\\n' '- id: agent-default-model' '  config:' '    provider: alpha' '    model: first' '- id: providers' '    providers:' '      alpha:' '        models:' '          - id: first' '      beta:' '        models:' '          - id: second'\n"),
-        ] {
-            let path = bin.join(name);
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", child_test_filter, "--nocapture"])
-            .env("POLYCLAVE_DISCOVERY_CHILD", "1")
-            .env(
-                "PATH",
-                std::env::join_paths([
-                    bin.as_path(),
-                    std::path::Path::new("/usr/bin"),
-                    std::path::Path::new("/bin"),
-                ])
-                .unwrap(),
-            )
-            .env("DSH_HOME", dir.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(std::fs::read_to_string(&patch).unwrap(), user_patch_yaml);
-    }
-}
-
 pub(super) async fn mcp(
     State(hub): State<Hub>,
     headers: HeaderMap,
@@ -2903,325 +2795,6 @@ async fn test_notifications(State(hub): State<Hub>) -> Reply {
     Ok(Json(json!(report)))
 }
 
-#[cfg(test)]
-mod notification_tests {
-    use super::*;
-    use axum::body::to_bytes;
-    use axum::http::{header, Request};
-    use polyclave_proto::NotificationChannelKind;
-    use std::sync::{Arc, Mutex};
-    use tower::ServiceExt;
-
-    fn authed_req(method: &str, uri: &str, body: Option<Value>) -> Request<axum::body::Body> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::HOST, "127.0.0.1:4310")
-            .header(header::AUTHORIZATION, "Bearer cap-token");
-        let payload = if let Some(b) = body {
-            builder = builder.header(header::CONTENT_TYPE, "application/json");
-            axum::body::Body::from(b.to_string())
-        } else {
-            axum::body::Body::empty()
-        };
-        builder.body(payload).unwrap()
-    }
-
-    async fn read_json(resp: axum::response::Response) -> Value {
-        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap()
-    }
-
-    #[tokio::test]
-    async fn save_rejects_invalid_ntfy_topic_kind_and_endpoint_with_policy_violation() {
-        let (_dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
-        let store = hub.store.clone();
-        let app = crate::routes::router(
-            crate::routes::App {
-                store: store.clone(),
-                runs: hub.runs.clone(),
-                runner: hub.runner.clone(),
-                stream: hub.stream.clone(),
-                hub: Some(hub.clone()),
-            },
-            crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store)),
-        );
-
-        let too_long_topic = "a".repeat(65);
-        for (payload, field) in [
-            (
-                json!({
-                    "kind": "ntfy", "label": "Bad topic slash",
-                    "endpoint": "http://127.0.0.1:8090", "topic": "two/topics"
-                }),
-                "topic",
-            ),
-            (
-                json!({
-                    "kind": "ntfy", "label": "Bad topic space",
-                    "endpoint": "http://127.0.0.1:8090", "topic": "bad topic"
-                }),
-                "topic",
-            ),
-            (
-                json!({
-                    "kind": "ntfy", "label": "Empty topic",
-                    "endpoint": "http://127.0.0.1:8090", "topic": ""
-                }),
-                "topic",
-            ),
-            (
-                json!({
-                    "kind": "ntfy", "label": "Dot topic",
-                    "endpoint": "http://127.0.0.1:8090", "topic": ".."
-                }),
-                "topic",
-            ),
-            (
-                json!({
-                    "kind": "ntfy", "label": "Long topic",
-                    "endpoint": "http://127.0.0.1:8090", "topic": too_long_topic
-                }),
-                "topic",
-            ),
-            (
-                json!({
-                    "kind": "telegram", "label": "Bad kind",
-                    "endpoint": "http://127.0.0.1:8090", "topic": "poly"
-                }),
-                "kind",
-            ),
-            (
-                json!({
-                    "kind": "ntfy", "label": "Public endpoint",
-                    "endpoint": "https://ntfy.sh", "topic": "poly"
-                }),
-                "endpoint",
-            ),
-        ] {
-            let resp = app
-                .clone()
-                .oneshot(authed_req(
-                    "POST",
-                    "/api/notifications/channels",
-                    Some(payload),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::CONFLICT, "field={field}");
-            let body = read_json(resp).await;
-            assert_eq!(body["code"], "policy_violation", "field={field}");
-            assert!(
-                body["message"].as_str().unwrap_or_default().contains(field),
-                "expected message naming {field}, got {body}"
-            );
-        }
-
-        let list_resp = app
-            .clone()
-            .oneshot(authed_req("GET", "/api/notifications/channels", None))
-            .await
-            .unwrap();
-        assert_eq!(list_resp.status(), StatusCode::OK);
-        assert_eq!(read_json(list_resp).await.as_array().unwrap().len(), 0);
-        hub.close().await;
-    }
-
-    #[tokio::test]
-    async fn self_test_reports_delivered_failed_delivered_without_stopping() {
-        let (_dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
-        let store = hub.store.clone();
-        let app = crate::routes::router(
-            crate::routes::App {
-                store: store.clone(),
-                runs: hub.runs.clone(),
-                runner: hub.runner.clone(),
-                stream: hub.stream.clone(),
-                hub: Some(hub.clone()),
-            },
-            crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store)),
-        );
-
-        let received = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen = received.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                axum::Router::new().fallback(move |uri: axum::http::Uri| {
-                    let seen = seen.clone();
-                    async move {
-                        seen.lock().unwrap().push(uri.path().to_owned());
-                        "ok"
-                    }
-                }),
-            )
-            .await
-            .unwrap();
-        });
-
-        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed_listener.local_addr().unwrap();
-        drop(closed_listener);
-
-        let mut ids = Vec::new();
-        for (label, endpoint, topic) in [
-            ("First", format!("http://{addr}"), "ch1"),
-            ("Middle", format!("http://{closed_addr}"), "ch2"),
-            ("Third", format!("http://{addr}"), "ch3"),
-        ] {
-            let resp = app
-                .clone()
-                .oneshot(authed_req(
-                    "POST",
-                    "/api/notifications/channels",
-                    Some(json!({
-                        "kind": "ntfy",
-                        "label": label,
-                        "endpoint": endpoint,
-                        "topic": topic,
-                        "enabled": true
-                    })),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            let saved = read_json(resp).await;
-            ids.push(saved["id"].as_str().unwrap().to_owned());
-        }
-
-        let test_resp = app
-            .clone()
-            .oneshot(authed_req("POST", "/api/notifications/test", None))
-            .await
-            .unwrap();
-        assert_eq!(test_resp.status(), StatusCode::OK);
-        let body = read_json(test_resp).await;
-        assert_eq!(body["delivered"], 2);
-        assert_eq!(body["failed"], 1);
-        let results = body["results"].as_array().unwrap();
-        assert_eq!(results.len(), 3);
-        // list_notification_channels orders newest first (Third, Middle, First).
-        assert_eq!(results[0]["id"], ids[2]);
-        assert_eq!(results[0]["delivered"], true);
-        assert!(results[0]["error_class"].is_null());
-        assert_eq!(results[1]["id"], ids[1]);
-        assert_eq!(results[1]["delivered"], false);
-        assert_eq!(results[1]["error_class"], "transport");
-        assert_eq!(results[2]["id"], ids[0]);
-        assert_eq!(results[2]["delivered"], true);
-        assert!(results[2]["error_class"].is_null());
-
-        let mut paths = received.lock().unwrap().clone();
-        paths.sort();
-        assert_eq!(paths, vec!["/ch1", "/ch3"]);
-
-        srv.abort();
-        hub.close().await;
-    }
-
-    #[tokio::test]
-    async fn existing_invalid_channel_is_kept_and_reported_in_list_and_self_test() {
-        let (_dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
-        let store = hub.store.clone();
-        let app = crate::routes::router(
-            crate::routes::App {
-                store: store.clone(),
-                runs: hub.runs.clone(),
-                runner: hub.runner.clone(),
-                stream: hub.stream.clone(),
-                hub: Some(hub.clone()),
-            },
-            crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store.clone())),
-        );
-
-        let received = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen = received.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                axum::Router::new().fallback(move |uri: axum::http::Uri| {
-                    let seen = seen.clone();
-                    async move {
-                        seen.lock().unwrap().push(uri.path().to_owned());
-                        "ok"
-                    }
-                }),
-            )
-            .await
-            .unwrap();
-        });
-
-        // Simulate a channel persisted before validation existed.
-        let legacy = store
-            .upsert_notification_channel(NewNotificationChannel {
-                id: None,
-                kind: NotificationChannelKind::Ntfy,
-                label: "Legacy bad".into(),
-                endpoint: format!("http://{addr}"),
-                topic: "two/topics".into(),
-                enabled: true,
-            })
-            .unwrap();
-        let valid = store
-            .upsert_notification_channel(NewNotificationChannel {
-                id: None,
-                kind: NotificationChannelKind::Ntfy,
-                label: "Valid".into(),
-                endpoint: format!("http://{addr}"),
-                topic: "valid_1".into(),
-                enabled: true,
-            })
-            .unwrap();
-
-        let list_resp = app
-            .clone()
-            .oneshot(authed_req("GET", "/api/notifications/channels", None))
-            .await
-            .unwrap();
-        assert_eq!(list_resp.status(), StatusCode::OK);
-        let list = read_json(list_resp).await;
-        let items = list.as_array().unwrap();
-        assert_eq!(items.len(), 2);
-        let legacy_row = items.iter().find(|r| r["id"] == legacy.id).unwrap();
-        let valid_row = items.iter().find(|r| r["id"] == valid.id).unwrap();
-        assert!(legacy_row["validation_error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("topic"));
-        assert!(valid_row["validation_error"].is_null());
-
-        let test_resp = app
-            .clone()
-            .oneshot(authed_req("POST", "/api/notifications/test", None))
-            .await
-            .unwrap();
-        assert_eq!(test_resp.status(), StatusCode::OK);
-        let test_body = read_json(test_resp).await;
-        assert_eq!(test_body["delivered"], 1);
-        assert_eq!(test_body["failed"], 1);
-        let results = test_body["results"].as_array().unwrap();
-        let legacy_res = results.iter().find(|r| r["id"] == legacy.id).unwrap();
-        let valid_res = results.iter().find(|r| r["id"] == valid.id).unwrap();
-        assert_eq!(legacy_res["delivered"], false);
-        assert_eq!(legacy_res["error_class"], "policy_violation");
-        assert!(legacy_res["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("topic"));
-        assert_eq!(valid_res["delivered"], true);
-        assert_eq!(*received.lock().unwrap(), vec!["/valid_1"]);
-
-        // Channel was not deleted by listing or self-testing.
-        assert_eq!(store.list_notification_channels().unwrap().len(), 2);
-
-        srv.abort();
-        hub.close().await;
-    }
-}
-
 async fn evolution_suggestions(State(hub): State<Hub>) -> Reply {
     let list = run_blocking(move || {
         hub.store
@@ -3836,6 +3409,433 @@ async fn mesh_run_status(
         // gets the same answer, so a probe cannot tell the two apart.
         Ok(_) => StatusCode::FORBIDDEN.into_response(),
         Err(err) => err.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod model_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn parses_agy_tabular_models() {
+        assert_eq!(
+            parse_agy_models_output("Fetching...\n a \t A\na\tAgain\n\tbad\nb\t B\n"),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn parses_dsh_config_models() {
+        let input = "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: 'deepseek/chat'\n- id: other\n    providers:\n      nvidia:\n        models:\n          - id: google/gemma-3-12b-it\n          - id: \"other\"\n      deepseek-official:\n        models:\n          - id: deepseek-chat\n";
+        assert_eq!(
+            parse_dsh_dump_config_models(input),
+            vec![
+                "deepseek-official/deepseek/chat",
+                "nvidia/google/gemma-3-12b-it",
+                "nvidia/other",
+                "deepseek-official/deepseek-chat"
+            ]
+        );
+        for model in parse_dsh_dump_config_models(input) {
+            let (provider, id) = polyclave_adapters::dsh_split_provider_model(&model).unwrap();
+            let overlay = polyclave_adapters::render_dsh_patch_yaml(None, Some(&model)).unwrap();
+            assert!(overlay.contains(&format!("    provider: {provider}\n")));
+            assert!(overlay.contains(&format!("    model: \"{id}\"\n")));
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_falls_back_for_missing_binary() {
+        assert_eq!(
+            discover_models("polyclave-no-such-executable", &[], parse_agy_models_output).await,
+            vec!["default"]
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) mod model_discovery_fixture_helpers {
+    use std::os::unix::fs::PermissionsExt;
+
+    pub(in crate::hub_api) fn run_cli_model_discovery_parent(child_test_filter: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let patch = dir
+            .path()
+            .join("profiles")
+            .join("headless")
+            .join("cordis.patch.yml");
+        std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+        let user_patch_yaml = "\
+- id: agent-default-model
+  config:
+    provider: alpha
+    model: first
+- id: providers
+  config:
+    providers:
+      alpha:
+        models:
+          - id: first
+      beta:
+        models:
+          - id: second
+- insert:
+    - id: synthetic-unapproved-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: synthetic-unapproved
+";
+        std::fs::write(&patch, user_patch_yaml).unwrap();
+        for (name, script) in [
+            ("agy", "#!/bin/sh\nprintf 'agy-model\\tAgy model\\n'\n"),
+            ("dsh", "#!/bin/sh\n[ \"$#\" -eq 7 ] && [ \"$1\" = --profile ] && [ \"$2\" = headless ] && [ \"$3\" = --patch ] && [ \"$5\" = --patch ] && [ \"$7\" = --dump-config ] || exit 1\norig=\"$DSH_HOME/profiles/headless/cordis.patch.yml\"\n[ \"$4\" != \"$orig\" ] && [ \"$6\" != \"$orig\" ] && [ \"$6\" != \"$4\" ] || exit 2\ncmp -s \"$4\" \"$orig\" || exit 3\ngrep -q 'provider: alpha' \"$4\" && grep -q 'alpha:' \"$4\" && grep -q 'beta:' \"$4\" && grep -q 'id: second' \"$4\" || exit 4\nawk '\n  $0 == \"- id: synthetic-unapproved-mcp\" { saw = 1; next }\n  saw && $0 == \"  disabled: true\" { ok = 1; saw = 0; next }\n  { saw = 0 }\n  END { exit(ok ? 0 : 1) }\n' \"$6\" || exit 5\n! grep -q 'mcp-polyclave' \"$6\" && ! grep -q 'agent-default-model' \"$6\" && ! grep -q 'reasoningEffort' \"$6\" || exit 6\nprintf '%s\\n' '- id: agent-default-model' '  config:' '    provider: alpha' '    model: first' '- id: providers' '    providers:' '      alpha:' '        models:' '          - id: first' '      beta:' '        models:' '          - id: second'\n"),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", child_test_filter, "--nocapture"])
+            .env("POLYCLAVE_DISCOVERY_CHILD", "1")
+            .env(
+                "PATH",
+                std::env::join_paths([
+                    bin.as_path(),
+                    std::path::Path::new("/usr/bin"),
+                    std::path::Path::new("/bin"),
+                ])
+                .unwrap(),
+            )
+            .env("DSH_HOME", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), user_patch_yaml);
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::{header, Request};
+    use polyclave_proto::NotificationChannelKind;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    fn authed_req(method: &str, uri: &str, body: Option<Value>) -> Request<axum::body::Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:4310")
+            .header(header::AUTHORIZATION, "Bearer cap-token");
+        let payload = if let Some(b) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            axum::body::Body::from(b.to_string())
+        } else {
+            axum::body::Body::empty()
+        };
+        builder.body(payload).unwrap()
+    }
+
+    async fn read_json(resp: axum::response::Response) -> Value {
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn save_rejects_invalid_ntfy_topic_kind_and_endpoint_with_policy_violation() {
+        let (_dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
+        let store = hub.store.clone();
+        let app = crate::routes::router(
+            crate::routes::App {
+                store: store.clone(),
+                runs: hub.runs.clone(),
+                runner: hub.runner.clone(),
+                stream: hub.stream.clone(),
+                hub: Some(hub.clone()),
+            },
+            crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store)),
+        );
+
+        let too_long_topic = "a".repeat(65);
+        for (payload, field) in [
+            (
+                json!({
+                    "kind": "ntfy", "label": "Bad topic slash",
+                    "endpoint": "http://127.0.0.1:8090", "topic": "two/topics"
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Bad topic space",
+                    "endpoint": "http://127.0.0.1:8090", "topic": "bad topic"
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Empty topic",
+                    "endpoint": "http://127.0.0.1:8090", "topic": ""
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Dot topic",
+                    "endpoint": "http://127.0.0.1:8090", "topic": ".."
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Long topic",
+                    "endpoint": "http://127.0.0.1:8090", "topic": too_long_topic
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "telegram", "label": "Bad kind",
+                    "endpoint": "http://127.0.0.1:8090", "topic": "poly"
+                }),
+                "kind",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Public endpoint",
+                    "endpoint": "https://ntfy.sh", "topic": "poly"
+                }),
+                "endpoint",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(authed_req(
+                    "POST",
+                    "/api/notifications/channels",
+                    Some(payload),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "field={field}");
+            let body = read_json(resp).await;
+            assert_eq!(body["code"], "policy_violation", "field={field}");
+            assert!(
+                body["message"].as_str().unwrap_or_default().contains(field),
+                "expected message naming {field}, got {body}"
+            );
+        }
+
+        let list_resp = app
+            .clone()
+            .oneshot(authed_req("GET", "/api/notifications/channels", None))
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        assert_eq!(read_json(list_resp).await.as_array().unwrap().len(), 0);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn self_test_reports_delivered_failed_delivered_without_stopping() {
+        let (_dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
+        let store = hub.store.clone();
+        let app = crate::routes::router(
+            crate::routes::App {
+                store: store.clone(),
+                runs: hub.runs.clone(),
+                runner: hub.runner.clone(),
+                stream: hub.stream.clone(),
+                hub: Some(hub.clone()),
+            },
+            crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store)),
+        );
+
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = received.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(uri.path().to_owned());
+                        "ok"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let mut ids = Vec::new();
+        for (label, endpoint, topic) in [
+            ("First", format!("http://{addr}"), "ch1"),
+            ("Middle", format!("http://{closed_addr}"), "ch2"),
+            ("Third", format!("http://{addr}"), "ch3"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(authed_req(
+                    "POST",
+                    "/api/notifications/channels",
+                    Some(json!({
+                        "kind": "ntfy",
+                        "label": label,
+                        "endpoint": endpoint,
+                        "topic": topic,
+                        "enabled": true
+                    })),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let saved = read_json(resp).await;
+            ids.push(saved["id"].as_str().unwrap().to_owned());
+        }
+
+        let test_resp = app
+            .clone()
+            .oneshot(authed_req("POST", "/api/notifications/test", None))
+            .await
+            .unwrap();
+        assert_eq!(test_resp.status(), StatusCode::OK);
+        let body = read_json(test_resp).await;
+        assert_eq!(body["delivered"], 2);
+        assert_eq!(body["failed"], 1);
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        // list_notification_channels orders newest first (Third, Middle, First).
+        assert_eq!(results[0]["id"], ids[2]);
+        assert_eq!(results[0]["delivered"], true);
+        assert!(results[0]["error_class"].is_null());
+        assert_eq!(results[1]["id"], ids[1]);
+        assert_eq!(results[1]["delivered"], false);
+        assert_eq!(results[1]["error_class"], "transport");
+        assert_eq!(results[2]["id"], ids[0]);
+        assert_eq!(results[2]["delivered"], true);
+        assert!(results[2]["error_class"].is_null());
+
+        let mut paths = received.lock().unwrap().clone();
+        paths.sort();
+        assert_eq!(paths, vec!["/ch1", "/ch3"]);
+
+        srv.abort();
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn existing_invalid_channel_is_kept_and_reported_in_list_and_self_test() {
+        let (_dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
+        let store = hub.store.clone();
+        let app = crate::routes::router(
+            crate::routes::App {
+                store: store.clone(),
+                runs: hub.runs.clone(),
+                runner: hub.runner.clone(),
+                stream: hub.stream.clone(),
+                hub: Some(hub.clone()),
+            },
+            crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store.clone())),
+        );
+
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = received.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(uri.path().to_owned());
+                        "ok"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        // Simulate a channel persisted before validation existed.
+        let legacy = store
+            .upsert_notification_channel(NewNotificationChannel {
+                id: None,
+                kind: NotificationChannelKind::Ntfy,
+                label: "Legacy bad".into(),
+                endpoint: format!("http://{addr}"),
+                topic: "two/topics".into(),
+                enabled: true,
+            })
+            .unwrap();
+        let valid = store
+            .upsert_notification_channel(NewNotificationChannel {
+                id: None,
+                kind: NotificationChannelKind::Ntfy,
+                label: "Valid".into(),
+                endpoint: format!("http://{addr}"),
+                topic: "valid_1".into(),
+                enabled: true,
+            })
+            .unwrap();
+
+        let list_resp = app
+            .clone()
+            .oneshot(authed_req("GET", "/api/notifications/channels", None))
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list = read_json(list_resp).await;
+        let items = list.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let legacy_row = items.iter().find(|r| r["id"] == legacy.id).unwrap();
+        let valid_row = items.iter().find(|r| r["id"] == valid.id).unwrap();
+        assert!(legacy_row["validation_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("topic"));
+        assert!(valid_row["validation_error"].is_null());
+
+        let test_resp = app
+            .clone()
+            .oneshot(authed_req("POST", "/api/notifications/test", None))
+            .await
+            .unwrap();
+        assert_eq!(test_resp.status(), StatusCode::OK);
+        let test_body = read_json(test_resp).await;
+        assert_eq!(test_body["delivered"], 1);
+        assert_eq!(test_body["failed"], 1);
+        let results = test_body["results"].as_array().unwrap();
+        let legacy_res = results.iter().find(|r| r["id"] == legacy.id).unwrap();
+        let valid_res = results.iter().find(|r| r["id"] == valid.id).unwrap();
+        assert_eq!(legacy_res["delivered"], false);
+        assert_eq!(legacy_res["error_class"], "policy_violation");
+        assert!(legacy_res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("topic"));
+        assert_eq!(valid_res["delivered"], true);
+        assert_eq!(*received.lock().unwrap(), vec!["/valid_1"]);
+
+        // Channel was not deleted by listing or self-testing.
+        assert_eq!(store.list_notification_channels().unwrap().len(), 2);
+
+        srv.abort();
+        hub.close().await;
     }
 }
 

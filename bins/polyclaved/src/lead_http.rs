@@ -24,35 +24,6 @@ fn should_autostart(result: &Result<Value, DaemonError>, missing_token: bool) ->
         || (missing_token && message.starts_with("Could not read daemon auth file (")))
 }
 
-#[cfg(test)]
-mod autostart_tests {
-    use super::*;
-
-    #[test]
-    fn startup_only_for_missing_token_or_failed_connection() {
-        let missing = Err(DaemonError::Other(
-            "Could not read daemon auth file (missing)".into(),
-        ));
-        let connection = Err(DaemonError::Other(
-            "Failed to connect to polyclaved: refused".into(),
-        ));
-        assert!(should_autostart(&missing, true));
-        assert!(!should_autostart(&missing, false));
-        assert!(should_autostart(&connection, false));
-        for message in [
-            "HTTP 401: denied",
-            "HTTP 500: error",
-            "Daemon auth file is empty",
-        ] {
-            assert!(!should_autostart(
-                &Err(DaemonError::Other(message.into())),
-                true
-            ));
-        }
-        assert!(!should_autostart(&Err(DaemonError::Cancelled), true));
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum DaemonError {
     TimedOut(String),
@@ -692,4 +663,33 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, DaemonError>
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+
+    #[test]
+    fn startup_only_for_missing_token_or_failed_connection() {
+        let missing = Err(DaemonError::Other(
+            "Could not read daemon auth file (missing)".into(),
+        ));
+        let connection = Err(DaemonError::Other(
+            "Failed to connect to polyclaved: refused".into(),
+        ));
+        assert!(should_autostart(&missing, true));
+        assert!(!should_autostart(&missing, false));
+        assert!(should_autostart(&connection, false));
+        for message in [
+            "HTTP 401: denied",
+            "HTTP 500: error",
+            "Daemon auth file is empty",
+        ] {
+            assert!(!should_autostart(
+                &Err(DaemonError::Other(message.into())),
+                true
+            ));
+        }
+        assert!(!should_autostart(&Err(DaemonError::Cancelled), true));
+    }
 }
