@@ -160,3 +160,7 @@ S4-C66 选 A。先恢复指定流程，再按现有策略批准。暂停期间�
 6. [D28](28-review-sampling.md) 现有角色复核失败前提与影响范围，后接 [D38](38-code-intelligence.md)。
 7. [D34](34-manager-acceptance.md) 关联候选、产物、运行版本、真实操作和独立结果。
 8. [D39](39-workflows-and-mail.md) 复用现有预设，选择排查、缺陷和复杂功能步骤。按 [D52](52-evidence-and-efficiency.md) 实测收益。
+
+## 2026-12-24　阶段 2.5 插入门禁审查可靠性修复
+
+Owner 已确认先暂停原候选交付，提前处理 S25-15 的审查部分及 S25-17。按 [D47 §7](47-review-pipeline.md#review-deadlines) 和 [D50 §16](50-durable-execution.md#review-progress) 区分观察、硬截止、错误和真实审查意见。300/1200/5400 秒为可配置试验值。原工单保留全部证据，修复部署验证后走完整门禁。不得借此外部快进、自动调档或进入阶段 3。
