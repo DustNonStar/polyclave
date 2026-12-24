@@ -309,6 +309,8 @@ struct AcpOneShotRequest {
     model: String,
     reasoning_effort: Option<ReasoningEffort>,
     prompt: String,
+    /// `DenyAll` except for a PR gate review; see `GateReviewCliProvider`.
+    permission_policy: polyclave_adapters::acp::PermissionPolicy,
     events: broadcast::Sender<ProviderEvent>,
     timeout: Duration,
 }
@@ -392,6 +394,7 @@ async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
         model,
         reasoning_effort,
         prompt,
+        permission_policy,
         events,
         timeout,
     } = req;
@@ -460,7 +463,7 @@ async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
             }),
             resume: None,
             mcp_url: None,
-            permission_policy: polyclave_adapters::acp::PermissionPolicy::DenyAll,
+            permission_policy,
             strict_resume: false,
         };
         let mut sink = AgyBridgeSink::new(events.clone());
@@ -976,12 +979,48 @@ impl HubModelProvider for OneShotCliModelProvider {
     }
 }
 
+/// The one-shot CLI provider of a PR gate review. An agy or mcode agent may
+/// read, search, fetch and run commands inside the read-only one-shot
+/// confinement; any other tool is refused once, so the turn goes on to its final
+/// JSON. Every other one-shot call keeps `DenyAll`.
+struct GateReviewCliProvider(OneShotCliModelProvider);
+
+impl HubModelProvider for GateReviewCliProvider {
+    fn complete(
+        &self,
+        request: HubRequest,
+        events: broadcast::Sender<ProviderEvent>,
+    ) -> ProviderFuture<'_> {
+        self.0.complete_with_policy(
+            request,
+            events,
+            AGY_REVIEW_TIMEOUT,
+            polyclave_adapters::acp::PermissionPolicy::Reviewer,
+        )
+    }
+}
+
 impl OneShotCliModelProvider {
     fn complete_with_timeout(
         &self,
         request: HubRequest,
         events: broadcast::Sender<ProviderEvent>,
         timeout: Duration,
+    ) -> ProviderFuture<'_> {
+        self.complete_with_policy(
+            request,
+            events,
+            timeout,
+            polyclave_adapters::acp::PermissionPolicy::DenyAll,
+        )
+    }
+
+    fn complete_with_policy(
+        &self,
+        request: HubRequest,
+        events: broadcast::Sender<ProviderEvent>,
+        timeout: Duration,
+        permission_policy: polyclave_adapters::acp::PermissionPolicy,
     ) -> ProviderFuture<'_> {
         let vendor = self.vendor;
         let executable = self.executable.clone();
@@ -1021,6 +1060,7 @@ impl OneShotCliModelProvider {
                     model,
                     reasoning_effort: None,
                     prompt,
+                    permission_policy,
                     events,
                     timeout,
                 };
@@ -1039,6 +1079,7 @@ impl OneShotCliModelProvider {
                     model,
                     reasoning_effort,
                     prompt,
+                    permission_policy,
                     events,
                     timeout,
                 };
@@ -1357,15 +1398,30 @@ impl HostReviewerExecutor {
         model: &str,
         worktree: &FsPath,
     ) -> HubResult<Arc<dyn HubModelProvider>> {
-        self.resolve_provider_for_repo(vendor, model, worktree, None)
+        self.resolve_provider_with(vendor, model, worktree, None, |cli| Arc::new(cli))
     }
 
-    fn resolve_provider_for_repo(
+    /// The provider for one gate review in its disposable worktree. This is the
+    /// only path that lets an agy or mcode one-shot use read-only tools.
+    fn resolve_gate_review_provider(
         &self,
         vendor: Vendor,
         model: &str,
         worktree: &FsPath,
         repo_cwd: Option<String>,
+    ) -> HubResult<Arc<dyn HubModelProvider>> {
+        self.resolve_provider_with(vendor, model, worktree, repo_cwd, |cli| {
+            Arc::new(GateReviewCliProvider(cli))
+        })
+    }
+
+    fn resolve_provider_with(
+        &self,
+        vendor: Vendor,
+        model: &str,
+        worktree: &FsPath,
+        repo_cwd: Option<String>,
+        wrap: impl FnOnce(OneShotCliModelProvider) -> Arc<dyn HubModelProvider>,
     ) -> HubResult<Arc<dyn HubModelProvider>> {
         if let Some(id) = self.api_profile_for(vendor, model)? {
             let api = ApiHubProvider::from_registered(&self.store, &id)?;
@@ -1380,7 +1436,7 @@ impl HostReviewerExecutor {
                 worktree,
             )?
             .with_store(self.store.clone(), repo_cwd);
-            return Ok(Arc::new(cli));
+            return Ok(wrap(cli));
         }
         Err(Error::Credential)
     }
@@ -1713,7 +1769,7 @@ impl ReviewerExecutor for HostReviewerExecutor {
                 })
                 .ok()
                 .flatten();
-            let provider = self.resolve_provider_for_repo(
+            let provider = self.resolve_gate_review_provider(
                 req.vendor,
                 &req.model,
                 &req.worktree_path,
@@ -3862,6 +3918,7 @@ impl Hub {
             ));
         }
         let gate_id_key = gate_id.clone();
+        let hub = self.clone();
         let handle = tokio::spawn(async move {
             if let Err(err) = fut.await {
                 let transitioned_to_failed = deps
@@ -3888,6 +3945,11 @@ impl Hub {
                         );
                     }
                 }
+            }
+            // The gate queues its notices before it returns. Wake their Hub once,
+            // after the last one: with nothing queued the wake claims no turn.
+            if let Some(hub_id) = hub_session_id {
+                hub.kick_if_internal_control(hub_id);
             }
         });
 
@@ -7138,6 +7200,7 @@ for line in sys.stdin:
             model: "default".into(),
             reasoning_effort: None,
             prompt: "review".into(),
+            permission_policy: polyclave_adapters::acp::PermissionPolicy::DenyAll,
             events: tx,
             timeout: Duration::from_secs(2),
         })

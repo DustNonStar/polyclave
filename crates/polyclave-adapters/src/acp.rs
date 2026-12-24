@@ -805,6 +805,7 @@ fn permission_decision_for_request(
     raw_params: Option<&Value>,
     active_session_id: Option<&str>,
     policy: PermissionPolicy,
+    refuse_mcp_tools: bool,
     worktree: Option<&Path>,
     token: Option<&str>,
 ) -> (Value, Option<String>) {
@@ -820,7 +821,13 @@ fn permission_decision_for_request(
             Some(INVALID_SESSION_DENIED_LABEL.to_owned()),
         );
     }
-    let answer = permission_answer_for_worktree(params, policy, worktree);
+    let answer = if refuse_mcp_tools
+        && (is_host_mcp_tool_call(params) || is_non_host_mcp_tool_call(params))
+    {
+        refuse_permission_answer(params, policy)
+    } else {
+        permission_answer_for_worktree(params, policy, worktree)
+    };
     let denied_label = is_denied_permission_answer(params, &answer)
         .then(|| format_denied_tool_call(params, token));
     (answer, denied_label)
@@ -1840,6 +1847,9 @@ struct Session {
     join_threads: bool,
     next_id: u64,
     permission_policy: PermissionPolicy,
+    /// Set for a confined one-shot. It has no host MCP server, so a request for
+    /// any MCP tool is refused even where the policy would allow it.
+    refuse_mcp_tools: bool,
     worktree: PathBuf,
     active_session_id: Option<String>,
     denied_tools: Vec<String>,
@@ -1999,6 +2009,7 @@ impl Session {
                             message.get("params"),
                             self.active_session_id.as_deref(),
                             self.permission_policy,
+                            self.refuse_mcp_tools,
                             Some(&self.worktree),
                             self.token.as_deref(),
                         );
@@ -2255,6 +2266,7 @@ fn spawn_with_control(
         join_threads,
         next_id: 0,
         permission_policy: effective_policy,
+        refuse_mcp_tools: launch.is_some(),
         worktree: opts.cwd.clone(),
         active_session_id: None,
         denied_tools: Vec::new(),

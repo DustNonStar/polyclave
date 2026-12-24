@@ -1258,6 +1258,12 @@ async fn gate_notices_follow_the_run_owner_on_http_retry_with_or_without_a_hint(
         assert!(hub.store.list_pr_gates().unwrap().is_empty());
         assert!(hub.lifecycle.sessions.lock().unwrap().is_empty());
 
+        // The finished gate wakes the owner Hub. Hold that wake before it claims,
+        // so the notice can be inspected in the queue.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *hub.lifecycle.claim_fault.lock().unwrap() = Some((entered_tx, release_rx));
+
         // Correcting the hint, or omitting it, must still allow exactly one
         // admission and one actual awaiting-human notice in the owner's inbox.
         let input = if explicit {
@@ -1279,6 +1285,14 @@ async fn gate_notices_follow_the_run_owner_on_http_retry_with_or_without_a_hint(
             hub.store.pr_gate(id).unwrap().status,
             polyclave_proto::PrGateStatus::AwaitingHumanApproval
         );
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("the gate notice must wake its Hub")
+            .unwrap();
+        {
+            let woken = hub.lifecycle.sessions.lock().unwrap();
+            assert_eq!(woken.keys().collect::<Vec<_>>(), ["hub"]);
+        }
         let res = app
             .oneshot(authed_post(
                 &format!("/api/pr-gates/{id}/run"),
@@ -1295,6 +1309,7 @@ async fn gate_notices_follow_the_run_owner_on_http_retry_with_or_without_a_hint(
         for other in ["another-project", "another-hub", "w-gate"] {
             assert!(hub.store.hub_messages(other).unwrap().is_empty());
         }
+        release_tx.send(()).unwrap();
         hub.close().await;
     }
 }
@@ -3480,6 +3495,23 @@ pub(super) async fn test_hub() -> (
     .await
     .unwrap();
     (dir, hub, rx)
+}
+
+/// Waits for the Hub driver to stop; returns at once when it is not running.
+pub(super) async fn hub_driver_idle(hub: &Hub) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let changed = hub.lifecycle.drained.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if hub.lifecycle.sessions.lock().unwrap().is_empty() {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("the Hub driver must go idle instead of waking itself again");
 }
 
 struct MultiStepProvider {

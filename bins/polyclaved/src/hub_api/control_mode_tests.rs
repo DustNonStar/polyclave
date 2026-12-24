@@ -1,4 +1,6 @@
-use super::tests::{authed_get, authed_post, daemon_router, setup_git_run_fixture, test_hub};
+use super::tests::{
+    authed_get, authed_post, daemon_router, hub_driver_idle, setup_git_run_fixture, test_hub,
+};
 use super::*;
 use axum::{body::Body, http::Request};
 use polyclave_store::ControlMode;
@@ -571,4 +573,262 @@ async fn startup_wake_respects_external_hub_mode_preserves_queue_and_allows_manu
     assert_eq!(table_count(&hub_mixed, "turns"), 0);
     let _ = release_tx2.send(());
     hub_mixed.close().await;
+}
+
+// --- PR gate notices wake the Hub ---------------------------------------------
+
+/// Counts the Hub turns that reach the model.
+struct CountingHubProvider(Arc<std::sync::atomic::AtomicUsize>);
+impl HubModelProvider for CountingHubProvider {
+    fn complete(
+        &self,
+        _request: HubRequest,
+        _events: broadcast::Sender<ProviderEvent>,
+    ) -> polyclave_hub::provider::ProviderFuture<'_> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            Ok(HubReply {
+                text: "ok".into(),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+/// A reviewer whose reply never parses, so the gate escalates.
+struct UnparsableReviewer;
+impl ReviewerExecutor for UnparsableReviewer {
+    fn check_available(&self, _spec: &ReviewerSpec) -> HubResult<()> {
+        Ok(())
+    }
+    fn run_review<'a>(
+        &'a self,
+        _req: ReviewWorktreeRequest,
+    ) -> BoxFuture<'a, HubResult<ReviewOutcome>> {
+        Box::pin(async { Err(Error::Protocol) })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GateEnd {
+    AwaitingApproval,
+    Escalated,
+    Merged,
+    Failed,
+    /// The task ends without queueing a notice.
+    Silent,
+}
+
+/// A pending gate on the fixture Run, for a task whose outcome the test chooses.
+fn pending_gate(hub: &Hub, run_id: &str, base: String, head: String) -> PrGateDto {
+    hub.store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id: run_id.into(),
+                repo_slug: "local/repo".into(),
+                branch: format!("polyclave/{run_id}"),
+                base_sha: base,
+                head_sha: head,
+                touched_paths: vec!["src/lib.rs".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap()
+}
+
+/// Runs one gate task to `end` and returns the gate once the task has finished.
+/// The review outcomes go through the route and the real gate; the others end
+/// the same spawned task with a chosen result.
+async fn finish_gate_task(hub: &Hub, dir: &std::path::Path, end: GateEnd) -> PrGateDto {
+    let (run_id, base, head) = setup_git_run_fixture(dir, hub);
+    let gate_id = match end {
+        GateEnd::AwaitingApproval | GateEnd::Escalated => {
+            // With the AI review off a per_run gate queues its approval notice.
+            let mode = if matches!(end, GateEnd::Escalated) {
+                ReviewMode::DailyHeterogeneous
+            } else {
+                ReviewMode::Off
+            };
+            hub.store
+                .set_review_policy_with_auto_gate(
+                    mode,
+                    vec![],
+                    1,
+                    polyclave_proto::ScmPolicy::LocalOnly,
+                    false,
+                )
+                .unwrap();
+            hub.set_default_reviewers(vec![ReviewerSpec {
+                reasoning_effort: None,
+                vendor: Vendor::Claude,
+                model: "claude-sonnet-4-6".into(),
+            }]);
+            hub.set_reviewer(Arc::new(UnparsableReviewer));
+            let res = daemon_router(hub)
+                .oneshot(authed_post(
+                    &format!("/api/pr-gates/{run_id}/run"),
+                    json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            hub.store.list_pr_gates().unwrap().pop().unwrap().id
+        }
+        GateEnd::Merged | GateEnd::Failed | GateEnd::Silent => {
+            let gate = pending_gate(hub, &run_id, base, head);
+            let (store, done) = (hub.store.clone(), gate.clone());
+            hub.spawn_pr_gate_task(
+                gate.id.clone(),
+                Some("hub".into()),
+                hub.pr_gate_deps(true).unwrap(),
+                async move {
+                    match end {
+                        GateEnd::Failed => return Err(Error::Transport),
+                        GateEnd::Merged => {
+                            store
+                                .hub_enqueue_external(
+                                    "hub",
+                                    &format!("pr_gate:{}:merged", done.id),
+                                    "PR gate merged",
+                                )
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                    Ok(done)
+                },
+            )
+            .await
+            .unwrap();
+            gate.id
+        }
+    };
+    hub.wait_pr_gate(&gate_id).await;
+    hub.store.pr_gate(&gate_id).unwrap()
+}
+
+/// (notices this gate queued, of those how many a turn has claimed)
+fn gate_notice_counts(hub: &Hub, gate_id: &str) -> (i64, i64) {
+    let prefix = format!("pr_gate:{gate_id}:%");
+    hub.store
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT count(*), count(m.turn_id) FROM hub_input_requests h
+                 JOIN messages m ON m.id=h.message_id
+                 WHERE h.session_id='hub' AND h.request_id LIKE ?1",
+                [prefix],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap()
+}
+
+fn assert_gate_status(gate: &PrGateDto, end: GateEnd) {
+    use polyclave_proto::PrGateStatus::{AwaitingHumanApproval, Escalated, Failed};
+    match end {
+        GateEnd::AwaitingApproval => assert_eq!(gate.status, AwaitingHumanApproval, "{gate:?}"),
+        GateEnd::Escalated => assert_eq!(gate.status, Escalated, "{gate:?}"),
+        GateEnd::Failed => assert_eq!(gate.status, Failed, "{gate:?}"),
+        GateEnd::Merged | GateEnd::Silent => {}
+    }
+}
+
+#[tokio::test]
+async fn pr_gate_notices_wake_the_internal_hub_once_without_a_loop() {
+    for end in [
+        GateEnd::AwaitingApproval,
+        GateEnd::Escalated,
+        GateEnd::Merged,
+        GateEnd::Failed,
+    ] {
+        let (dir, hub, _rx) = test_hub().await;
+        let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        hub.set_test_provider(Arc::new(CountingHubProvider(turns.clone())));
+
+        let gate = finish_gate_task(&hub, dir.path(), end).await;
+        assert_gate_status(&gate, end);
+        hub_driver_idle(&hub).await;
+
+        assert_eq!(
+            gate_notice_counts(&hub, &gate.id),
+            (1, 1),
+            "{end:?}: one notice, claimed by the automatic wake"
+        );
+        assert_eq!(queued_unclaimed_count(&hub, "hub"), 0, "{end:?}");
+        assert_eq!(table_count(&hub, "hub_turn_profiles"), 1, "{end:?}");
+        assert_eq!(
+            turns.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{end:?}"
+        );
+
+        // A second wake finds an empty queue and starts nothing.
+        hub.kick_if_internal_control("hub".into());
+        hub_driver_idle(&hub).await;
+        assert_eq!(gate_notice_counts(&hub, &gate.id), (1, 1), "{end:?}");
+        assert_eq!(
+            turns.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{end:?}"
+        );
+        hub.close().await;
+    }
+}
+
+#[tokio::test]
+async fn pr_gate_task_without_a_notice_starts_no_hub_turn() {
+    let (dir, hub, _rx) = test_hub().await;
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    hub.set_test_provider(Arc::new(CountingHubProvider(turns.clone())));
+    let gate = finish_gate_task(&hub, dir.path(), GateEnd::Silent).await;
+    hub_driver_idle(&hub).await;
+    assert_eq!(gate_notice_counts(&hub, &gate.id), (0, 0));
+    assert_eq!(table_count(&hub, "hub_turn_profiles"), 0);
+    assert_eq!(turns.load(std::sync::atomic::Ordering::SeqCst), 0);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn pr_gate_notices_stay_queued_without_a_wake_in_external_hub_mode() {
+    for end in [
+        GateEnd::AwaitingApproval,
+        GateEnd::Escalated,
+        GateEnd::Merged,
+        GateEnd::Failed,
+    ] {
+        let (dir, hub, _rx) = test_hub().await;
+        let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        hub.set_test_provider(Arc::new(CountingHubProvider(turns.clone())));
+        let repo = hub_repo_cwd(&hub);
+        hub.store
+            .set_project_control_state(&repo, ControlMode::ExternalHub, Some(1), Some("lead"))
+            .unwrap();
+
+        let gate = finish_gate_task(&hub, dir.path(), end).await;
+        assert_gate_status(&gate, end);
+        // The wake decision is made inside the finished task, so no later wake
+        // can still be on its way.
+        assert!(
+            hub.lifecycle.sessions.lock().unwrap().is_empty(),
+            "{end:?}: external_hub must not start a Hub driver"
+        );
+        assert_eq!(gate_notice_counts(&hub, &gate.id), (1, 0), "{end:?}");
+        assert_eq!(table_count(&hub, "hub_turn_profiles"), 0, "{end:?}");
+
+        // Back in internal_hub, the kept notice is claimed exactly once.
+        hub.store
+            .set_project_control_state(&repo, ControlMode::InternalHub, Some(2), None)
+            .unwrap();
+        hub.kick_if_internal_control("hub".into());
+        hub_driver_idle(&hub).await;
+        assert_eq!(gate_notice_counts(&hub, &gate.id), (1, 1), "{end:?}");
+        assert_eq!(
+            turns.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{end:?}"
+        );
+        hub.close().await;
+    }
 }

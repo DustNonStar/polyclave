@@ -6192,3 +6192,113 @@ while True:
         );
     }
 }
+
+/// A confined one-shot has no host MCP server, so under `Reviewer` every MCP tool
+/// is refused once, even one that names the `host` or an allowed user server.
+/// Built-in inspection stays allowed, and `DenyAll` still cancels.
+#[cfg(unix)]
+#[test]
+fn one_shot_reviewer_without_host_mcp_refuses_mcp_tools_and_allows_inspection() {
+    use polyclave_adapters::acp::{
+        run_acp_one_shot_bridge, AcpAgent, AcpBridgeOptions, BridgeControl, OneShotLaunch,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent = dir.path().join("fake-agy");
+    std::fs::write(
+        &agent,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+OPTIONS = [{"kind": k, "optionId": k} for k in ("allow_always", "allow_once", "reject_always", "reject_once")]
+CALLS = [
+    {"toolCallId": "c0", "kind": "other", "title": "read_repo_file", "_meta": {"mcpServer": "host"}},
+    {"toolCallId": "c1", "kind": "other", "title": "recall", "name": "mcp__hindsight__recall"},
+    {"toolCallId": "c2", "kind": "execute", "title": "run_command", "rawInput": {"command": "true"}},
+    {"toolCallId": "c3", "kind": "edit", "title": "write_to_file"},
+]
+answers = []
+prompt_id = None
+def ask():
+    send({"jsonrpc": "2.0", "id": 900 + len(answers), "method": "session/request_permission",
+          "params": {"sessionId": "s1", "options": OPTIONS, "toolCall": CALLS[len(answers)]}})
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "s1"}})
+    elif method == "session/prompt":
+        prompt_id = m["id"]
+        ask()
+    elif m.get("id") == 900 + len(answers):
+        outcome = m["result"]["outcome"]
+        answers.append(outcome.get("optionId", outcome["outcome"]))
+        if len(answers) < len(CALLS):
+            ask()
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "answers=" + ",".join(answers) + ";"}}}})
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let scratch = dir.path().join("scratch");
+    let data_dir = dir.path().join("home");
+    let cwd = dir.path().join("worktree");
+    for path in [&scratch, &data_dir, &cwd] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    for (policy, expected) in [
+        (
+            PermissionPolicy::Reviewer,
+            "reject_once,reject_once,allow_once,reject_once",
+        ),
+        (
+            PermissionPolicy::DenyAll,
+            "cancelled,cancelled,cancelled,cancelled",
+        ),
+    ] {
+        let opts = AcpBridgeOptions {
+            agent: AcpAgent::Agy,
+            executable: agent.clone(),
+            data_dir: data_dir.clone(),
+            cwd: cwd.clone(),
+            add_dirs: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+            resume: None,
+            mcp_url: None,
+            permission_policy: policy,
+            strict_resume: false,
+        };
+        let mut out = Vec::new();
+        let code = run_acp_one_shot_bridge(
+            &opts,
+            "review",
+            &mut out,
+            BridgeControl {
+                timeout: Some(std::time::Duration::from_secs(60)),
+                cancel: None,
+            },
+            &OneShotLaunch {
+                program: agent.clone(),
+                args: Vec::new(),
+                scratch: scratch.clone(),
+            },
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{policy:?}: {out}");
+        assert!(
+            out.contains(&format!("answers={expected};")),
+            "{policy:?}: {out}"
+        );
+    }
+}

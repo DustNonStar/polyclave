@@ -1939,6 +1939,8 @@ async fn job_branch_gate_http_tool_defaults_and_single_active_enforcement() {
         .unwrap();
     assert_eq!(dup_http.status(), StatusCode::CONFLICT);
 
+    // The settled gate woke the Hub; let that turn end before claiming one here.
+    hub_driver_idle(&hub).await;
     hub.store
         .hub_enqueue("hub", "req-dup-jb-tool", "gate")
         .unwrap();
@@ -4205,6 +4207,7 @@ for line in sys.stdin:
         model: "default".into(),
         reasoning_effort: None,
         prompt: "review".into(),
+        permission_policy: polyclave_adapters::acp::PermissionPolicy::DenyAll,
         events: tx,
         timeout: Duration::from_secs(2),
     })
@@ -4393,7 +4396,7 @@ async fn mcode_one_shot_review_with_narration_and_tool_call_stores_verdict() {
     let perm_reply = log_lines.iter().find(|r| r["id"] == 11).unwrap();
     assert_eq!(
         perm_reply["result"]["outcome"],
-        json!({"outcome": "cancelled"})
+        json!({"outcome": "selected", "optionId": "allow"})
     );
     assert!(
         isolated_home.join("config.yaml").is_file(),
@@ -6838,4 +6841,354 @@ Do not mention your vendor or model name anywhere in the JSON.";
     );
     assert_eq!(provider_default.calls.load(Ordering::SeqCst), 2);
     hub.close().await;
+}
+
+// --- PR gate review permissions ------------------------------------------------
+
+/// The tools the fake asks for, in order: request id, tool call, and whether a
+/// PR gate review may use it.
+#[cfg(unix)]
+fn gate_review_tool_calls() -> Vec<(u64, Value, bool)> {
+    let call = |id: u64, kind: &str, title: &str| json!({"toolCallId": format!("t{id}"), "kind": kind, "title": title});
+    let mut host_mcp = call(26, "other", "read_repo_file");
+    host_mcp["_meta"] = json!({"mcpServer": "host"});
+    let mut user_mcp = call(27, "fetch", "recall");
+    user_mcp["_meta"] = json!({"mcpServer": "hindsight"});
+    vec![
+        (21, call(21, "read", "view_file"), true),
+        (22, call(22, "search", "grep_search"), true),
+        // The call that ended the turn before: agy's built-in shell tool.
+        (23, call(23, "execute", "run_command"), true),
+        (24, call(24, "edit", "write_to_file"), false),
+        (25, call(25, "delete", "delete_file"), false),
+        (26, host_mcp, false),
+        (27, user_mcp, false),
+        (28, call(28, "other", "authenticate"), false),
+    ]
+}
+
+/// A fake `agy acp` / `mcode acp` that asks for every tool of
+/// [`gate_review_tool_calls`]. When `run_command` is allowed it really reads the
+/// diff's file from its workdir. Like the real agents, it ends the turn without
+/// any reply when a request is answered `cancelled`.
+#[cfg(unix)]
+fn write_fake_gate_agent(path: &FsPath, log: &FsPath, reply: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let calls: Vec<Value> = gate_review_tool_calls()
+        .into_iter()
+        .map(|(id, call, _)| json!([id, call]))
+        .collect();
+    let calls = json!(calls).to_string();
+    let script = format!(
+        "#!/usr/bin/env python3\nimport json, os, subprocess, sys\nLOG_PATH = {log:?}\nREPLY = {reply:?}\nCALLS = json.loads({calls:?})\n"
+    ) + r#"def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+def record(entry):
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+OPTIONS = [
+    {"kind": "allow_always", "optionId": "allow-always"},
+    {"kind": "reject_always", "optionId": "reject-always"},
+    {"kind": "allow_once", "optionId": "allow-once"},
+    {"kind": "reject_once", "optionId": "reject-once"},
+]
+record({"event": "startup", "argv": sys.argv[1:], "cwd": os.getcwd(), "tmpdir": os.environ.get("TMPDIR"),
+        "token_in_env": "POLYCLAVE_MCP_TOKEN" in os.environ})
+prompt_id = None
+pending = []
+def ask():
+    send({"jsonrpc": "2.0", "id": pending[0][0], "method": "session/request_permission", "params": {
+        "sessionId": "gate-1", "options": OPTIONS, "toolCall": pending[0][1]}})
+def config(value):
+    return {"configOptions": [{"id": "permissionMode", "currentValue": value}]}
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method:
+        record({"event": "call", "method": method, "params": m.get("params")})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": dict(config("auto"), sessionId="gate-1")})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": config(m["params"]["value"])})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+    elif method == "session/prompt":
+        prompt_id = m["id"]
+        pending = list(CALLS)
+        ask()
+    elif pending and m.get("id") == pending[0][0]:
+        outcome = m["result"]["outcome"]
+        record({"event": "permission", "id": m["id"], "outcome": outcome})
+        if outcome["outcome"] == "cancelled":
+            pending = []
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            continue
+        if pending[0][1]["title"] == "run_command" and outcome["optionId"] == "allow-once":
+            out = subprocess.run(["cat", "src/lib.rs"], capture_output=True, text=True).stdout
+            record({"event": "command", "output": out})
+        pending.pop(0)
+        if pending:
+            ask()
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "gate-1", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": REPLY}}}})
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+fn gate_agent_records(log: &FsPath, event: &str) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["event"] == event)
+        .collect()
+}
+
+#[cfg(unix)]
+struct GateReviewFixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    state: PathBuf,
+    log: PathBuf,
+    agent: PathBuf,
+    repo: PathBuf,
+    head: String,
+    host: HostReviewerExecutor,
+}
+
+#[cfg(unix)]
+fn gate_review_fixture(vendor: Vendor, verdict: &str) -> GateReviewFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    polyclave_os::create_private_dir(&state).unwrap();
+    if vendor == Vendor::Mcode {
+        let home = polyclave_adapters::mcode_reviewer_data_dir(&state).unwrap();
+        std::fs::write(home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
+    }
+    let (repo, head) = seat_repo_fixture(&root);
+    let log = root.join("agent.jsonl");
+    let agent = root.join("fake-agent");
+    let marker = if verdict == "approve" {
+        "APPROVE"
+    } else {
+        "REQUEST CHANGES"
+    };
+    let reply = json!({
+        "verdict": verdict,
+        "comments": format!("## Callers\nChecked.\n\n## Safety constraints\nChecked.\n\n## Frequency claims\nChecked.\n\nVERDICT: {marker}"),
+        "files": ["src/lib.rs"]
+    })
+    .to_string();
+    write_fake_gate_agent(&agent, &log, &reply);
+    let store = Store::open(root.join("gate.sqlite")).unwrap();
+    super::stage2_host_executors_tests::seed_review_gate(&store, &repo);
+    let host = HostReviewerExecutor {
+        store,
+        state: state.clone(),
+        cli_overrides: vec![(vendor, agent.clone())],
+    };
+    GateReviewFixture {
+        _dir: dir,
+        root,
+        state,
+        log,
+        agent,
+        repo,
+        head,
+        host,
+    }
+}
+
+#[cfg(unix)]
+fn gate_review_request(vendor: Vendor, worktree: PathBuf) -> ReviewWorktreeRequest {
+    ReviewWorktreeRequest {
+        chunk_index: 1,
+        chunk_count: 1,
+        chunk_files: vec!["src/lib.rs".into()],
+        chunk_text: "patch".into(),
+        range_overview: "overview".into(),
+        reasoning_effort: None,
+        cross_review_summary: None,
+        gate_id: "gate".into(),
+        repo_slug: "owner/repo".into(),
+        pr_number: 1,
+        base_sha: "base".into(),
+        head_sha: "head".into(),
+        worktree_path: worktree,
+        vendor,
+        model: "default".into(),
+        work_list: None,
+    }
+}
+
+/// A gate reviewer inspects its worktree and is refused every other
+/// tool once, without losing the turn: its final JSON still decides the review.
+#[cfg(unix)]
+async fn check_gate_review_permissions(vendor: Vendor, verdict: &str, expected: ReviewVerdict) {
+    let fix = gate_review_fixture(vendor, verdict);
+    let recording = Arc::new(RecordingSeatIsolation(Mutex::new(None)));
+    set_one_shot_isolation_for_tests(&fix.state, Some(recording.clone()));
+
+    let host = &fix.host;
+    let outcome = polyclave_core::worktree::WorktreeManager::with_disposable_review_worktree_async(
+        &fix.repo,
+        &fix.head,
+        |worktree| async move { Ok(host.run_review(gate_review_request(vendor, worktree)).await) },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.verdict, expected, "{vendor:?}");
+    assert!(outcome.comments.contains("VERDICT:"), "{vendor:?}");
+
+    let answers = gate_agent_records(&fix.log, "permission");
+    let calls = gate_review_tool_calls();
+    assert_eq!(answers.len(), calls.len(), "{vendor:?}: one turn, no retry");
+    for (answer, (id, call, allowed)) in answers.iter().zip(calls) {
+        assert_eq!(answer["id"], id);
+        let option = if allowed { "allow-once" } else { "reject-once" };
+        assert_eq!(
+            answer["outcome"],
+            json!({"outcome": "selected", "optionId": option}),
+            "{vendor:?}: {call}"
+        );
+    }
+    let commands = gate_agent_records(&fix.log, "command");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["output"], "pub fn v() -> i32 { 1 }\n");
+
+    // No host MCP server and no Run token reach the agent.
+    let startup = gate_agent_records(&fix.log, "startup").remove(0);
+    assert_eq!(startup["token_in_env"], json!(false));
+    let new_session = gate_agent_records(&fix.log, "call")
+        .into_iter()
+        .find(|record| record["method"] == "session/new")
+        .unwrap();
+    assert_eq!(new_session["params"]["mcpServers"], json!([]));
+
+    // The confinement was asked for, with the worktree read-only, and the
+    // worktree and the per-call scratch directory are gone afterwards.
+    let launch = recording.0.lock().unwrap().clone().unwrap();
+    assert_eq!(launch.vendor, vendor);
+    assert_eq!(startup["cwd"], json!(launch.workdir));
+    assert_eq!(launch.workdir_head.as_deref(), Some(fix.head.as_str()));
+    assert!(launch
+        .writable
+        .iter()
+        .all(|dir| !dir.starts_with(&launch.workdir) && !launch.workdir.starts_with(dir)));
+    assert!(!launch.workdir.exists());
+    let scratch = &launch.writable[0];
+    assert_eq!(scratch.parent(), Some(fix.state.join("tmp").as_path()));
+    assert!(!scratch.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_gate_review_allows_inspection_and_refuses_other_tools_once() {
+    check_gate_review_permissions(Vendor::Agy, "approve", ReviewVerdict::Approve).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcode_gate_review_allows_inspection_and_refuses_other_tools_once() {
+    check_gate_review_permissions(Vendor::Mcode, "revise", ReviewVerdict::Revise).await;
+}
+
+/// Without the host's confinement a gate review is refused before the agent
+/// starts, also now that it may run commands.
+#[cfg(unix)]
+async fn check_gate_review_needs_isolation(vendor: Vendor) {
+    let fix = gate_review_fixture(vendor, "approve");
+    set_one_shot_isolation_for_tests(&fix.state, None);
+    let err = fix
+        .host
+        .run_review(gate_review_request(vendor, fix.repo.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Refused(_)), "{vendor:?}: {err:?}");
+    assert!(err.to_string().contains("Seatbelt"), "{err}");
+    assert!(!fix.log.exists(), "{vendor:?}: the agent must not start");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_gate_review_without_isolation_never_starts_the_agent() {
+    check_gate_review_needs_isolation(Vendor::Agy).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcode_gate_review_without_isolation_never_starts_the_agent() {
+    check_gate_review_needs_isolation(Vendor::Mcode).await;
+}
+
+/// The gate review is the only opt-in: a council seat, a plain one-shot and the
+/// gate's own escalation report still cancel the first request.
+#[cfg(unix)]
+async fn check_other_one_shots_deny_all(vendor: Vendor) {
+    let fix = gate_review_fixture(vendor, "approve");
+    set_one_shot_isolation_for_tests(&fix.state, Some(Arc::new(PassThroughOneShotIsolation)));
+    let seat = OneShotCliModelProvider::for_council_seat_with_bin(
+        vendor, &fix.agent, &fix.state, &fix.repo,
+    )
+    .unwrap();
+    let plain =
+        OneShotCliModelProvider::from_vendor_with_bin(vendor, &fix.agent, &fix.state, &fix.root)
+            .unwrap();
+    let report = fix
+        .host
+        .resolve_provider(vendor, "default", &fix.state)
+        .unwrap();
+    for (label, provider) in [
+        ("council seat", &seat as &dyn HubModelProvider),
+        ("plain one-shot", &plain),
+        ("escalation report", report.as_ref()),
+    ] {
+        let _ = std::fs::remove_file(&fix.log);
+        let (tx, _) = broadcast::channel(16);
+        // The cancelled turn has no usable reply, whether or not the bridge
+        // reports it as an error.
+        let reply = provider
+            .complete(
+                HubRequest {
+                    model: "default".into(),
+                    reasoning_effort: None,
+                    messages: vec![ChatMessage::text(Role::User, "plan")],
+                    tools: Vec::new(),
+                },
+                tx,
+            )
+            .await;
+        assert!(
+            reply.map_or(true, |reply| reply.text.is_empty()),
+            "{vendor:?} {label}"
+        );
+        let answers = gate_agent_records(&fix.log, "permission");
+        assert_eq!(answers.len(), 1, "{vendor:?} {label}");
+        assert_eq!(
+            answers[0]["outcome"],
+            json!({"outcome": "cancelled"}),
+            "{vendor:?} {label}"
+        );
+        assert!(gate_agent_records(&fix.log, "command").is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_one_shots_outside_the_gate_review_still_cancel_every_request() {
+    check_other_one_shots_deny_all(Vendor::Agy).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcode_one_shots_outside_the_gate_review_still_cancel_every_request() {
+    check_other_one_shots_deny_all(Vendor::Mcode).await;
 }
