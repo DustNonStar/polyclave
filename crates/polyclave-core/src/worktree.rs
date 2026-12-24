@@ -680,197 +680,6 @@ impl SweptCache {
     }
 }
 
-#[cfg(test)]
-mod cache_sweep_tests {
-    use super::*;
-    use std::fs;
-
-    fn build_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let state = canonical_real_path(dir.path()).unwrap();
-        let worktree = state.join("worktrees/r1-a1");
-        fs::create_dir_all(&worktree).unwrap();
-        (dir, state, worktree)
-    }
-
-    fn build_target(state: &Path, worktree: &Path) -> PathBuf {
-        polyclave_adapters::attempt_build_target(state, worktree).unwrap()
-    }
-
-    #[test]
-    fn turns_share_one_attempt_build_directory_and_attempts_do_not() {
-        let (_dir, state, first) = build_fixture();
-        let second = state.join("worktrees/r1-a2");
-        fs::create_dir(&second).unwrap();
-        prepare_attempt_build(&state, &first, "r1", 1, "boot").unwrap();
-        let target = build_target(&state, &first);
-        fs::write(target.join("artifact"), b"built").unwrap();
-
-        prepare_attempt_build(&state, &first, "r1", 1, "boot").unwrap();
-        assert_eq!(fs::read(target.join("artifact")).unwrap(), b"built");
-
-        prepare_attempt_build(&state, &second, "r1", 2, "boot").unwrap();
-        let other = build_target(&state, &second);
-        assert_ne!(target, other);
-        assert!(!other.join("artifact").exists());
-
-        // `cargo clean` removes the whole target directory.
-        fs::remove_dir_all(&target).unwrap();
-        prepare_attempt_build(&state, &first, "r1", 1, "boot").unwrap();
-        assert!(target.is_dir());
-    }
-
-    #[test]
-    fn attempt_build_directory_is_never_adopted_or_replaced() {
-        let (_dir, state, worktree) = build_fixture();
-        let target = build_target(&state, &worktree);
-        let root = target.parent().unwrap().to_path_buf();
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("only-copy"), b"keep").unwrap();
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
-        assert_eq!(fs::read(root.join("only-copy")).unwrap(), b"keep");
-        assert!(!target.exists());
-
-        // An empty leftover of an interrupted creation does not wedge the Attempt.
-        fs::remove_file(root.join("only-copy")).unwrap();
-        prepare_attempt_build(&state, &worktree, "r1", 1, "boot").unwrap();
-
-        // The receipt names one Attempt.
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 2, "boot").is_err());
-
-        fs::rename(&root, state.join("original")).unwrap();
-        fs::create_dir(&root).unwrap();
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
-        assert!(!target.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_link_in_place_of_the_build_directory_is_refused() {
-        let (_dir, state, worktree) = build_fixture();
-        prepare_attempt_build(&state, &worktree, "r1", 1, "boot").unwrap();
-        let target = build_target(&state, &worktree);
-        fs::remove_dir(&target).unwrap();
-        std::os::unix::fs::symlink(&worktree, &target).unwrap();
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
-        assert!(target.is_symlink());
-    }
-
-    #[test]
-    fn a_failed_registration_leaves_no_directory() {
-        let (_dir, state, worktree) = build_fixture();
-        fs::write(state.join("cache-owners"), b"not a directory").unwrap();
-        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
-        assert!(!build_target(&state, &worktree).exists());
-    }
-
-    #[test]
-    fn the_exact_content_sweep_never_claims_a_whole_directory_receipt() {
-        let (_dir, state, worktree) = build_fixture();
-        prepare_attempt_build(&state, &worktree, "r1", 1, "boot").unwrap();
-        let target = build_target(&state, &worktree);
-        let root = target.parent().unwrap();
-        for path in [root, &target] {
-            assert!(SweptCache::claim(&state, &worktree, path).is_none());
-        }
-        assert!(target.is_dir());
-    }
-
-    #[test]
-    fn idle_worktree_removes_only_root_build_caches() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("work");
-        fs::create_dir_all(root.join("fixtures/dist")).unwrap();
-        fs::write(root.join("fixtures/dist/data"), b"data").unwrap();
-        fs::write(root.join("source"), b"source").unwrap();
-        let mut bytes = 0;
-        for name in ["target", "node_modules", "dist"] {
-            let path = root.join(name);
-            create_build_cache(dir.path(), &root, &path, &[("data", b"data")]).unwrap();
-            bytes += SweptCache::claim(dir.path(), &root, &path)
-                .unwrap()
-                .remove()
-                .unwrap();
-            assert!(!path.exists());
-        }
-        assert_eq!(bytes, 12);
-        assert!(root.join("fixtures/dist/data").exists());
-        assert!(root.join("source").exists());
-    }
-
-    #[test]
-    fn renamed_and_leftover_caches_are_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("work");
-        fs::create_dir_all(root.join(".polyclave-swept-dist-1")).unwrap();
-        fs::write(root.join(".polyclave-swept-dist-1/data"), b"user").unwrap();
-        let mut bytes = 0;
-        for (name, data) in [("dist", b"old"), ("target", b"new")] {
-            let path = root.join(name);
-            create_build_cache(dir.path(), &root, &path, &[("data", data)]).unwrap();
-            drop(SweptCache::claim(dir.path(), &root, &path).unwrap());
-            assert!(!path.exists());
-            // Reconstruct ownership exclusively from durable evidence.
-            bytes += SweptCache::claim(dir.path(), &root, &path)
-                .unwrap()
-                .remove()
-                .unwrap();
-        }
-        assert_eq!(bytes, 6);
-        assert_eq!(
-            fs::read(root.join(".polyclave-swept-dist-1/data")).unwrap(),
-            b"user"
-        );
-        assert_eq!(
-            fs::read_dir(dir.path().join("cache-owners"))
-                .unwrap()
-                .count(),
-            0
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cache_symlinks_do_not_delete_their_targets() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("worktree");
-        let external = dir.path().join("external");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&external).unwrap();
-        fs::write(external.join("keep"), b"safe").unwrap();
-        create_build_cache(dir.path(), &root, &root.join("target"), &[]).unwrap();
-        symlink(&external, root.join("target/link")).unwrap();
-        symlink(&external, root.join("node_modules")).unwrap();
-        for name in ["target", "node_modules"] {
-            assert!(SweptCache::claim(dir.path(), &root, &root.join(name)).is_none());
-        }
-        assert_eq!(fs::read(external.join("keep")).unwrap(), b"safe");
-        assert!(root.join("target/link").is_symlink());
-        assert!(root.join("node_modules").is_symlink());
-    }
-
-    #[test]
-    fn replacement_wrong_owner_and_unknown_content_survive() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("r1-a1");
-        let other = dir.path().join("r2-a1");
-        let path = root.join("target");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&other).unwrap();
-        create_build_cache(dir.path(), &root, &path, &[("data", b"old")]).unwrap();
-        assert!(SweptCache::claim(dir.path(), &other, &path).is_none());
-        fs::write(path.join("data"), b"new").unwrap();
-        assert!(SweptCache::claim(dir.path(), &root, &path).is_none());
-        fs::rename(&path, root.join("original")).unwrap();
-        fs::create_dir(&path).unwrap();
-        fs::write(path.join("data"), b"old").unwrap();
-        assert!(SweptCache::claim(dir.path(), &root, &path).is_none());
-        assert_eq!(fs::read(path.join("data")).unwrap(), b"old");
-        assert_eq!(fs::read(root.join("original/data")).unwrap(), b"new");
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Workspace {
     pub cwd: PathBuf,
@@ -1164,4 +973,195 @@ where
         .arg(dir)
         .args(args);
     Ok(cmd.output()?)
+}
+
+#[cfg(test)]
+mod cache_sweep_tests {
+    use super::*;
+    use std::fs;
+
+    fn build_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = canonical_real_path(dir.path()).unwrap();
+        let worktree = state.join("worktrees/r1-a1");
+        fs::create_dir_all(&worktree).unwrap();
+        (dir, state, worktree)
+    }
+
+    fn build_target(state: &Path, worktree: &Path) -> PathBuf {
+        polyclave_adapters::attempt_build_target(state, worktree).unwrap()
+    }
+
+    #[test]
+    fn turns_share_one_attempt_build_directory_and_attempts_do_not() {
+        let (_dir, state, first) = build_fixture();
+        let second = state.join("worktrees/r1-a2");
+        fs::create_dir(&second).unwrap();
+        prepare_attempt_build(&state, &first, "r1", 1, "boot").unwrap();
+        let target = build_target(&state, &first);
+        fs::write(target.join("artifact"), b"built").unwrap();
+
+        prepare_attempt_build(&state, &first, "r1", 1, "boot").unwrap();
+        assert_eq!(fs::read(target.join("artifact")).unwrap(), b"built");
+
+        prepare_attempt_build(&state, &second, "r1", 2, "boot").unwrap();
+        let other = build_target(&state, &second);
+        assert_ne!(target, other);
+        assert!(!other.join("artifact").exists());
+
+        // `cargo clean` removes the whole target directory.
+        fs::remove_dir_all(&target).unwrap();
+        prepare_attempt_build(&state, &first, "r1", 1, "boot").unwrap();
+        assert!(target.is_dir());
+    }
+
+    #[test]
+    fn attempt_build_directory_is_never_adopted_or_replaced() {
+        let (_dir, state, worktree) = build_fixture();
+        let target = build_target(&state, &worktree);
+        let root = target.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("only-copy"), b"keep").unwrap();
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
+        assert_eq!(fs::read(root.join("only-copy")).unwrap(), b"keep");
+        assert!(!target.exists());
+
+        // An empty leftover of an interrupted creation does not wedge the Attempt.
+        fs::remove_file(root.join("only-copy")).unwrap();
+        prepare_attempt_build(&state, &worktree, "r1", 1, "boot").unwrap();
+
+        // The receipt names one Attempt.
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 2, "boot").is_err());
+
+        fs::rename(&root, state.join("original")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_build_directory_is_refused() {
+        let (_dir, state, worktree) = build_fixture();
+        prepare_attempt_build(&state, &worktree, "r1", 1, "boot").unwrap();
+        let target = build_target(&state, &worktree);
+        fs::remove_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&worktree, &target).unwrap();
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
+        assert!(target.is_symlink());
+    }
+
+    #[test]
+    fn a_failed_registration_leaves_no_directory() {
+        let (_dir, state, worktree) = build_fixture();
+        fs::write(state.join("cache-owners"), b"not a directory").unwrap();
+        assert!(prepare_attempt_build(&state, &worktree, "r1", 1, "boot").is_err());
+        assert!(!build_target(&state, &worktree).exists());
+    }
+
+    #[test]
+    fn the_exact_content_sweep_never_claims_a_whole_directory_receipt() {
+        let (_dir, state, worktree) = build_fixture();
+        prepare_attempt_build(&state, &worktree, "r1", 1, "boot").unwrap();
+        let target = build_target(&state, &worktree);
+        let root = target.parent().unwrap();
+        for path in [root, &target] {
+            assert!(SweptCache::claim(&state, &worktree, path).is_none());
+        }
+        assert!(target.is_dir());
+    }
+
+    #[test]
+    fn idle_worktree_removes_only_root_build_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        fs::create_dir_all(root.join("fixtures/dist")).unwrap();
+        fs::write(root.join("fixtures/dist/data"), b"data").unwrap();
+        fs::write(root.join("source"), b"source").unwrap();
+        let mut bytes = 0;
+        for name in ["target", "node_modules", "dist"] {
+            let path = root.join(name);
+            create_build_cache(dir.path(), &root, &path, &[("data", b"data")]).unwrap();
+            bytes += SweptCache::claim(dir.path(), &root, &path)
+                .unwrap()
+                .remove()
+                .unwrap();
+            assert!(!path.exists());
+        }
+        assert_eq!(bytes, 12);
+        assert!(root.join("fixtures/dist/data").exists());
+        assert!(root.join("source").exists());
+    }
+
+    #[test]
+    fn renamed_and_leftover_caches_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        fs::create_dir_all(root.join(".polyclave-swept-dist-1")).unwrap();
+        fs::write(root.join(".polyclave-swept-dist-1/data"), b"user").unwrap();
+        let mut bytes = 0;
+        for (name, data) in [("dist", b"old"), ("target", b"new")] {
+            let path = root.join(name);
+            create_build_cache(dir.path(), &root, &path, &[("data", data)]).unwrap();
+            drop(SweptCache::claim(dir.path(), &root, &path).unwrap());
+            assert!(!path.exists());
+            // Reconstruct ownership exclusively from durable evidence.
+            bytes += SweptCache::claim(dir.path(), &root, &path)
+                .unwrap()
+                .remove()
+                .unwrap();
+        }
+        assert_eq!(bytes, 6);
+        assert_eq!(
+            fs::read(root.join(".polyclave-swept-dist-1/data")).unwrap(),
+            b"user"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path().join("cache-owners"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_symlinks_do_not_delete_their_targets() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("worktree");
+        let external = dir.path().join("external");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("keep"), b"safe").unwrap();
+        create_build_cache(dir.path(), &root, &root.join("target"), &[]).unwrap();
+        symlink(&external, root.join("target/link")).unwrap();
+        symlink(&external, root.join("node_modules")).unwrap();
+        for name in ["target", "node_modules"] {
+            assert!(SweptCache::claim(dir.path(), &root, &root.join(name)).is_none());
+        }
+        assert_eq!(fs::read(external.join("keep")).unwrap(), b"safe");
+        assert!(root.join("target/link").is_symlink());
+        assert!(root.join("node_modules").is_symlink());
+    }
+
+    #[test]
+    fn replacement_wrong_owner_and_unknown_content_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r1-a1");
+        let other = dir.path().join("r2-a1");
+        let path = root.join("target");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        create_build_cache(dir.path(), &root, &path, &[("data", b"old")]).unwrap();
+        assert!(SweptCache::claim(dir.path(), &other, &path).is_none());
+        fs::write(path.join("data"), b"new").unwrap();
+        assert!(SweptCache::claim(dir.path(), &root, &path).is_none());
+        fs::rename(&path, root.join("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("data"), b"old").unwrap();
+        assert!(SweptCache::claim(dir.path(), &root, &path).is_none());
+        assert_eq!(fs::read(path.join("data")).unwrap(), b"old");
+        assert_eq!(fs::read(root.join("original/data")).unwrap(), b"new");
+    }
 }
