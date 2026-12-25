@@ -37,7 +37,7 @@ use polyclave_hub::{
     },
     scm_observer::ScmObserver,
     triage::{Mandate, Triage},
-    Error, Result as HubResult,
+    Error, Result as HubResult, ReviewErrorClass, ReviewStage,
 };
 use polyclave_proto::{
     model_vendor, AgentEvent, AgentRole, ChangeTopic, EscalationOption, EscalationReport,
@@ -74,6 +74,8 @@ mod one_shot_tests;
 mod project_cleanup;
 mod squash;
 mod stage2;
+#[cfg(all(test, unix))]
+mod stage25_review_failure_tests;
 #[cfg(all(test, unix))]
 mod stage25_review_publication_tests;
 mod stage_combination;
@@ -237,19 +239,75 @@ impl Lifecycle {
 }
 
 struct AgyBridgeSink {
+    label: &'static str,
     events: broadcast::Sender<ProviderEvent>,
     buf: Vec<u8>,
     text: String,
     reasoning: String,
+    /// The last stage that the bridge's own events showed.
+    stage: ReviewStage,
+    failure: Option<Error>,
+}
+
+/// Classifies the error text of the bridge's final result line. Only exact host
+/// phrases count; an agent's own message never selects a class. The text is
+/// neither kept nor logged.
+fn classify_bridge_error(label: &str, error: &str, last: ReviewStage) -> Error {
+    use {ReviewErrorClass as Class, ReviewStage as Stage};
+    // The host wraps the mcode permission check in a phrase of its own.
+    let error = error
+        .strip_prefix("failed to set mcode permission mode (permissionMode) to default: ")
+        .unwrap_or(error);
+    let method_stage = |method: &str| match method {
+        "initialize" => Some(Stage::AcpHandshake),
+        "session/new" | "session/load" | "session/set_model" | "session/set_config_option" => {
+            Some(Stage::SessionCreate)
+        }
+        "session/prompt" => Some(Stage::ModelWait),
+        _ => None,
+    };
+    let host = error
+        .strip_prefix(label)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .unwrap_or_default();
+    let during = |prefix: &str| host.strip_prefix(prefix).and_then(method_stage);
+    let (class, stage) = if let Some(stage) = during("acp timed out during ") {
+        (Class::Timeout, stage)
+    } else if let Some(stage) = during("acp exited during ") {
+        (Class::ProcessExit, stage)
+    } else if let Some(stage) = error.split_once(": ").and_then(|(m, _)| method_stage(m)) {
+        // The agent refused the request; only its own words say why.
+        (Class::Unknown, stage)
+    } else {
+        match host {
+            "acp timed out before start" => (Class::Timeout, Stage::CliLaunch),
+            "acp cancelled" => (Class::Cancelled, last),
+            "acp closed its input" => (Class::Transport, last),
+            "returned no stop reason" => (Class::Protocol, Stage::FinalOutput),
+            _ if host.starts_with("stopped: ") => (Class::Unknown, Stage::FinalOutput),
+            _ if error == format!("could not start {label} acp") => {
+                (Class::Unknown, Stage::CliLaunch)
+            }
+            _ => (Class::Unknown, last),
+        }
+    };
+    Error::ReviewFailed {
+        class,
+        stage,
+        exit_code: None,
+    }
 }
 
 impl AgyBridgeSink {
-    fn new(events: broadcast::Sender<ProviderEvent>) -> Self {
+    fn new(label: &'static str, events: broadcast::Sender<ProviderEvent>) -> Self {
         Self {
+            label,
             events,
             buf: Vec::new(),
             text: String::new(),
             reasoning: String::new(),
+            stage: ReviewStage::AcpHandshake,
+            failure: None,
         }
     }
 
@@ -262,14 +320,22 @@ impl AgyBridgeSink {
         if let Some(ev) = polyclave_adapters::parse_agy(trimmed) {
             match ev {
                 AgentEvent::TextDelta { text } => {
+                    self.stage = ReviewStage::ModelWait;
                     self.text.push_str(&text);
                     let _ = self.events.send(ProviderEvent::Text(text));
                 }
                 AgentEvent::ReasoningDelta { text } => {
+                    self.stage = ReviewStage::ModelWait;
                     self.reasoning.push_str(&text);
                     let _ = self.events.send(ProviderEvent::Reasoning(text));
                 }
-                _ => {}
+                AgentEvent::Session { .. } => self.stage = ReviewStage::SessionCreate,
+                AgentEvent::Finished { success: false } => {
+                    let line: Value = serde_json::from_str(trimmed).unwrap_or_default();
+                    let error = line["result"]["error"].as_str().unwrap_or_default();
+                    self.failure = Some(classify_bridge_error(self.label, error, self.stage));
+                }
+                AgentEvent::Finished { success: true } => {}
             }
         }
     }
@@ -445,7 +511,7 @@ async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
     let cancel = polyclave_adapters::acp::BridgeCancel::new();
     let _cancel_guard = CancelBridgeOnDrop(cancel.clone());
     let cancel_for_task = cancel.clone();
-    let (text, reasoning, code) = spawn_blocking(move || {
+    let (text, reasoning) = spawn_blocking(move || {
         let label = agent.as_str();
         // Fail closed: an agy or mcode one-shot never runs without the host's
         // confinement.
@@ -510,7 +576,7 @@ async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
             permission_policy,
             strict_resume: false,
         };
-        let mut sink = AgyBridgeSink::new(events.clone());
+        let mut sink = AgyBridgeSink::new(label, events.clone());
         let code = polyclave_adapters::acp::run_acp_one_shot_bridge(
             &opts,
             &prompt,
@@ -522,14 +588,15 @@ async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
             &launch,
         );
         sink.finish();
+        if code != 0 {
+            let error = sink.failure.unwrap_or(Error::Transport);
+            return Err(one_shot::for_caller(permission_policy, error));
+        }
         let _ = events.send(ProviderEvent::Finished);
-        Ok::<_, Error>((sink.text, sink.reasoning, code))
+        Ok((sink.text, sink.reasoning))
     })
     .await
     .map_err(|_| Error::Transport)??;
-    if code != 0 {
-        return Err(Error::Transport);
-    }
     Ok(HubReply {
         text,
         reasoning,
@@ -1212,7 +1279,10 @@ impl OneShotCliModelProvider {
                     released: scratch.0.join("released"),
                 })
             };
-            review.run(timeout, prepare).await
+            review
+                .run(timeout, prepare)
+                .await
+                .map_err(|error| one_shot::for_caller(permission_policy, error))
         })
     }
 }
@@ -2110,8 +2180,14 @@ impl ReviewerExecutor for HostReviewerExecutor {
             )?;
             // Only a local gate never publishes. An unknown policy is checked.
             let publishes = gate.scm_policy != Some(polyclave_proto::ScmPolicy::LocalOnly);
+            let path = if self.api_profile_for(req.vendor, &req.model)?.is_some() {
+                ReviewPath::Api
+            } else {
+                ReviewPath::one_shot(req.vendor)
+            };
             execute_review_chunk_with_mandate(
                 provider.as_ref(),
+                path,
                 req,
                 Some(&mandate.to_string()),
                 publishes,
@@ -2127,7 +2203,8 @@ async fn execute_review_chunk(
     req: ReviewWorktreeRequest,
 ) -> HubResult<ReviewOutcome> {
     // Match the gate's post-verdict section enforcement for this single chunk.
-    execute_review_chunk_with_mandate(provider, req, None, true)
+    let path = ReviewPath::one_shot(req.vendor);
+    execute_review_chunk_with_mandate(provider, path, req, None, true)
         .await
         .and_then(polyclave_hub::pr_gate::check_review_chunk)
 }
@@ -2159,31 +2236,174 @@ fn check_review_reply(
     Ok(outcome)
 }
 
+/// How the host reaches a reviewer. It decides what can be observed of a call.
+#[derive(Clone, Copy)]
+enum ReviewPath {
+    Cli,
+    Acp,
+    Api,
+}
+
+impl ReviewPath {
+    fn one_shot(vendor: Vendor) -> Self {
+        match vendor {
+            Vendor::Agy | Vendor::Mcode => Self::Acp,
+            _ => Self::Cli,
+        }
+    }
+
+    fn first_stage(self) -> ReviewStage {
+        match self {
+            Self::Cli => ReviewStage::CliLaunch,
+            Self::Acp => ReviewStage::AcpHandshake,
+            Self::Api => ReviewStage::Unknown,
+        }
+    }
+
+    /// The limit on one call and where it comes from. The API client has its
+    /// own fixed timeouts, which it does not expose.
+    fn deadline(self) -> (Option<Duration>, &'static str) {
+        match self {
+            Self::Cli | Self::Acp => (Some(AGY_REVIEW_TIMEOUT), "existing_one_shot_timeout"),
+            Self::Api => (None, "api_client"),
+        }
+    }
+}
+
+/// What the host saw of one provider call. It keeps times and stages, never the
+/// content of an event.
+struct ReviewAttempt {
+    number: u32,
+    started: std::time::Instant,
+    stage: ReviewStage,
+    last_activity: Option<Duration>,
+}
+
+impl ReviewAttempt {
+    fn new(number: u32, path: ReviewPath) -> Self {
+        Self {
+            number,
+            started: std::time::Instant::now(),
+            stage: path.first_stage(),
+            last_activity: None,
+        }
+    }
+
+    fn observe(&mut self, event: &ProviderEvent) {
+        self.stage = match event {
+            ProviderEvent::Text(_) | ProviderEvent::Reasoning(_) => ReviewStage::ModelWait,
+            ProviderEvent::ToolDelta { .. } => ReviewStage::ToolWait,
+            ProviderEvent::Finished => ReviewStage::FinalOutput,
+        };
+        if !matches!(event, ProviderEvent::Reasoning(_)) {
+            self.last_activity = Some(self.started.elapsed());
+        }
+    }
+
+    /// Waits for the reply and follows the events of this call meanwhile.
+    async fn complete(
+        &mut self,
+        provider: &dyn HubModelProvider,
+        request: HubRequest,
+    ) -> HubResult<HubReply> {
+        use broadcast::error::{RecvError, TryRecvError};
+        // `tx` lives until the reply, so the channel cannot close before it.
+        let (tx, mut events) = broadcast::channel(64);
+        let mut reply = provider.complete(request, tx.clone());
+        let result = loop {
+            tokio::select! {
+                result = &mut reply => break result,
+                event = events.recv() => match event {
+                    Ok(event) => self.observe(&event),
+                    // Newer events are still in the channel.
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break reply.await,
+                },
+            }
+        };
+        loop {
+            match events.try_recv() {
+                Ok(event) => self.observe(&event),
+                Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return result,
+            }
+        }
+    }
+
+    /// Moves to the stage that a provider error itself proves, if any.
+    fn provider_failed(&mut self, error: &Error) {
+        self.stage = match error {
+            Error::ReviewFailed { stage, .. } if *stage != ReviewStage::Unknown => *stage,
+            Error::NotStarted => ReviewStage::CliLaunch,
+            // The host refused before it started anything.
+            Error::Refused(_) | Error::Profile | Error::Credential | Error::Policy => {
+                ReviewStage::Unknown
+            }
+            // A status answers the request that carried the prompt.
+            Error::Http { .. } if self.stage == ReviewStage::Unknown => ReviewStage::PromptSend,
+            _ => self.stage,
+        };
+    }
+
+    fn diagnostic(
+        &self,
+        req: &ReviewWorktreeRequest,
+        path: ReviewPath,
+        class: ReviewErrorClass,
+        exit_code: Option<i32>,
+    ) -> polyclave_hub::pr_gate::ReviewFailureDiagnostic {
+        let millis = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        let (timeout, deadline_source) = path.deadline();
+        polyclave_hub::pr_gate::ReviewFailureDiagnostic {
+            gate_id: req.gate_id.clone(),
+            seat_index: 0,
+            vendor: req.vendor,
+            model: req.model.clone(),
+            reasoning_effort: req.reasoning_effort,
+            chunk_index: req.chunk_index,
+            chunk_count: req.chunk_count,
+            attempt: self.number,
+            stage: self.stage,
+            elapsed_ms: millis(self.started.elapsed()),
+            timeout_ms: timeout.map(millis),
+            deadline_source,
+            last_activity_ms: self.last_activity.map(millis),
+            error_class: class,
+            exit_code,
+            summary: polyclave_hub::pr_gate::ReviewFailure::summary(class),
+        }
+    }
+}
+
 /// Review one chunk with at most two provider calls, whatever the reason for
 /// the second one: an unreadable reply, incomplete coverage or, when the gate
-/// `publishes`, a report whose wording cannot be published.
+/// `publishes`, a report whose wording cannot be published. A failure carries
+/// one redacted diagnostic per attempt.
 async fn execute_review_chunk_with_mandate(
     provider: &dyn HubModelProvider,
+    path: ReviewPath,
     req: ReviewWorktreeRequest,
     ticket_mandate: Option<&str>,
     publishes: bool,
 ) -> HubResult<ReviewOutcome> {
     use polyclave_hub::pr_gate::{
         missing_review_sections, publication_correction_accepted, publication_correction_prompt,
-        review_report_publishable,
+        review_report_publishable, ReviewFailure,
     };
-    let (tx, _) = broadcast::channel(64);
     let mut prompt = polyclave_hub::pr_gate::build_reviewer_prompt(&req, ticket_mandate);
     let expected: std::collections::HashSet<_> = req
         .chunk_files
         .iter()
         .map(|f| review_file_path(f))
         .collect();
-    let mut last_err = Error::Protocol;
     let mut withheld: Option<ReviewOutcome> = None;
-    for _ in 0..2 {
-        let reply = provider
+    let mut earlier = Vec::new();
+    for number in 1.. {
+        let correcting = withheld.is_some();
+        let mut attempt = ReviewAttempt::new(number, path);
+        let reply = attempt
             .complete(
+                provider,
                 HubRequest {
                     model: req.model.clone(),
                     reasoning_effort: req.reasoning_effort,
@@ -2193,42 +2413,85 @@ async fn execute_review_chunk_with_mandate(
                     ],
                     tools: Vec::new(),
                 },
-                tx.clone(),
             )
             .await;
-        if let Some(original) = &withheld {
+        // Only a rejected reply gets a second call, never a failed one.
+        let mut retry = number == 1 && reply.is_ok();
+        let (class, error) = match reply {
+            Err(error) => {
+                attempt.provider_failed(&error);
+                (error.review_class(), error)
+            }
+            Ok(reply) => {
+                let error = match check_review_reply(&reply.text, &expected) {
+                    Ok(outcome) => {
+                        if let Some(original) = &withheld {
+                            if publication_correction_accepted(original, &outcome, &req.chunk_files)
+                            {
+                                return Ok(outcome);
+                            }
+                        } else if !publishes || review_report_publishable(&outcome.comments) {
+                            return Ok(outcome);
+                        } else {
+                            // The gate turns an approval with missing sections
+                            // into a revision. A rewording must not turn it back.
+                            retry &= outcome.verdict != polyclave_proto::ReviewVerdict::Approve
+                                || missing_review_sections(&outcome.comments).is_empty();
+                            prompt.push_str("\n\n");
+                            prompt.push_str(&publication_correction_prompt(
+                                &outcome,
+                                &req.chunk_files,
+                            ));
+                            withheld = Some(outcome);
+                        }
+                        Error::PublicationRefused
+                    }
+                    Err(error) => error,
+                };
+                retry &= !matches!(error, Error::InvalidReview(_));
+                attempt.stage = match error {
+                    Error::Protocol => ReviewStage::Parse,
+                    _ => ReviewStage::Validation,
+                };
+                (ReviewErrorClass::Parse, error)
+            }
+        };
+        let exit_code = match &error {
+            Error::ReviewFailed { exit_code, .. } => *exit_code,
+            _ => None,
+        };
+        let last = attempt.diagnostic(&req, path, class, exit_code);
+        if retry {
+            earlier.push(last);
+            continue;
+        }
+        // The host itself refused the launch, for example without isolation. No
+        // review was attempted, so this keeps its own error.
+        if matches!(error, Error::Refused(_)) && earlier.is_empty() {
+            return Err(error);
+        }
+        let failure = |reason| ReviewFailure {
+            reason,
+            earlier,
+            last,
+        };
+        return Err(match error {
             // Every failure of the correction has one fixed category. The
             // rejected reply is not kept as evidence: it may still be unsafe.
-            return reply
-                .and_then(|reply| check_review_reply(&reply.text, &expected))
-                .ok()
-                .filter(|outcome| {
-                    publication_correction_accepted(original, outcome, &req.chunk_files)
-                })
-                .ok_or(Error::PublicationRefused);
-        }
-        match check_review_reply(&reply?.text, &expected) {
-            Ok(outcome) if !publishes || review_report_publishable(&outcome.comments) => {
-                return Ok(outcome)
+            _ if correcting => Error::ReviewFailure(Box::new(failure("publication_refused"))),
+            Error::InvalidReview(mut rejection) => {
+                rejection.failure = Some(failure("review_verdict"));
+                Error::InvalidReview(rejection)
             }
-            Ok(outcome) => {
-                // The gate turns an approval with missing sections into a
-                // revision. A rewording must not turn it back.
-                if outcome.verdict == polyclave_proto::ReviewVerdict::Approve
-                    && !missing_review_sections(&outcome.comments).is_empty()
-                {
-                    return Err(Error::PublicationRefused);
-                }
-                prompt.push_str("\n\n");
-                prompt.push_str(&publication_correction_prompt(&outcome, &req.chunk_files));
-                withheld = Some(outcome);
-                last_err = Error::PublicationRefused;
-            }
-            Err(err @ (Error::Protocol | Error::ReviewCoverage)) => last_err = err,
-            Err(err) => return Err(err),
-        }
+            error => Error::ReviewFailure(Box::new(failure(match (error, class) {
+                (Error::PublicationRefused, _) => "publication_refused",
+                (Error::ReviewCoverage, _) => "review_coverage",
+                (_, ReviewErrorClass::Parse) => "review_parse",
+                _ => "review_failure",
+            }))),
+        });
     }
-    Err(last_err)
+    unreachable!("the second attempt always returns")
 }
 
 /// Returns the Run's R1-verified `result_sha`. An `observed_sha` alone is a
@@ -7116,7 +7379,7 @@ mod stage2_host_executors_tests {
         ]));
         assert!(matches!(
             execute_review_chunk(&provider, chunk_request()).await,
-            Err(Error::ReviewCoverage)
+            Err(Error::ReviewFailure(failure)) if failure.reason == "review_coverage"
         ));
         assert!(provider.0.lock().unwrap().is_empty());
     }
