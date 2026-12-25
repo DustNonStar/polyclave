@@ -73,6 +73,8 @@ mod one_shot_tests;
 mod project_cleanup;
 mod squash;
 mod stage2;
+#[cfg(all(test, unix))]
+mod stage25_review_publication_tests;
 mod stage_combination;
 mod tools;
 pub use delivery_privacy::DeliveryPrivacyError;
@@ -348,6 +350,12 @@ fn set_one_shot_isolation_for_tests(
         .get_or_insert_with(HashMap::new)
         .insert(key, isolation);
 }
+
+/// Test-only: the model that answers gate reviews for a state directory, in
+/// place of a vendor CLI. Everything around the call stays the real path.
+#[cfg(all(test, unix))]
+static REVIEW_PROVIDER_OVERRIDES: Mutex<Vec<(PathBuf, Arc<dyn HubModelProvider>)>> =
+    Mutex::new(Vec::new());
 
 /// Test-only confinement that starts the agent directly, as the one-shot did
 /// before it ran under the host's isolation.
@@ -1412,6 +1420,15 @@ impl HostReviewerExecutor {
         worktree: &FsPath,
         repo_cwd: Option<String>,
     ) -> HubResult<Arc<dyn HubModelProvider>> {
+        #[cfg(all(test, unix))]
+        if let Some((_, provider)) = REVIEW_PROVIDER_OVERRIDES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(state, _)| *state == self.state)
+        {
+            return Ok(provider.clone());
+        }
         self.resolve_provider_with(vendor, model, worktree, repo_cwd, |cli| {
             Arc::new(GateReviewCliProvider(cli))
         })
@@ -1777,8 +1794,15 @@ impl ReviewerExecutor for HostReviewerExecutor {
                 &req.worktree_path,
                 repo_cwd,
             )?;
-            execute_review_chunk_with_mandate(provider.as_ref(), req, Some(&mandate.to_string()))
-                .await
+            // Only a local gate never publishes. An unknown policy is checked.
+            let publishes = gate.scm_policy != Some(polyclave_proto::ScmPolicy::LocalOnly);
+            execute_review_chunk_with_mandate(
+                provider.as_ref(),
+                req,
+                Some(&mandate.to_string()),
+                publishes,
+            )
+            .await
         })
     }
 }
@@ -1789,24 +1813,60 @@ async fn execute_review_chunk(
     req: ReviewWorktreeRequest,
 ) -> HubResult<ReviewOutcome> {
     // Match the gate's post-verdict section enforcement for this single chunk.
-    execute_review_chunk_with_mandate(provider, req, None)
+    execute_review_chunk_with_mandate(provider, req, None, true)
         .await
         .and_then(polyclave_hub::pr_gate::check_review_chunk)
 }
 
+/// Parse one reviewer reply and check its verdict and file coverage.
+fn check_review_reply(
+    text: &str,
+    expected: &std::collections::HashSet<String>,
+) -> HubResult<ReviewOutcome> {
+    let value =
+        polyclave_hub::pr_gate::extract_last_json_object(text, |map| map.contains_key("verdict"))
+            .ok_or(Error::Protocol)?;
+    let outcome = parse_review_outcome_value(&value)?;
+    // Reject a contradictory report even if coverage is also incomplete:
+    // a coverage retry must not replace the original verdict evidence.
+    polyclave_hub::pr_gate::check_review_verdict(&outcome, Some(text))?;
+    let actual: Option<std::collections::HashSet<_>> = value
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|files| {
+            files
+                .iter()
+                .map(|f| f.as_str().map(review_file_path))
+                .collect()
+        });
+    if actual.as_ref() != Some(expected) {
+        return Err(Error::ReviewCoverage);
+    }
+    Ok(outcome)
+}
+
+/// Review one chunk with at most two provider calls, whatever the reason for
+/// the second one: an unreadable reply, incomplete coverage or, when the gate
+/// `publishes`, a report whose wording cannot be published.
 async fn execute_review_chunk_with_mandate(
     provider: &dyn HubModelProvider,
     req: ReviewWorktreeRequest,
     ticket_mandate: Option<&str>,
+    publishes: bool,
 ) -> HubResult<ReviewOutcome> {
+    use polyclave_hub::pr_gate::{
+        missing_review_sections, publication_correction_accepted, publication_correction_prompt,
+        review_report_publishable,
+    };
     let (tx, _) = broadcast::channel(64);
-    let prompt = polyclave_hub::pr_gate::build_reviewer_prompt(&req, ticket_mandate);
+    let mut prompt = polyclave_hub::pr_gate::build_reviewer_prompt(&req, ticket_mandate);
     let expected: std::collections::HashSet<_> = req
         .chunk_files
         .iter()
         .map(|f| review_file_path(f))
         .collect();
     let mut last_err = Error::Protocol;
+    let mut withheld: Option<ReviewOutcome> = None;
     for _ in 0..2 {
         let reply = provider
             .complete(
@@ -1821,30 +1881,38 @@ async fn execute_review_chunk_with_mandate(
                 },
                 tx.clone(),
             )
-            .await?;
-        let Some(value) = polyclave_hub::pr_gate::extract_last_json_object(&reply.text, |map| {
-            map.contains_key("verdict")
-        }) else {
-            last_err = Error::Protocol;
-            continue;
-        };
-        let Ok(outcome) = parse_review_outcome_value(&value) else {
-            last_err = Error::Protocol;
-            continue;
-        };
-        // Reject a contradictory report even if coverage is also incomplete:
-        // a coverage retry must not replace the original verdict evidence.
-        polyclave_hub::pr_gate::check_review_verdict(&outcome, Some(&reply.text))?;
-        if let Some(files) = value.get("files").and_then(Value::as_array) {
-            let actual: Option<std::collections::HashSet<_>> = files
-                .iter()
-                .map(|f| f.as_str().map(review_file_path))
-                .collect();
-            if actual.as_ref() == Some(&expected) {
-                return Ok(outcome);
-            }
+            .await;
+        if let Some(original) = &withheld {
+            // Every failure of the correction has one fixed category. The
+            // rejected reply is not kept as evidence: it may still be unsafe.
+            return reply
+                .and_then(|reply| check_review_reply(&reply.text, &expected))
+                .ok()
+                .filter(|outcome| {
+                    publication_correction_accepted(original, outcome, &req.chunk_files)
+                })
+                .ok_or(Error::PublicationRefused);
         }
-        last_err = Error::ReviewCoverage;
+        match check_review_reply(&reply?.text, &expected) {
+            Ok(outcome) if !publishes || review_report_publishable(&outcome.comments) => {
+                return Ok(outcome)
+            }
+            Ok(outcome) => {
+                // The gate turns an approval with missing sections into a
+                // revision. A rewording must not turn it back.
+                if outcome.verdict == polyclave_proto::ReviewVerdict::Approve
+                    && !missing_review_sections(&outcome.comments).is_empty()
+                {
+                    return Err(Error::PublicationRefused);
+                }
+                prompt.push_str("\n\n");
+                prompt.push_str(&publication_correction_prompt(&outcome, &req.chunk_files));
+                withheld = Some(outcome);
+                last_err = Error::PublicationRefused;
+            }
+            Err(err @ (Error::Protocol | Error::ReviewCoverage)) => last_err = err,
+            Err(err) => return Err(err),
+        }
     }
     Err(last_err)
 }
