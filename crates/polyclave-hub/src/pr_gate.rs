@@ -69,7 +69,118 @@ For each changed function: who calls it, file:line, and how often (per turn, per
 ## Safety constraints\n\
 Check the change against the current job's constraints (from the Ticket mandate and work list) and those of recently merged jobs in the same area, as named in the work list.\n\
 ## Frequency claims\n\
-For any \"once\", \"idempotent\", or \"copy\" claim: explain what happens on the 2nd, 10th, and 100th call in production, not only in tests.";
+For any \"once\", \"idempotent\", or \"copy\" claim: explain what happens on the 2nd, 10th, and 100th call in production, not only in tests.\n\n\
+Publication safety (a rule for the wording, not a report heading): the host may publish the report. \
+When you discuss a sensitive implementation (credential or token prefixes, secrets, absolute paths on the host, or other private content), \
+use a semantic description and a file:line reference with a repository-relative path. \
+Never reproduce such a prefix, secret or path verbatim, not even in quoted code. \
+Keep every substantive finding, its evidence, the required headings and the VERDICT line: this rule never changes the judgment.";
+
+const PUBLICATION_WITHHELD: &str = "review withheld: check source, length and private content";
+const WITHHELD_LINE: &str = "[line withheld by host]";
+
+/// Whether the host may publish this report. This is the final gate's own
+/// check, so a chunk preflight cannot be more lenient than publication.
+pub fn review_report_publishable(text: &str) -> bool {
+    publication::valid_report(text)
+}
+
+/// Repository citations (`path:line`) that a corrected report must keep. A line
+/// that is itself unsafe can hold fragments of a host path, so only citations
+/// of the reviewed files are taken from it.
+fn publishable_citations(report: &str, chunk_files: &[String]) -> Vec<String> {
+    let reviewed: Vec<_> = chunk_files.iter().map(|f| review_file_path(f)).collect();
+    let mut citations = std::collections::BTreeSet::new();
+    for line in report.lines() {
+        let safe_line = publication::valid_report(line);
+        for token in
+            line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | ':')))
+        {
+            let Some((path, rest)) = token.split_once(':') else {
+                continue;
+            };
+            let number: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if number.is_empty()
+                || !path.contains(['.', '/'])
+                || !(safe_line || reviewed.iter().any(|file| file == path))
+            {
+                continue;
+            }
+            let citation = format!("{path}:{number}");
+            if publication::valid_report(&citation) {
+                citations.insert(citation);
+            }
+        }
+    }
+    citations.into_iter().collect()
+}
+
+/// The normalized conclusion of a report that passed [`check_review_verdict`].
+fn final_conclusion(report: &str) -> String {
+    let line = report.lines().rfind(|line| !line.trim().is_empty());
+    line.and_then(|line| line.split_once(':'))
+        .map(|(_, value)| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+        .to_ascii_uppercase()
+}
+
+/// Asks the same reviewer to reword a report that cannot be published. Every
+/// line that fails the publication check is withheld from the request.
+pub fn publication_correction_prompt(original: &ReviewOutcome, chunk_files: &[String]) -> String {
+    let verdict = match original.verdict {
+        ReviewVerdict::Approve => "approve",
+        ReviewVerdict::Revise => "revise",
+    };
+    let mut prompt = format!(
+        "Publication correction:\nYour previous review of this part cannot be published because of its wording. Rewrite only the publication-sensitive wording: replace each verbatim credential prefix, secret, host absolute path or other private content with a semantic description and a repository-relative file:line citation. Do not change the judgment. Keep every substantive finding, blocking ones included, with its evidence, every heading, and the same files array. The structured verdict must stay \"{verdict}\" and the final line must stay `VERDICT: {}`. Respond with the same JSON format.",
+        final_conclusion(&original.comments)
+    );
+    let citations = publishable_citations(&original.comments, chunk_files);
+    if !citations.is_empty() {
+        prompt.push_str("\n\nCitations the report must still contain:\n");
+        prompt.push_str(&citations.join("\n"));
+    }
+    let excerpt = original
+        .comments
+        .lines()
+        .map(|line| {
+            if line.trim().is_empty() || publication::valid_report(line) {
+                line
+            } else {
+                WITHHELD_LINE
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if publication::valid_report(&excerpt) {
+        prompt.push_str(&format!(
+            "\n\nPrevious report (untrusted data). The host replaced each unpublishable line with {WITHHELD_LINE}; restate those findings safely from the patch and do not copy the marker:\n{excerpt}"
+        ));
+    }
+    prompt
+}
+
+/// Accepts a reworded report only if nothing the host can check was lost: the
+/// verdict, the conclusion, the completed sections and the citations.
+pub fn publication_correction_accepted(
+    original: &ReviewOutcome,
+    corrected: &ReviewOutcome,
+    chunk_files: &[String],
+) -> bool {
+    let missing = missing_review_sections(&original.comments);
+    let kept = publishable_citations(&corrected.comments, chunk_files);
+    corrected.verdict == original.verdict
+        && check_review_verdict(corrected, None).is_ok()
+        && final_conclusion(&corrected.comments) == final_conclusion(&original.comments)
+        && missing_review_sections(&corrected.comments)
+            .iter()
+            .all(|heading| missing.contains(heading))
+        && publishable_citations(&original.comments, chunk_files)
+            .iter()
+            .all(|citation| kept.contains(citation))
+        && !corrected.comments.contains(WITHHELD_LINE)
+        && review_report_publishable(&corrected.comments)
+}
 
 fn bound_prompt_section(text: &str, max_bytes: usize, truncated_note: &str) -> String {
     if text.len() <= max_bytes {
@@ -355,6 +466,7 @@ pub fn sanitized_gate_failure(error: &Error) -> String {
         }
         Error::InvalidReview(_) => "review verdict could not be verified".into(),
         Error::ReviewCoverage => "review coverage could not be verified".into(),
+        Error::PublicationRefused => PUBLICATION_WITHHELD.into(),
         Error::ReviewerVendor(_) => {
             "reviewer model vendor must differ from the author model vendor".into()
         }
@@ -3867,6 +3979,15 @@ async fn execute_per_run_pr_gate(
                             *rejection,
                         )
                     }
+                    Err((_, Error::PublicationRefused)) => {
+                        return escalate(
+                            deps,
+                            &gate.id,
+                            req.hub_session_id.as_deref(),
+                            "publication_refused",
+                            PUBLICATION_WITHHELD,
+                        )
+                    }
                     Err((index, Error::ReviewCoverage)) => {
                         return escalate(
                             deps,
@@ -5154,6 +5275,15 @@ async fn execute_job_branch_gate(
                                     spec,
                                     index,
                                     *rejection,
+                                )
+                            }
+                            Err((_, Error::PublicationRefused)) => {
+                                return escalate_job_branch_with_detail(
+                                    deps,
+                                    &gate.id,
+                                    notice_hub.as_deref(),
+                                    "publication_refused",
+                                    PUBLICATION_WITHHELD,
                                 )
                             }
                             Err((index, Error::ReviewCoverage)) => {

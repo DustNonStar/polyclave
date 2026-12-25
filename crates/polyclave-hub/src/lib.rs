@@ -66,6 +66,9 @@ pub enum Error {
     InvalidReview(Box<pr_gate::RejectedReview>),
     #[error("review coverage could not be verified")]
     ReviewCoverage,
+    /// Carries no detail: the withheld text must not reach an error or a log.
+    #[error("review withheld: publication safety could not be confirmed")]
+    PublicationRefused,
     #[error("{0}")]
     ReviewerVendor(String),
     #[error("the destination branch is not this gate's to publish")]
