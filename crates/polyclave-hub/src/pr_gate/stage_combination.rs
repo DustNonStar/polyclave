@@ -10,6 +10,7 @@ use crate::stage_delivery::{
     verify_stage_combination, CombinationGate, DeliveryTarget, StageCombinationResult,
     StageTicketCandidate,
 };
+use crate::{ReviewErrorClass, ReviewStage};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StageCombinationError {
@@ -382,12 +383,117 @@ pub(super) fn escalation_receipt(
         | "review_risk"
         | "review_parse"
         | "review_verdict"
+        | "review_failure"
         | "diff_too_large"
         | "max_revise"
         | "revise_unverified" => FailureCategory::ReviewBlocked,
         _ => FailureCategory::PolicyRefused,
     };
     gate_receipt(gate_id, category, detail)
+}
+
+/// One failed attempt at one review chunk, as stored in the failure receipt.
+///
+/// Free text cannot enter it: `summary`, `deadline_source` and the class and
+/// stage names are fixed, and the other fields are the gate's own settings.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ReviewFailureDiagnostic {
+    pub gate_id: String,
+    /// Zero-based. The gate sets it; an executor does not know its seat.
+    pub seat_index: usize,
+    pub vendor: Vendor,
+    pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub chunk_index: usize,
+    pub chunk_count: usize,
+    /// One-based provider call within the chunk, whatever caused a retry.
+    pub attempt: u32,
+    /// The last stage the host observed.
+    pub stage: ReviewStage,
+    pub elapsed_ms: u64,
+    pub timeout_ms: Option<u64>,
+    pub deadline_source: &'static str,
+    /// From the start of the attempt to its last text, tool or finish event.
+    pub last_activity_ms: Option<u64>,
+    pub error_class: ReviewErrorClass,
+    pub exit_code: Option<i32>,
+    pub summary: &'static str,
+}
+
+/// Why a review chunk failed for good.
+#[derive(Clone, Debug)]
+pub struct ReviewFailure {
+    /// The escalation reason: `review_parse`, `review_coverage` and
+    /// `publication_refused` keep their own; any other is `review_failure`.
+    pub reason: &'static str,
+    /// Earlier failed attempts of the same chunk, oldest first.
+    pub earlier: Vec<ReviewFailureDiagnostic>,
+    pub last: ReviewFailureDiagnostic,
+}
+
+impl ReviewFailure {
+    /// The fixed description of a class, for [`ReviewFailureDiagnostic::summary`].
+    pub fn summary(class: ReviewErrorClass) -> &'static str {
+        match class {
+            ReviewErrorClass::Timeout => "the reviewer did not finish before its deadline",
+            ReviewErrorClass::Transport => "the connection to the reviewer failed",
+            ReviewErrorClass::Authentication => {
+                "the reviewer credential is missing or was rejected"
+            }
+            ReviewErrorClass::Quota => "the provider reported a quota or billing limit",
+            ReviewErrorClass::RateLimit => "the provider reported a rate limit",
+            ReviewErrorClass::Permission => "the provider denied permission",
+            ReviewErrorClass::Protocol => "the provider stream was invalid or incomplete",
+            ReviewErrorClass::Parse => "the reviewer reply failed the host's checks",
+            ReviewErrorClass::Cancelled => "the review call was cancelled",
+            ReviewErrorClass::ProcessExit => "the reviewer process exited before completing",
+            ReviewErrorClass::Unknown => "the review call failed without a recognized cause",
+        }
+    }
+
+    /// Adds one `review_failure:<json>` evidence reference per failed attempt,
+    /// oldest first. Each is a [`ReviewFailureDiagnostic`] object.
+    pub(super) fn add_evidence(
+        self,
+        seat: usize,
+        receipt: &mut StructuredFailureReceipt,
+    ) -> Result<()> {
+        for mut attempt in self.earlier.into_iter().chain([self.last]) {
+            attempt.seat_index = seat;
+            let record = serde_json::to_string(&attempt).map_err(|_| Error::Protocol)?;
+            receipt
+                .evidence_refs
+                .push(format!("review_failure:{record}"));
+        }
+        Ok(())
+    }
+}
+
+/// The status detail of a structured review failure. The details of the reasons
+/// that existed before the diagnostics are unchanged.
+pub(super) fn review_failure_detail(
+    failure: &ReviewFailure,
+    seat: usize,
+    spec: &ReviewerSpec,
+) -> String {
+    let (last, vendor, model) = (&failure.last, vendor_slug(spec.vendor), &spec.model);
+    let index = last.chunk_index;
+    match failure.reason {
+        "publication_refused" => PUBLICATION_WITHHELD.to_owned(),
+        "review_coverage" => {
+            format!("Coverage verification failed for chunk {index} (reviewer {vendor} {model})")
+        }
+        "review_parse" => format!(
+            "Reviewer {vendor} ({model}) reply could not be parsed after retry (chunk {index})"
+        ),
+        _ => format!(
+            "Review call failed: {} at stage {} (seat {seat}, reviewer {vendor} {model}, chunk {index} of {}, attempt {})",
+            last.error_class.as_str(),
+            last.stage.as_str(),
+            last.chunk_count,
+            last.attempt
+        ),
+    }
 }
 
 pub(super) fn scope_receipt(

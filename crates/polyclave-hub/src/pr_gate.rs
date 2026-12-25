@@ -44,9 +44,10 @@ pub mod stage_combination;
 #[cfg(any(test, target_os = "macos"))]
 mod test_summary;
 use candidate::{CandidateReview, ReviewAnchor};
-use stage_combination::{escalation_receipt, gate_receipt, scope_receipt};
+use stage_combination::{escalation_receipt, gate_receipt, review_failure_detail, scope_receipt};
 pub use stage_combination::{
-    is_combined_candidate, verify_and_materialize_stage_combination, StageCombinationError,
+    is_combined_candidate, verify_and_materialize_stage_combination, ReviewFailure,
+    ReviewFailureDiagnostic, StageCombinationError,
 };
 
 const MAX_REVISE_ROUNDS: u32 = 2;
@@ -296,6 +297,8 @@ fn is_verdict_line(line: &str) -> bool {
 pub struct RejectedReview {
     reason: &'static str,
     reply: serde_json::Value,
+    /// The attempts behind this rejection, for the failure receipt.
+    pub failure: Option<ReviewFailure>,
 }
 
 impl std::fmt::Debug for RejectedReview {
@@ -360,6 +363,7 @@ pub fn check_review_verdict(outcome: &ReviewOutcome, raw: Option<&str>) -> Resul
     Err(Error::InvalidReview(Box::new(RejectedReview {
         reason,
         reply,
+        failure: None,
     })))
 }
 
@@ -471,6 +475,8 @@ pub fn sanitized_gate_failure(error: &Error) -> String {
             "reviewer model vendor must differ from the author model vendor".into()
         }
         Error::Publish => "the destination branch is not this gate's to publish".into(),
+        // Both hold only fixed names.
+        Error::ReviewFailed { .. } | Error::ReviewFailure(_) => error.to_string(),
     }
 }
 
@@ -3255,7 +3261,7 @@ fn reject_review(
     deps: &PrGateDeps,
     gate: &PrGateDto,
     hub: Option<&str>,
-    spec: &ReviewerSpec,
+    (seat, spec): (usize, &ReviewerSpec),
     index: usize,
     rejection: RejectedReview,
 ) -> Result<PrGateDto> {
@@ -3267,15 +3273,13 @@ fn reject_review(
         "head_sha": gate.head_sha, "vendor": spec.vendor, "model": spec.model,
         "chunk": index, "reply": rejection.reply,
     });
+    let mut receipt = escalation_receipt(&gate.id, "review_verdict", &detail);
+    if let Some(failure) = rejection.failure {
+        failure.add_evidence(seat, &mut receipt)?;
+    }
     let escalated = deps
         .store
-        .reject_pr_review(
-            &gate.id,
-            &gate.head_sha,
-            &detail,
-            evidence,
-            &escalation_receipt(&gate.id, "review_verdict", &detail),
-        )
+        .reject_pr_review(&gate.id, &gate.head_sha, &detail, evidence, &receipt)
         .map_err(map_store_err)?;
     if escalated.status == PrGateStatus::Escalated {
         enqueue_hub_notice(
@@ -3318,6 +3322,21 @@ fn escalate_with_receipt(
         &format!("PR gate {} escalated: {detail}", escalated.id),
     );
     Ok(escalated)
+}
+
+/// Escalates a review that failed for good, with one record per failed attempt.
+fn escalate_review_failure(
+    deps: &PrGateDeps,
+    gate_id: &str,
+    hub_session_id: Option<&str>,
+    (seat, spec): (usize, &ReviewerSpec),
+    failure: ReviewFailure,
+) -> Result<PrGateDto> {
+    let reason = failure.reason;
+    let detail = review_failure_detail(&failure, seat, spec);
+    let mut receipt = escalation_receipt(gate_id, reason, &detail);
+    failure.add_evidence(seat, &mut receipt)?;
+    escalate_with_receipt(deps, gate_id, hub_session_id, reason, &detail, &receipt)
 }
 
 /// Escalates the gate when any seat of `seats` fails preflight. The caller must
@@ -4215,9 +4234,18 @@ async fn execute_per_run_pr_gate(
                             deps,
                             &gate,
                             req.hub_session_id.as_deref(),
-                            spec,
+                            (seat, spec),
                             index,
                             *rejection,
+                        )
+                    }
+                    Err((_, Error::ReviewFailure(failure))) => {
+                        return escalate_review_failure(
+                            deps,
+                            &gate.id,
+                            req.hub_session_id.as_deref(),
+                            (seat, spec),
+                            *failure,
                         )
                     }
                     Err((_, Error::PublicationRefused)) => {
@@ -5511,9 +5539,18 @@ async fn execute_job_branch_gate(
                                     deps,
                                     &gate,
                                     notice_hub.as_deref(),
-                                    spec,
+                                    (seat, spec),
                                     index,
                                     *rejection,
+                                )
+                            }
+                            Err((_, Error::ReviewFailure(failure))) => {
+                                return escalate_review_failure(
+                                    deps,
+                                    &gate.id,
+                                    notice_hub.as_deref(),
+                                    (seat, spec),
+                                    *failure,
                                 )
                             }
                             Err((_, Error::PublicationRefused)) => {

@@ -73,6 +73,114 @@ pub enum Error {
     ReviewerVendor(String),
     #[error("the destination branch is not this gate's to publish")]
     Publish,
+    /// A one-shot reviewer call failed for a reason the host observed itself.
+    /// `stage` is `Unknown` when the failure does not tell where it happened.
+    #[error("review call failed: {} at {}", .class.as_str(), .stage.as_str())]
+    ReviewFailed {
+        class: ReviewErrorClass,
+        stage: ReviewStage,
+        exit_code: Option<i32>,
+    },
+    /// A review chunk failed for good, with one redacted record per attempt.
+    #[error("review failed: {} at {}", .0.last.error_class.as_str(), .0.last.stage.as_str())]
+    ReviewFailure(Box<pr_gate::ReviewFailure>),
+}
+
+/// Declares a fieldless enum with one fixed name per variant, used both in
+/// stored JSON and in messages.
+macro_rules! named_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum $name { $($variant,)+ }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text,)+ }
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
+                out.serialize_str(self.as_str())
+            }
+        }
+    };
+}
+
+named_enum! {
+    /// Why a review call failed. Only typed errors, HTTP statuses, exit codes
+    /// and the host's own bounds select a class; model or vendor text never does.
+    ReviewErrorClass {
+        Timeout => "timeout",
+        Transport => "transport",
+        Authentication => "authentication",
+        Quota => "quota",
+        RateLimit => "rate_limit",
+        Permission => "permission",
+        Protocol => "protocol",
+        Parse => "parse",
+        Cancelled => "cancelled",
+        ProcessExit => "process_exit",
+        Unknown => "unknown",
+    }
+}
+
+named_enum! {
+    /// The last stage of a review call that the host observed.
+    ReviewStage {
+        CliLaunch => "cli_launch",
+        AcpHandshake => "acp_handshake",
+        SessionCreate => "session_create",
+        PromptSend => "prompt_send",
+        ModelWait => "model_wait",
+        ToolWait => "tool_wait",
+        FinalOutput => "final_output",
+        Parse => "parse",
+        Validation => "validation",
+        Unknown => "unknown",
+    }
+}
+
+impl Error {
+    /// The class of this error when a reviewer call returned it.
+    pub fn review_class(&self) -> ReviewErrorClass {
+        use ReviewErrorClass as Class;
+        match self {
+            Self::ReviewFailed { class, .. } => *class,
+            Self::ReviewFailure(failure) => failure.last.error_class,
+            Self::TurnStalled { .. } => Class::Timeout,
+            Self::Http { status, .. } => match status {
+                401 => Class::Authentication,
+                402 => Class::Quota,
+                403 => Class::Permission,
+                408 | 504 => Class::Timeout,
+                429 => Class::RateLimit,
+                500..=599 => Class::Transport,
+                _ => Class::Protocol,
+            },
+            Self::Transport => Class::Transport,
+            Self::Credential => Class::Authentication,
+            Self::Cancelled | Self::CancelledBeforeStart => Class::Cancelled,
+            Self::Protocol | Self::Limit => Class::Protocol,
+            Self::InvalidReview(_) | Self::ReviewCoverage | Self::PublicationRefused => {
+                Class::Parse
+            }
+            Self::Profile
+            | Self::MissingThread
+            | Self::NotStarted
+            | Self::Store
+            | Self::Policy
+            | Self::Refused(_)
+            | Self::ReviewMandateUnreadable
+            | Self::ReviewMandateMissing
+            | Self::StaleCandidate
+            | Self::ReviewerVendor(_)
+            | Self::Publish => Class::Unknown,
+        }
+    }
 }
 
 fn format_turn_stalled(limit: std::time::Duration) -> String {

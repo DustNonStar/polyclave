@@ -1,6 +1,7 @@
 //! Per-invocation files and launch policy for non-ACP, one-shot CLIs.
 use super::*;
 use polyclave_adapters::output::{env_launch_secrets, Redactor};
+use polyclave_hub::{ReviewErrorClass, ReviewStage};
 use std::{
     ffi::OsString,
     io::{self, BufRead},
@@ -143,7 +144,7 @@ impl Review {
         .map_err(|_| Error::Transport)?
     }
 
-    fn execute(
+    pub(super) fn execute(
         &self,
         spec: &polyclave_os::SpawnSpec,
         deadline: Instant,
@@ -237,7 +238,7 @@ impl Review {
                 let _ = self.events.send(ProviderEvent::Finished);
                 Ok(reply)
             }
-            SettleOutcome::StopUnknown(reason) => {
+            SettleOutcome::StopUnknown(Unconfirmed { reason, cause }) => {
                 let identity = child.abandon_unconfirmed();
                 drop(reader);
                 drop(drain);
@@ -259,7 +260,11 @@ impl Review {
                     identity: Some(identity),
                     reason: reason.into(),
                 });
-                Err(Error::Transport)
+                Err(match cause {
+                    // Why the host asked for the stop, for example the deadline.
+                    cause @ Error::ReviewFailed { .. } => cause,
+                    _ => Error::Transport,
+                })
             }
         }
     }
@@ -310,8 +315,13 @@ fn read_output(
             }
         }
     }
-    if saw_error || (vendor == Vendor::Dsh && !saw_final_success) {
-        return Err(Error::Transport);
+    if saw_error {
+        // The CLI ended its own turn as failed. Its text may say why, but that
+        // is not a signal the host can trust.
+        return Err(failed(ReviewErrorClass::Unknown, ReviewStage::FinalOutput));
+    }
+    if vendor == Vendor::Dsh && !saw_final_success {
+        return Err(failed(ReviewErrorClass::Protocol, ReviewStage::Unknown));
     }
     Ok(output)
 }
@@ -374,7 +384,7 @@ fn check_start(deadline: Instant, cancelled: &mpsc::Receiver<()>) -> HubResult<(
     if !matches!(cancelled.try_recv(), Err(mpsc::TryRecvError::Empty)) {
         Err(Error::CancelledBeforeStart)
     } else if Instant::now() >= deadline {
-        Err(Error::Transport)
+        Err(failed(ReviewErrorClass::Timeout, ReviewStage::CliLaunch))
     } else {
         Ok(())
     }
@@ -382,7 +392,39 @@ fn check_start(deadline: Instant, cancelled: &mpsc::Receiver<()>) -> HubResult<(
 
 enum SettleOutcome {
     Confirmed(HubResult<()>),
-    StopUnknown(&'static str),
+    StopUnknown(Unconfirmed),
+}
+
+struct Unconfirmed {
+    reason: &'static str,
+    /// What ended the invocation before its stop could not be confirmed.
+    cause: Error,
+}
+
+fn stop_unknown(reason: &'static str, outcome: HubResult<()>) -> SettleOutcome {
+    let cause = outcome.err().unwrap_or(Error::Transport);
+    SettleOutcome::StopUnknown(Unconfirmed { reason, cause })
+}
+
+fn failed(class: ReviewErrorClass, stage: ReviewStage) -> Error {
+    Error::ReviewFailed {
+        class,
+        stage,
+        exit_code: None,
+    }
+}
+
+/// Only a gate review reports classified failures. Every other caller keeps the
+/// errors that it had before them.
+pub(super) fn for_caller(policy: polyclave_adapters::acp::PermissionPolicy, error: Error) -> Error {
+    match error {
+        Error::ReviewFailed { .. }
+            if policy != polyclave_adapters::acp::PermissionPolicy::Reviewer =>
+        {
+            Error::Transport
+        }
+        error => error,
+    }
 }
 
 // Neither stdout EOF nor a successful cancel request is an exit receipt. Only
@@ -405,7 +447,8 @@ fn settle_bounded(
     let mut unconfirmed_reason = "one-shot supervisor stop unconfirmed";
     loop {
         if outcome.is_ok() && Instant::now() >= deadline {
-            outcome = Err(Error::Transport);
+            // The CLI was released with its prompt, so the model has the turn.
+            outcome = Err(failed(ReviewErrorClass::Timeout, ReviewStage::ModelWait));
         }
         if !exited {
             let stop = outcome.is_err() && !requested_stop;
@@ -417,13 +460,18 @@ fn settle_bounded(
                 Ok(Some(code)) => {
                     exited = true;
                     if code != 0 && outcome.is_ok() {
-                        outcome = Err(Error::Transport);
+                        outcome = Err(Error::ReviewFailed {
+                            class: ReviewErrorClass::ProcessExit,
+                            stage: ReviewStage::Unknown,
+                            exit_code: Some(code),
+                        });
                     }
                 }
                 Ok(None) => {
                     if requested_stop_at.is_some_and(|at| at.elapsed() >= stop_bound) {
-                        return SettleOutcome::StopUnknown(
+                        return stop_unknown(
                             "one-shot supervisor did not exit within stop bound",
+                            outcome,
                         );
                     }
                 }
@@ -438,7 +486,9 @@ fn settle_bounded(
                         unconfirmed_since = Some(Instant::now());
                         unconfirmed_reason = "one-shot supervisor wait stop unconfirmed";
                     }
-                    outcome = Err(Error::Transport);
+                    if outcome.is_ok() {
+                        outcome = Err(Error::Transport);
+                    }
                 }
             }
         }
@@ -447,22 +497,20 @@ fn settle_bounded(
         }
         if exited {
             if drained() {
-                return if wait_unconfirmed {
-                    SettleOutcome::Confirmed(Err(Error::Transport))
-                } else {
-                    SettleOutcome::Confirmed(outcome)
-                };
+                // An unconfirmed wait has already made the outcome an error.
+                return SettleOutcome::Confirmed(outcome);
             }
             let since = *drain_deadline_start.get_or_insert_with(Instant::now);
             if since.elapsed() >= stop_bound {
-                return SettleOutcome::StopUnknown(
+                return stop_unknown(
                     "one-shot pipe drain unconfirmed after supervisor exit",
+                    outcome,
                 );
             }
         }
         if wait_unconfirmed && unconfirmed_since.is_some_and(|since| since.elapsed() >= stop_bound)
         {
-            return SettleOutcome::StopUnknown(unconfirmed_reason);
+            return stop_unknown(unconfirmed_reason, outcome);
         }
         let tick = Duration::from_millis(25);
         if outcome.is_err() {
